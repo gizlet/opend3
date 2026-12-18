@@ -1,0 +1,25 @@
+[package]
+name = "opend3-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "opend3"
+path = "src/main.rs"
+
+[features]
+default = ["gl", "vk", "sdl"]
+gl = ["opend3-render/gl", "game-kit-host/gl", "game-kit-gfx/gl"]
+vk = ["opend3-render/vk", "game-kit-gfx/vk"]
+sdl = ["opend3-render/sdl", "game-kit-host/sdl", "game-kit-gfx/sdl"]
+evdev = ["game-kit-host/evdev"]
+
+[dependencies]
+game-kit-gfx = { workspace = true, features = ["font"] }
+game-kit-host = { workspace = true, features = ["input", "font"] }
+opend3-formats.workspace = true
+opend3-render.workspace = true

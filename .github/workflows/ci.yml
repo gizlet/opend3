@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Install SDL2 on macOS
+        if: runner.os == 'macOS'
+        run: brew install sdl2
+      - name: Check formatting
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: cargo fmt --all -- --check
+      - name: Test workspace
+        run: cargo test --locked --workspace
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Check headless server, formats & Vulkan backend build cleanly
+        run: |
+          cargo check --locked -p opend3-formats
+          cargo check --locked -p opend3-sim
+          cargo check --locked -p opend3-server
+          cargo check --locked -p opend3-render --no-default-features --features vk
