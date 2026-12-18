@@ -29,8 +29,10 @@ pub use archive::{
 };
 pub use audio::{AudioAsset, AudioPack, AUDIO_CODEC_FSB5, AUDIO_CODEC_OGG, AUDIO_CODEC_WAV};
 pub use catalog::{
-    npc_role, CatalogPack, PackedHeroDef, PackedItemTemplate, PackedTownNpc, TAG_EXP, TAG_HANDICAP,
-    TAG_HEROES, TAG_ITEMS, TAG_MONSTER_LEVELS, TAG_TOWN_NPCS,
+    npc_role, CatalogPack, PackedHeroAnims, PackedHeroDef, PackedItemTemplate, PackedMonsterAffix,
+    PackedPowerInfo, PackedSkillKit, PackedTownNpc, TAG_EXP, TAG_HANDICAP, TAG_HEROES,
+    TAG_HERO_ANIMS, TAG_ITEMS, TAG_MONSTER_AFFIXES, TAG_MONSTER_LEVELS, TAG_POWERS, TAG_SKILLKITS,
+    TAG_TOWN_NPCS,
 };
 pub use manifest::{find_pack_dir, PackManifest};
 pub use mesh::{PackedAppearance, PackedSkin, PackedSubMesh, PackedVertex};

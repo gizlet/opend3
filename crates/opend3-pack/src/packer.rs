@@ -319,9 +319,12 @@ pub fn build_pack<P: AsRef<Path>>(
         &mut aset_cache,
     );
     eprintln!(
-        "Pack: catalog built ({} items, {} weapon models, {} town NPCs) in {:.2}s",
+        "Pack: catalog built ({} items, {} weapon models, {} heroes, {} powers, {} affixes, {} town NPCs) in {:.2}s",
         cat_summary.item_count,
         cat_summary.packed_weapon_apps,
+        cat_summary.hero_count,
+        cat_summary.power_count,
+        cat_summary.affix_count,
         cat_summary.npc_count,
         t_cat.elapsed().as_secs_f32()
     );

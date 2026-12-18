@@ -1,6 +1,8 @@
 //! Deterministic, graphics-free ARPG combat simulation (hero skills, monster AI,
 //! NavMesh-constrained knockback/separation, floating damage popups, and VFX rings).
 
+use std::collections::HashMap;
+
 use opend3_formats::NAV_CELL_SIZE;
 
 use crate::items::{
@@ -9,6 +11,7 @@ use crate::items::{
     ItemRarity, ItemTemplate,
 };
 use crate::save::{SaveData, SAVE_FORMAT_VERSION};
+use crate::skills::{EliteAffix, HeroClass, SkillEffect, SkillSpec};
 use crate::{NavWorld, PlayerState};
 
 pub const HERO_BASE_SPEED: f32 = 27.0;
@@ -85,10 +88,14 @@ pub struct MonsterStats {
 
 #[derive(Clone, Debug)]
 pub struct HeroSim {
+    pub class: HeroClass,
+    pub skills: [SkillSpec; 4],
+    pub skill_cds: [f32; 4],
     pub pos: [f32; 3],
     pub yaw: f32,
     pub hp: f32,
     pub max_hp: f32,
+    pub shield_hp: f32,
     pub fury: f32,
     pub max_fury: f32,
     pub level: u32,
@@ -99,11 +106,19 @@ pub struct HeroSim {
     pub state_time: f32,
     pub cleave_alt: bool,
     pub attack_hit_done: bool,
+    pub pending_skill_slot: u8,
     pub ww_tick: f32,
     pub dash_timer: f32,
     pub dash_cd: f32,
     pub dash_dir: [f32; 2],
+    pub dash_speed: f32,
+    pub dash_dmg_mult: f32,
+    pub dash_knockback: f32,
     pub dash_hit_ids: Vec<u32>,
+    pub buff_timer: f32,
+    pub buff_dmg_bonus: f32,
+    pub buff_armor_bonus: f32,
+    pub buff_speed_bonus: f32,
     pub potion_cd: f32,
     pub hit_flash: f32,
     pub invuln_timer: f32,
@@ -120,15 +135,21 @@ pub struct HeroSim {
 
 impl HeroSim {
     pub fn new(spawn: [f32; 3]) -> Self {
+        let class = HeroClass::Barbarian;
         let inventory = Inventory::new();
         let stats = DerivedStats::compute(1, &inventory, -1);
+        let skills = class.build_skills(&HashMap::new());
         Self {
+            class,
+            skills,
+            skill_cds: [0.0; 4],
             pos: spawn,
             yaw: 0.35,
             hp: stats.max_hp,
             max_hp: stats.max_hp,
-            fury: 45.0,
-            max_fury: 100.0,
+            shield_hp: 0.0,
+            fury: class.resource_start(),
+            max_fury: class.resource_max(),
             level: 1,
             xp: 0,
             xp_next: 140,
@@ -137,11 +158,19 @@ impl HeroSim {
             state_time: 0.0,
             cleave_alt: false,
             attack_hit_done: false,
+            pending_skill_slot: 0,
             ww_tick: 0.0,
             dash_timer: 0.0,
             dash_cd: 0.0,
             dash_dir: [1.0, 0.0],
+            dash_speed: HERO_DASH_SPEED,
+            dash_dmg_mult: 1.15,
+            dash_knockback: 5.5,
             dash_hit_ids: Vec::new(),
+            buff_timer: 0.0,
+            buff_dmg_bonus: 0.0,
+            buff_armor_bonus: 0.0,
+            buff_speed_bonus: 0.0,
             potion_cd: 0.0,
             hit_flash: 0.0,
             invuln_timer: 0.0,
@@ -157,23 +186,100 @@ impl HeroSim {
         }
     }
 
+    pub fn set_class(
+        &mut self,
+        class: HeroClass,
+        power_names: &HashMap<i32, String>,
+        exp_table: &[u32],
+    ) {
+        self.class = class;
+        self.skills = class.build_skills(power_names);
+        self.skill_cds = [0.0; 4];
+        self.dash_cd = 0.0;
+        self.dash_timer = 0.0;
+        self.buff_timer = 0.0;
+        self.buff_dmg_bonus = 0.0;
+        self.buff_armor_bonus = 0.0;
+        self.buff_speed_bonus = 0.0;
+        self.shield_hp = 0.0;
+        self.max_fury = class.resource_max();
+        self.fury = class.resource_start();
+        self.state = AnimState::Idle;
+        self.state_time = 0.0;
+        self.recompute_stats(exp_table);
+    }
+
+    pub fn refresh_skill_names(&mut self, power_names: &HashMap<i32, String>) {
+        self.skills = self.class.build_skills(power_names);
+    }
+
     pub fn recompute_stats(&mut self, exp_table: &[u32]) {
         self.inventory.ensure_slots();
         let prev_max = self.max_hp.max(1.0);
         let ratio = (self.hp / prev_max).clamp(0.0, 1.0);
-        let s = DerivedStats::compute(self.level, &self.inventory, self.default_weapon_app_sno);
+        let (base, growth) = self.class.base_and_growth_stats();
+        let mut s = DerivedStats::compute_for_class(
+            self.level,
+            &self.inventory,
+            self.default_weapon_app_sno,
+            self.class.primary_attr_idx(),
+            base,
+            growth,
+        );
+        // Apply lightweight class passive stat bonuses.
+        match self.class {
+            HeroClass::Wizard => {
+                s.damage_min *= 1.15;
+                s.damage_max *= 1.15;
+            }
+            HeroClass::DemonHunter => {
+                s.move_speed_mult += 0.05;
+            }
+            HeroClass::Monk => {
+                s.crit_chance = (s.crit_chance + 0.04).clamp(0.05, 0.75);
+            }
+            HeroClass::Crusader => {
+                s.armor *= 1.12;
+            }
+            _ => {}
+        }
+        let avg = (s.damage_min + s.damage_max) * 0.5;
+        s.dps = avg * s.aps * (1.0 + s.crit_chance * s.crit_damage);
         self.stats = s;
         self.max_hp = s.max_hp;
         if self.hp > 0.0 {
             self.hp = (s.max_hp * ratio).clamp(1.0, s.max_hp);
         }
-        self.damage_base = (s.damage_min + s.damage_max) * 0.5;
+        self.damage_base = avg;
         self.armor = s.armor;
         self.crit_chance = s.crit_chance;
         self.crit_damage = s.crit_damage;
         self.life_on_hit = s.life_on_hit;
         self.move_speed_mult = s.move_speed_mult;
+        self.max_fury = self.class.resource_max();
+        self.fury = self.fury.min(self.max_fury);
         self.xp_next = xp_for_level(self.level, exp_table);
+    }
+
+    pub fn is_skill_ready(&self, slot: usize) -> bool {
+        let Some(sk) = self.skills.get(slot) else {
+            return false;
+        };
+        if self.skill_cds[slot] > 0.0 {
+            return false;
+        }
+        match sk.effect {
+            SkillEffect::ChannelAoe { .. } => {
+                self.fury >= HERO_WW_MIN_FURY || self.state == AnimState::Whirlwind
+            }
+            _ => {
+                if sk.resource_delta < 0.0 {
+                    self.fury >= -sk.resource_delta
+                } else {
+                    true
+                }
+            }
+        }
     }
 
     pub fn weapon_app_sno(&self) -> i32 {
@@ -197,6 +303,7 @@ impl HeroSim {
         self.hit_flash = 0.0;
         self.potion_cd = 0.0;
         self.dash_cd = 0.0;
+        self.skill_cds = [0.0; 4];
         if self.state == AnimState::Death {
             self.state = AnimState::Idle;
             self.state_time = 0.0;
@@ -206,11 +313,13 @@ impl HeroSim {
     pub fn respawn(&mut self, spawn: [f32; 3]) {
         self.pos = spawn;
         self.hp = self.max_hp;
-        self.fury = self.max_fury * 0.5;
+        self.fury = self.class.resource_start().max(self.max_fury * 0.5);
+        self.shield_hp = 0.0;
         self.state = AnimState::Idle;
         self.state_time = 0.0;
         self.dash_timer = 0.0;
         self.dash_cd = 0.0;
+        self.skill_cds = [0.0; 4];
         self.potion_cd = 0.0;
         self.hit_flash = 0.0;
         self.invuln_timer = 1.0;
@@ -241,6 +350,13 @@ pub struct MonsterSim {
     pub hit_flash: f32,
     pub death_timer: f32,
     pub anim_offset: f32,
+    pub affixes: Vec<EliteAffix>,
+    pub affix_cd: f32,
+    pub shield_timer: f32,
+    pub stun_timer: f32,
+    pub freeze_timer: f32,
+    pub slow_timer: f32,
+    pub slow_frac: f32,
 }
 
 impl MonsterSim {
@@ -286,6 +402,8 @@ pub enum SoundEvent {
     Potion,
     UiOpen,
     UiClick,
+    SkillCast,
+    Summon,
 }
 
 #[derive(Clone, Debug)]
@@ -315,6 +433,52 @@ pub struct FxRing {
     pub max_age: f32,
 }
 
+#[derive(Clone, Debug)]
+pub struct ProjectileSim {
+    pub id: u32,
+    pub pos: [f32; 3],
+    pub dir: [f32; 2],
+    pub speed: f32,
+    pub remaining_dist: f32,
+    pub radius: f32,
+    pub damage: f32,
+    pub pierce: bool,
+    pub homing: bool,
+    pub color: [f32; 4],
+    pub hit_ids: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HazardZoneSim {
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub damage: f32,
+    pub tick: f32,
+    pub tick_timer: f32,
+    pub age: f32,
+    pub delay: f32,
+    pub duration: f32,
+    pub slow_frac: f32,
+    pub from_enemy: bool,
+    pub color: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct SummonSim {
+    pub id: u32,
+    pub owner_class: HeroClass,
+    pub pos: [f32; 3],
+    pub yaw: f32,
+    pub hp: f32,
+    pub max_hp: f32,
+    pub damage: f32,
+    pub speed: f32,
+    pub ttl: f32,
+    pub attack_cd: f32,
+    pub state: AnimState,
+    pub state_time: f32,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CombatInput {
     /// World-space desired horizontal move direction (not required to be normalized).
@@ -324,6 +488,7 @@ pub struct CombatInput {
     pub cleave_held: bool,
     pub whirlwind_held: bool,
     pub dash_pressed: bool,
+    pub skill3_pressed: bool,
     pub potion_pressed: bool,
     pub pickup_pressed: bool,
     pub dt: f32,
@@ -336,6 +501,9 @@ pub struct CombatWorld {
     pub wave: u32,
     pub hero: HeroSim,
     pub monsters: Vec<MonsterSim>,
+    pub projectiles: Vec<ProjectileSim>,
+    pub hazards: Vec<HazardZoneSim>,
+    pub summons: Vec<SummonSim>,
     pub drops: Vec<GroundDrop>,
     pub popups: Vec<DamagePopup>,
     pub rings: Vec<FxRing>,
@@ -372,6 +540,9 @@ impl CombatWorld {
             wave: 0,
             hero,
             monsters: Vec::new(),
+            projectiles: Vec::new(),
+            hazards: Vec::new(),
+            summons: Vec::new(),
             drops: Vec::new(),
             popups: Vec::new(),
             rings: Vec::new(),
@@ -642,6 +813,21 @@ impl CombatWorld {
             let id = self.next_id;
             self.next_id += 1;
             let anim_offset = self.next_f32() * 1.5;
+            let mut affixes = Vec::new();
+            if is_elite {
+                let first = EliteAffix::ALL[(self.next_u32() as usize) % EliteAffix::ALL.len()];
+                affixes.push(first);
+                let second =
+                    EliteAffix::ALL[(self.next_u32() as usize + 3) % EliteAffix::ALL.len()];
+                if second != first {
+                    affixes.push(second);
+                }
+            }
+            let fast_mult = if affixes.contains(&EliteAffix::Fast) {
+                1.38
+            } else {
+                1.0
+            };
             self.monsters.push(MonsterSim {
                 id,
                 kind_idx,
@@ -654,7 +840,7 @@ impl CombatWorld {
                 radius: st.radius * if is_elite { 1.2 } else { 1.0 },
                 aggro_range: st.aggro_range,
                 attack_range: st.attack_range * if is_elite { 1.12 } else { 1.0 },
-                move_speed: st.move_speed,
+                move_speed: st.move_speed * fast_mult,
                 damage: (st.damage * dmg_mul).round(),
                 xp: ((st.xp as f32) * wave_scale * xp_mul).round() as u32,
                 state: AnimState::Idle,
@@ -664,6 +850,13 @@ impl CombatWorld {
                 hit_flash: 0.0,
                 death_timer: 0.0,
                 anim_offset,
+                affixes,
+                affix_cd: 1.8 + anim_offset,
+                shield_timer: 0.0,
+                stun_timer: 0.0,
+                freeze_timer: 0.0,
+                slow_timer: 0.0,
+                slow_frac: 0.0,
             });
         }
         if !self.monsters.is_empty() {
@@ -729,23 +922,38 @@ impl CombatWorld {
         }
 
         // Cooldowns & timers
-        self.hero.dash_cd = (self.hero.dash_cd - dt).max(0.0);
+        for cd in &mut self.hero.skill_cds {
+            *cd = (*cd - dt).max(0.0);
+        }
+        self.hero.dash_cd = self.hero.skill_cds[2];
         self.hero.potion_cd = (self.hero.potion_cd - dt).max(0.0);
         self.hero.hit_flash = (self.hero.hit_flash - dt).max(0.0);
         self.hero.invuln_timer = (self.hero.invuln_timer - dt).max(0.0);
+        if self.hero.buff_timer > 0.0 {
+            self.hero.buff_timer = (self.hero.buff_timer - dt).max(0.0);
+            if self.hero.buff_timer <= 0.0 {
+                self.hero.buff_dmg_bonus = 0.0;
+                self.hero.buff_armor_bonus = 0.0;
+                self.hero.buff_speed_bonus = 0.0;
+                self.hero.shield_hp = 0.0;
+            }
+        }
         self.hero.state_time += dt;
 
         if self.hero.is_alive() {
-            // Passive gentle fury decay out of combat / small regen in combat? Keep simple: slow regen in town.
             if self.is_town {
                 self.hero.hp = (self.hero.hp + self.hero.max_hp * 0.25 * dt).min(self.hero.max_hp);
-                self.hero.fury = (self.hero.fury + 20.0 * dt).min(self.hero.max_fury);
+                self.hero.fury = (self.hero.fury + 30.0 * dt).min(self.hero.max_fury);
             } else {
-                self.hero.fury = (self.hero.fury - 1.5 * dt).max(0.0);
+                let regen = self.hero.class.resource_regen();
+                self.hero.fury = (self.hero.fury + regen * dt).clamp(0.0, self.hero.max_fury);
             }
             self.step_hero(input, dt);
         }
 
+        self.step_projectiles(dt);
+        self.step_hazards(dt);
+        self.step_summons(dt);
         self.step_monsters(dt);
         self.resolve_separation();
         self.step_drops(input.pickup_pressed);
@@ -786,27 +994,7 @@ impl CombatWorld {
             (0.0, 0.0)
         };
 
-        // Start Dash / Furious Charge
-        if input.dash_pressed && self.hero.dash_cd <= 0.0 {
-            let dir = if has_move {
-                [mx, my]
-            } else {
-                [self.hero.yaw.cos(), self.hero.yaw.sin()]
-            };
-            self.hero.dash_dir = dir;
-            self.hero.yaw = dir[1].atan2(dir[0]);
-            self.hero.dash_timer = HERO_DASH_DURATION;
-            self.hero.dash_cd = HERO_DASH_COOLDOWN;
-            self.hero.invuln_timer = HERO_DASH_DURATION + 0.08;
-            self.hero.fury = (self.hero.fury + HERO_DASH_FURY).min(self.hero.max_fury);
-            self.hero.dash_hit_ids.clear();
-            self.hero.state = AnimState::Dash;
-            self.hero.state_time = 0.0;
-            self.spawn_ring(self.hero.pos, 1.5, 11.0, [1.0, 0.78, 0.25, 0.9], 0.28);
-            self.sound_events.push(SoundEvent::Charge);
-        }
-
-        // Active Dash
+        // Active Dash (from any class's Dash skill)
         if self.hero.dash_timer > 0.0 {
             self.hero.dash_timer = (self.hero.dash_timer - dt).max(0.0);
             let dir = self.hero.dash_dir;
@@ -815,10 +1003,9 @@ impl CombatWorld {
                 &mut self.hero.pos,
                 dir[0],
                 dir[1],
-                HERO_DASH_SPEED,
+                self.hero.dash_speed,
                 dt,
             );
-            // Slam nearby monsters
             let hpos = self.hero.pos;
             let mut hits = Vec::new();
             for (i, m) in self.monsters.iter().enumerate() {
@@ -830,9 +1017,11 @@ impl CombatWorld {
                     hits.push((i, m.id));
                 }
             }
+            let dmg = self.hero_effective_damage() * self.hero.dash_dmg_mult;
+            let kb = self.hero.dash_knockback;
             for (i, id) in hits {
                 self.hero.dash_hit_ids.push(id);
-                self.damage_monster(i, self.hero.damage_base * 1.15, dir, 5.5, false);
+                self.damage_monster(i, dmg, dir, kb, false);
             }
             if self.hero.dash_timer <= 0.0 || !moved {
                 self.hero.dash_timer = 0.0;
@@ -841,56 +1030,86 @@ impl CombatWorld {
             return;
         }
 
-        // Whirlwind channel
-        let already_ww = self.hero.state == AnimState::Whirlwind;
-        let can_ww = input.whirlwind_held
-            && self.hero.fury > if already_ww { 0.5 } else { HERO_WW_MIN_FURY };
-        if can_ww {
-            if !already_ww {
-                self.hero.state = AnimState::Whirlwind;
-                self.hero.state_time = 0.0;
-                self.hero.ww_tick = 0.04; // quick first pulse
-                self.sound_events.push(SoundEvent::Whirlwind);
-            }
-            self.hero.fury = (self.hero.fury - HERO_WW_FURY_PER_SEC * dt).max(0.0);
-            if has_move {
-                slide_move(&self.nav, &mut self.hero.pos, mx, my, HERO_WW_SPEED, dt);
-                self.hero.yaw = my.atan2(mx);
-            }
-            self.hero.ww_tick -= dt;
-            if self.hero.ww_tick <= 0.0 {
-                self.hero.ww_tick = HERO_WW_TICK;
-                let hpos = self.hero.pos;
-                self.spawn_ring(hpos, 4.0, HERO_WW_RANGE, [1.0, 0.58, 0.16, 0.72], 0.22);
-                let targets = self.monsters_in_radius(hpos, HERO_WW_RANGE);
-                for idx in targets {
-                    let mp = self.monsters[idx].pos;
-                    let (dx, dy) = norm_xy(mp[0] - hpos[0], mp[1] - hpos[1]);
-                    self.damage_monster(idx, self.hero.damage_base * 0.74, [dx, dy], 1.4, false);
-                }
-            }
+        // Slot 2 (Mobility / Dash / Buff)
+        if input.dash_pressed && self.try_cast_instant_skill(2, has_move, mx, my) {
             return;
-        } else if already_ww {
-            self.hero.set_state(AnimState::Idle);
         }
 
-        // Active Cleave swing
-        let in_cleave = matches!(self.hero.state, AnimState::Attack1 | AnimState::Attack2);
-        if in_cleave {
+        // Slot 3 (Signature / CC / Summon / GroundDot)
+        if input.skill3_pressed && self.try_cast_instant_skill(3, has_move, mx, my) {
+            return;
+        }
+
+        // Slot 1 (Secondary: ChannelAoe OR instant spender)
+        let already_ch = self.hero.state == AnimState::Whirlwind;
+        if let SkillEffect::ChannelAoe {
+            range,
+            dmg_mult,
+            tick,
+            move_speed_mult,
+        } = self.hero.skills[1].effect
+        {
+            let drain = self.hero.skills[1].resource_per_sec.max(1.0);
+            let color = self.hero.skills[1].color;
+            let can_ch = input.whirlwind_held
+                && self.hero.fury > if already_ch { 0.5 } else { HERO_WW_MIN_FURY };
+            if can_ch {
+                if !already_ch {
+                    self.hero.state = AnimState::Whirlwind;
+                    self.hero.state_time = 0.0;
+                    self.hero.ww_tick = 0.04;
+                    self.sound_events.push(SoundEvent::Whirlwind);
+                }
+                self.hero.fury = (self.hero.fury - drain * dt).max(0.0);
+                if has_move {
+                    let spd = HERO_BASE_SPEED
+                        * (self.hero.move_speed_mult + self.hero.buff_speed_bonus)
+                        * move_speed_mult;
+                    slide_move(&self.nav, &mut self.hero.pos, mx, my, spd, dt);
+                    self.hero.yaw = my.atan2(mx);
+                }
+                self.hero.ww_tick -= dt;
+                if self.hero.ww_tick <= 0.0 {
+                    self.hero.ww_tick = tick;
+                    let hpos = self.hero.pos;
+                    self.spawn_ring(hpos, 4.0, range, [color[0], color[1], color[2], 0.72], 0.22);
+                    let dmg = self.hero_effective_damage() * dmg_mult;
+                    let targets = self.monsters_in_radius(hpos, range);
+                    for idx in targets {
+                        let mp = self.monsters[idx].pos;
+                        let (dx, dy) = norm_xy(mp[0] - hpos[0], mp[1] - hpos[1]);
+                        self.damage_monster(idx, dmg, [dx, dy], 1.4, false);
+                    }
+                }
+                return;
+            } else if already_ch {
+                self.hero.set_state(AnimState::Idle);
+            }
+        } else {
+            if already_ch {
+                self.hero.set_state(AnimState::Idle);
+            }
+            if input.whirlwind_held && self.try_cast_instant_skill(1, has_move, mx, my) {
+                return;
+            }
+        }
+
+        // Active primary swing / cast
+        let in_attack = matches!(self.hero.state, AnimState::Attack1 | AnimState::Attack2);
+        if in_attack {
             if !self.hero.attack_hit_done && self.hero.state_time >= HERO_CLEAVE_HIT_TIME {
                 self.hero.attack_hit_done = true;
-                self.execute_cleave_hit();
+                self.execute_primary_hit();
             }
             if (input.cleave_pressed || input.cleave_held)
                 && self.hero.state_time >= HERO_CLEAVE_CHAIN_TIME
             {
-                self.start_cleave(has_move, mx, my);
+                self.start_primary(has_move, mx, my);
                 return;
             }
             if self.hero.state_time >= HERO_CLEAVE_DURATION {
                 self.hero.set_state(AnimState::Idle);
             } else {
-                // Allow slight forward lunge / step during recovery
                 if has_move && self.hero.state_time > 0.24 {
                     slide_move(
                         &self.nav,
@@ -905,15 +1124,16 @@ impl CombatWorld {
             }
         }
 
-        // Start Cleave
+        // Start primary skill (slot 0)
         if input.cleave_pressed || input.cleave_held {
-            self.start_cleave(has_move, mx, my);
+            self.start_primary(has_move, mx, my);
             return;
         }
 
         // Normal Run / Idle
         if has_move {
-            let spd = HERO_BASE_SPEED * self.hero.move_speed_mult.clamp(0.8, 1.45);
+            let spd = HERO_BASE_SPEED
+                * (self.hero.move_speed_mult + self.hero.buff_speed_bonus).clamp(0.8, 1.85);
             let moved = slide_move(&self.nav, &mut self.hero.pos, mx, my, spd, dt);
             self.hero.yaw = my.atan2(mx);
             if moved {
@@ -926,19 +1146,31 @@ impl CombatWorld {
         }
     }
 
-    fn start_cleave(&mut self, has_move: bool, mx: f32, my: f32) {
+    #[inline]
+    fn hero_effective_damage(&self) -> f32 {
+        self.hero.damage_base * (1.0 + self.hero.buff_dmg_bonus)
+    }
+
+    fn aim_toward_nearest(&mut self, max_range: f32, has_move: bool, mx: f32, my: f32) {
         if has_move {
             self.hero.yaw = my.atan2(mx);
         }
-        // Gentle handheld aim-assist toward nearest enemy in front within 19u
-        if let Some(ti) = self.nearest_alive_monster(self.hero.pos, 19.0) {
+        if let Some(ti) = self.nearest_alive_monster(self.hero.pos, max_range) {
             let mp = self.monsters[ti].pos;
             let (dx, dy) = norm_xy(mp[0] - self.hero.pos[0], mp[1] - self.hero.pos[1]);
             let dot = dx * self.hero.yaw.cos() + dy * self.hero.yaw.sin();
-            if !has_move || dot >= -0.15 {
+            if !has_move || dot >= -0.25 {
                 self.hero.yaw = dy.atan2(dx);
             }
         }
+    }
+
+    fn start_primary(&mut self, has_move: bool, mx: f32, my: f32) {
+        let aim_r = match self.hero.skills[0].effect {
+            SkillEffect::Projectile { range, .. } => range.min(48.0),
+            _ => 19.0,
+        };
+        self.aim_toward_nearest(aim_r, has_move, mx, my);
         self.hero.cleave_alt = !self.hero.cleave_alt;
         self.hero.state = if self.hero.cleave_alt {
             AnimState::Attack1
@@ -947,46 +1179,510 @@ impl CombatWorld {
         };
         self.hero.state_time = 0.0;
         self.hero.attack_hit_done = false;
+        self.hero.pending_skill_slot = 0;
         self.sound_events.push(SoundEvent::Cleave);
     }
 
-    fn execute_cleave_hit(&mut self) {
+    fn execute_primary_hit(&mut self) {
+        let slot = self.hero.pending_skill_slot as usize;
+        if slot >= 4 {
+            return;
+        }
+        let spec = self.hero.skills[slot].clone();
+        let hit_any = self.fire_skill_effect(&spec);
+        if spec.resource_delta > 0.0 {
+            let mult = if hit_any { 1.0 } else { 0.45 };
+            self.hero.fury = (self.hero.fury + spec.resource_delta * mult).min(self.hero.max_fury);
+        }
+    }
+
+    fn try_cast_instant_skill(&mut self, slot: usize, has_move: bool, mx: f32, my: f32) -> bool {
+        if !self.hero.is_skill_ready(slot) {
+            return false;
+        }
+        let spec = self.hero.skills[slot].clone();
+        if spec.resource_delta < 0.0 {
+            self.hero.fury = (self.hero.fury + spec.resource_delta).max(0.0);
+        } else if spec.resource_delta > 0.0 {
+            self.hero.fury = (self.hero.fury + spec.resource_delta).min(self.hero.max_fury);
+        }
+        self.hero.skill_cds[slot] = spec.cooldown.max(0.28);
+        if slot == 2 {
+            self.hero.dash_cd = self.hero.skill_cds[2];
+        }
+        let aim_r = match spec.effect {
+            SkillEffect::Projectile { range, .. } => range,
+            SkillEffect::GroundDot { cast_range, .. } => cast_range + 8.0,
+            SkillEffect::Dash { .. } => 0.0,
+            _ => 24.0,
+        };
+        if aim_r > 0.0 {
+            self.aim_toward_nearest(aim_r, has_move, mx, my);
+        } else if has_move {
+            self.hero.yaw = my.atan2(mx);
+        }
+        if !matches!(spec.effect, SkillEffect::Dash { .. }) {
+            self.hero.state = spec.anim;
+            self.hero.state_time = 0.0;
+            self.hero.attack_hit_done = true;
+        }
+        let _ = self.fire_skill_effect(&spec);
+        true
+    }
+
+    fn fire_skill_effect(&mut self, spec: &SkillSpec) -> bool {
+        let hpos = self.hero.pos;
         let fx = self.hero.yaw.cos();
         let fy = self.hero.yaw.sin();
-        let hpos = self.hero.pos;
-        let ring_pos = [hpos[0] + fx * 6.0, hpos[1] + fy * 6.0, hpos[2]];
-        self.spawn_ring(ring_pos, 2.0, 9.5, [1.0, 0.72, 0.28, 0.80], 0.20);
+        let c = spec.color;
+        match spec.effect {
+            SkillEffect::MeleeCone {
+                range,
+                half_cos,
+                dmg_mult,
+                knockback,
+            } => {
+                let ring_pos = [hpos[0] + fx * 6.0, hpos[1] + fy * 6.0, hpos[2]];
+                self.spawn_ring(ring_pos, 2.0, range * 0.62, [c[0], c[1], c[2], 0.80], 0.20);
+                let mut targets = Vec::new();
+                for (i, m) in self.monsters.iter().enumerate() {
+                    if !m.is_alive() {
+                        continue;
+                    }
+                    let vx = m.pos[0] - hpos[0];
+                    let vy = m.pos[1] - hpos[1];
+                    let d = (vx * vx + vy * vy).sqrt();
+                    if d <= range + m.radius {
+                        let dot = if d < 0.01 {
+                            1.0
+                        } else {
+                            (vx * fx + vy * fy) / d
+                        };
+                        if dot >= half_cos || d <= m.radius + 3.5 {
+                            targets.push(i);
+                        }
+                    }
+                }
+                let dmg = self.hero_effective_damage() * dmg_mult;
+                let hit_any = !targets.is_empty();
+                for i in targets {
+                    let mp = self.monsters[i].pos;
+                    let (dx, dy) = norm_xy(mp[0] - hpos[0], mp[1] - hpos[1]);
+                    self.damage_monster(i, dmg, [dx, dy], knockback, true);
+                }
+                hit_any
+            }
+            SkillEffect::Projectile {
+                count,
+                spread_rad,
+                speed,
+                range,
+                dmg_mult,
+                radius,
+                pierce,
+                homing,
+            } => {
+                let n = count.max(1) as usize;
+                let passive = if self.hero.class == HeroClass::DemonHunter {
+                    1.12
+                } else {
+                    1.0
+                };
+                let dmg = self.hero_effective_damage() * dmg_mult * passive;
+                for i in 0..n {
+                    let frac = if n == 1 {
+                        0.0
+                    } else {
+                        (i as f32) / ((n - 1) as f32) - 0.5
+                    };
+                    let ang = self.hero.yaw + frac * spread_rad;
+                    let dx = ang.cos();
+                    let dy = ang.sin();
+                    let id = self.alloc_id();
+                    self.projectiles.push(ProjectileSim {
+                        id,
+                        pos: [hpos[0] + dx * 2.4, hpos[1] + dy * 2.4, hpos[2] + 3.8],
+                        dir: [dx, dy],
+                        speed,
+                        remaining_dist: range,
+                        radius,
+                        damage: dmg,
+                        pierce,
+                        homing,
+                        color: c,
+                        hit_ids: Vec::new(),
+                    });
+                }
+                self.spawn_ring(
+                    [hpos[0] + fx * 2.8, hpos[1] + fy * 2.8, hpos[2]],
+                    1.0,
+                    4.2,
+                    [c[0], c[1], c[2], 0.70],
+                    0.16,
+                );
+                self.sound_events.push(SoundEvent::SkillCast);
+                true
+            }
+            SkillEffect::GroundDot {
+                cast_range,
+                radius,
+                dmg_mult,
+                tick,
+                duration,
+                delay,
+                slow_frac,
+            } => {
+                let target_pos =
+                    if let Some(ti) = self.nearest_alive_monster(hpos, cast_range + 10.0) {
+                        let mp = self.monsters[ti].pos;
+                        let vx = mp[0] - hpos[0];
+                        let vy = mp[1] - hpos[1];
+                        let d = (vx * vx + vy * vy).sqrt();
+                        if d <= cast_range {
+                            mp
+                        } else {
+                            let (nx, ny) = norm_xy(vx, vy);
+                            let tx = hpos[0] + nx * cast_range;
+                            let ty = hpos[1] + ny * cast_range;
+                            let tz = self.nav.sample(tx, ty).map_or(hpos[2], |s| s.height);
+                            [tx, ty, tz]
+                        }
+                    } else {
+                        let tx = hpos[0] + fx * (cast_range * 0.65);
+                        let ty = hpos[1] + fy * (cast_range * 0.65);
+                        let tz = self.nav.sample(tx, ty).map_or(hpos[2], |s| s.height);
+                        [tx, ty, tz]
+                    };
+                self.hazards.push(HazardZoneSim {
+                    pos: target_pos,
+                    radius,
+                    damage: self.hero_effective_damage() * dmg_mult,
+                    tick: tick.max(0.12),
+                    tick_timer: 0.0,
+                    age: 0.0,
+                    delay,
+                    duration,
+                    slow_frac,
+                    from_enemy: false,
+                    color: c,
+                });
+                self.spawn_ring(target_pos, 1.5, radius, [c[0], c[1], c[2], 0.85], 0.35);
+                self.sound_events.push(SoundEvent::SkillCast);
+                true
+            }
+            SkillEffect::Dash {
+                speed,
+                duration,
+                dmg_mult,
+                invuln,
+                knockback,
+            } => {
+                self.hero.dash_dir = [fx, fy];
+                self.hero.dash_speed = speed;
+                self.hero.dash_timer = duration;
+                self.hero.dash_dmg_mult = dmg_mult;
+                self.hero.dash_knockback = knockback;
+                if invuln {
+                    self.hero.invuln_timer = self.hero.invuln_timer.max(duration + 0.12);
+                }
+                self.hero.dash_hit_ids.clear();
+                self.hero.state = AnimState::Dash;
+                self.hero.state_time = 0.0;
+                self.spawn_ring(hpos, 1.5, 11.0, [c[0], c[1], c[2], 0.90], 0.28);
+                self.sound_events.push(SoundEvent::Charge);
+                true
+            }
+            SkillEffect::Buff {
+                duration,
+                dmg_bonus,
+                armor_bonus,
+                speed_bonus,
+                shield_frac,
+            } => {
+                self.hero.buff_timer = duration;
+                self.hero.buff_dmg_bonus = dmg_bonus;
+                self.hero.buff_armor_bonus = armor_bonus;
+                self.hero.buff_speed_bonus = speed_bonus;
+                self.hero.shield_hp = (self.hero.max_hp * shield_frac).round();
+                self.hero.invuln_timer = self.hero.invuln_timer.max(0.45);
+                self.spawn_ring(hpos, 1.5, 12.5, [c[0], c[1], c[2], 0.92], 0.42);
+                self.sound_events.push(SoundEvent::SkillCast);
+                true
+            }
+            SkillEffect::CrowdControl {
+                range,
+                dmg_mult,
+                freeze_secs,
+                stun_secs,
+                slow_secs,
+                pull,
+            } => {
+                self.spawn_ring(hpos, 2.0, range, [c[0], c[1], c[2], 0.92], 0.36);
+                let targets = self.monsters_in_radius(hpos, range);
+                let dmg = self.hero_effective_damage() * dmg_mult;
+                let hit_any = !targets.is_empty();
+                for idx in targets {
+                    {
+                        let m = &mut self.monsters[idx];
+                        let resist = if m.is_elite { 0.65 } else { 1.0 };
+                        if freeze_secs > 0.0 {
+                            m.freeze_timer = m.freeze_timer.max(freeze_secs * resist);
+                        }
+                        if stun_secs > 0.0 {
+                            m.stun_timer = m.stun_timer.max(stun_secs * resist);
+                        }
+                        if slow_secs > 0.0 {
+                            m.slow_timer = m.slow_timer.max(slow_secs * resist);
+                            m.slow_frac = m.slow_frac.max(0.40);
+                        }
+                        if pull {
+                            let (px, py) = norm_xy(hpos[0] - m.pos[0], hpos[1] - m.pos[1]);
+                            let mut p = m.pos;
+                            slide_move(&self.nav, &mut p, px, py, 6.5 * resist, 1.0);
+                            m.pos = p;
+                        }
+                    }
+                    let mp = self.monsters[idx].pos;
+                    let (dx, dy) = norm_xy(mp[0] - hpos[0], mp[1] - hpos[1]);
+                    self.damage_monster(idx, dmg, [dx, dy], if pull { 0.0 } else { 2.5 }, true);
+                }
+                self.sound_events.push(SoundEvent::SkillCast);
+                hit_any
+            }
+            SkillEffect::Summon {
+                count,
+                max_active,
+                duration,
+                hp_frac,
+                dmg_mult,
+                speed,
+            } => {
+                let cap = max_active.max(1) as usize;
+                let passive_dmg = if self.hero.class == HeroClass::WitchDoctor {
+                    1.20
+                } else {
+                    1.0
+                };
+                let passive_hp = if self.hero.class == HeroClass::Necromancer {
+                    1.25
+                } else {
+                    1.0
+                };
+                let hp = (self.hero.max_hp * hp_frac * passive_hp).round().max(60.0);
+                let dmg = self.hero_effective_damage() * dmg_mult * passive_dmg;
+                for i in 0..count.max(1) {
+                    if self.summons.len() >= cap {
+                        self.summons.remove(0);
+                    }
+                    let ang = self.hero.yaw + (i as f32 - 0.5) * 1.1;
+                    let sp = self.scatter_drop_pos(
+                        [
+                            hpos[0] + ang.cos() * 4.5,
+                            hpos[1] + ang.sin() * 4.5,
+                            hpos[2],
+                        ],
+                        0.5,
+                        2.5,
+                    );
+                    let id = self.alloc_id();
+                    self.summons.push(SummonSim {
+                        id,
+                        owner_class: self.hero.class,
+                        pos: sp,
+                        yaw: self.hero.yaw,
+                        hp,
+                        max_hp: hp,
+                        damage: dmg,
+                        speed,
+                        ttl: duration,
+                        attack_cd: 0.2,
+                        state: AnimState::Idle,
+                        state_time: 0.0,
+                    });
+                    self.spawn_ring(sp, 0.8, 5.5, [c[0], c[1], c[2], 0.88], 0.34);
+                }
+                self.sound_events.push(SoundEvent::Summon);
+                true
+            }
+            SkillEffect::ChannelAoe { .. } => false,
+        }
+    }
 
-        let mut hit_any = false;
-        let mut targets = Vec::new();
-        for (i, m) in self.monsters.iter().enumerate() {
-            if !m.is_alive() {
+    fn step_projectiles(&mut self, dt: f32) {
+        let mut hits = Vec::new();
+        let mut alive = Vec::with_capacity(self.projectiles.len());
+        let mut projs = std::mem::take(&mut self.projectiles);
+        for mut p in projs.drain(..) {
+            if p.homing {
+                if let Some(ti) = self.nearest_alive_monster(p.pos, 26.0) {
+                    let mp = self.monsters[ti].pos;
+                    let (tx, ty) = norm_xy(mp[0] - p.pos[0], mp[1] - p.pos[1]);
+                    let blend = (6.5 * dt).clamp(0.0, 0.65);
+                    let (nx, ny) = norm_xy(
+                        p.dir[0] + (tx - p.dir[0]) * blend,
+                        p.dir[1] + (ty - p.dir[1]) * blend,
+                    );
+                    p.dir = [nx, ny];
+                }
+            }
+            let step = p.speed * dt;
+            p.pos[0] += p.dir[0] * step;
+            p.pos[1] += p.dir[1] * step;
+            if let Some(sq) = self.nav.sample(p.pos[0], p.pos[1]) {
+                p.pos[2] = sq.height + 3.6;
+            }
+            p.remaining_dist -= step;
+            let mut keep = p.remaining_dist > 0.0;
+            for (i, m) in self.monsters.iter().enumerate() {
+                if !m.is_alive() || p.hit_ids.contains(&m.id) {
+                    continue;
+                }
+                let r = p.radius + m.radius + 0.8;
+                if dist2_xy([p.pos[0], p.pos[1]], [m.pos[0], m.pos[1]]) <= r * r {
+                    p.hit_ids.push(m.id);
+                    hits.push((i, p.damage, p.dir, p.color, m.pos));
+                    if !p.pierce {
+                        keep = false;
+                        break;
+                    }
+                }
+            }
+            if keep {
+                alive.push(p);
+            }
+        }
+        self.projectiles = alive;
+        for (idx, dmg, dir, col, pos) in hits {
+            self.damage_monster(idx, dmg, dir, 1.8, false);
+            self.spawn_ring(pos, 0.8, 3.8, [col[0], col[1], col[2], 0.72], 0.16);
+        }
+    }
+
+    fn step_hazards(&mut self, dt: f32) {
+        let mut monster_hits: Vec<(usize, f32, f32)> = Vec::new();
+        let mut hero_dmg = 0.0f32;
+        let mut rings = Vec::new();
+        let hpos = self.hero.pos;
+        let mut keep = Vec::with_capacity(self.hazards.len());
+        let mut hazards = std::mem::take(&mut self.hazards);
+        for mut hz in hazards.drain(..) {
+            hz.age += dt;
+            if hz.age < hz.delay {
+                keep.push(hz);
                 continue;
             }
-            let vx = m.pos[0] - hpos[0];
-            let vy = m.pos[1] - hpos[1];
-            let d = (vx * vx + vy * vy).sqrt();
-            if d <= HERO_CLEAVE_RANGE + m.radius {
-                let dot = if d < 0.01 {
-                    1.0
+            hz.tick_timer -= dt;
+            if hz.tick_timer <= 0.0 {
+                let first = hz.age - hz.delay < dt * 1.5;
+                hz.tick_timer = hz.tick;
+                rings.push((
+                    hz.pos,
+                    if first { 2.0 } else { hz.radius * 0.55 },
+                    hz.radius,
+                    [
+                        hz.color[0],
+                        hz.color[1],
+                        hz.color[2],
+                        if first { 0.90 } else { 0.52 },
+                    ],
+                    0.28,
+                ));
+                let dmg = if first && hz.delay >= 0.3 {
+                    hz.damage * 1.35
                 } else {
-                    (vx * fx + vy * fy) / d
+                    hz.damage
                 };
-                if dot >= 0.15 || d <= m.radius + 3.5 {
-                    targets.push(i);
+                if hz.from_enemy {
+                    if self.hero.is_alive()
+                        && dist2_xy([hpos[0], hpos[1]], [hz.pos[0], hz.pos[1]])
+                            <= (hz.radius + HERO_RADIUS).powi(2)
+                    {
+                        hero_dmg += dmg;
+                    }
+                } else {
+                    for (i, m) in self.monsters.iter().enumerate() {
+                        if m.is_alive()
+                            && dist2_xy([m.pos[0], m.pos[1]], [hz.pos[0], hz.pos[1]])
+                                <= (hz.radius + m.radius).powi(2)
+                        {
+                            monster_hits.push((i, dmg, hz.slow_frac));
+                        }
+                    }
+                }
+            }
+            if hz.age < hz.delay + hz.duration {
+                keep.push(hz);
+            }
+        }
+        self.hazards = keep;
+        for (pos, r0, r1, col, dur) in rings {
+            self.spawn_ring(pos, r0, r1, col, dur);
+        }
+        for (idx, dmg, slow) in monster_hits {
+            if slow > 0.0 {
+                if let Some(m) = self.monsters.get_mut(idx) {
+                    m.slow_timer = m.slow_timer.max(0.6);
+                    m.slow_frac = m.slow_frac.max(slow);
+                }
+            }
+            self.damage_monster(idx, dmg, [0.0, 0.0], 0.0, false);
+        }
+        if hero_dmg > 0.0 {
+            self.apply_damage_to_hero(hero_dmg);
+        }
+    }
+
+    fn step_summons(&mut self, dt: f32) {
+        let mut hits: Vec<(usize, f32, [f32; 2])> = Vec::new();
+        let hpos = self.hero.pos;
+        let mut summons = std::mem::take(&mut self.summons);
+        for s in &mut summons {
+            s.ttl -= dt;
+            s.state_time += dt;
+            s.attack_cd = (s.attack_cd - dt).max(0.0);
+            if s.ttl <= 0.0 || s.hp <= 0.0 {
+                continue;
+            }
+            if let Some(ti) = self.nearest_alive_monster(s.pos, 48.0) {
+                let mp = self.monsters[ti].pos;
+                let dx = mp[0] - s.pos[0];
+                let dy = mp[1] - s.pos[1];
+                let d = (dx * dx + dy * dy).sqrt();
+                s.yaw = dy.atan2(dx);
+                if d <= 7.2 {
+                    if s.attack_cd <= 0.0 {
+                        s.attack_cd = 0.85;
+                        s.state = AnimState::Attack1;
+                        s.state_time = 0.0;
+                        let (nx, ny) = norm_xy(dx, dy);
+                        hits.push((ti, s.damage, [nx, ny]));
+                    } else if s.state_time > 0.45 {
+                        s.state = AnimState::Idle;
+                    }
+                } else {
+                    let (nx, ny) = norm_xy(dx, dy);
+                    slide_move(&self.nav, &mut s.pos, nx, ny, s.speed, dt);
+                    s.state = AnimState::Run;
+                }
+            } else {
+                // Follow hero loosely
+                let dx = hpos[0] - s.pos[0];
+                let dy = hpos[1] - s.pos[1];
+                let d = (dx * dx + dy * dy).sqrt();
+                if d > 10.5 {
+                    let (nx, ny) = norm_xy(dx, dy);
+                    slide_move(&self.nav, &mut s.pos, nx, ny, s.speed, dt);
+                    s.yaw = ny.atan2(nx);
+                    s.state = AnimState::Run;
+                } else {
+                    s.state = AnimState::Idle;
                 }
             }
         }
-        for i in targets {
-            hit_any = true;
-            let mp = self.monsters[i].pos;
-            let (dx, dy) = norm_xy(mp[0] - hpos[0], mp[1] - hpos[1]);
-            self.damage_monster(i, self.hero.damage_base, [dx, dy], 3.0, true);
-        }
-        if hit_any {
-            self.hero.fury = (self.hero.fury + HERO_CLEAVE_FURY).min(self.hero.max_fury);
-        } else {
-            self.hero.fury = (self.hero.fury + HERO_CLEAVE_FURY * 0.35).min(self.hero.max_fury);
+        summons.retain(|s| s.ttl > 0.0 && s.hp > 0.0);
+        self.summons = summons;
+        for (idx, dmg, dir) in hits {
+            self.damage_monster(idx, dmg, dir, 1.0, false);
         }
     }
 
@@ -1018,7 +1714,12 @@ impl CombatWorld {
             if !m.is_alive() {
                 return;
             }
-            m.hp = (m.hp - dmg).max(0.0);
+            let eff_dmg = if m.shield_timer > 0.0 {
+                (dmg * 0.25).max(1.0)
+            } else {
+                dmg
+            };
+            m.hp = (m.hp - eff_dmg).max(0.0);
             m.hit_flash = 0.12;
             // Wake aggroed monster
             if m.state == AnimState::Idle {
@@ -1143,12 +1844,24 @@ impl CombatWorld {
         let hpos = self.hero.pos;
         let hero_alive = self.hero.is_alive();
         let mut wake_points: Vec<[f32; 2]> = Vec::new();
-        let mut hero_hits: Vec<f32> = Vec::new();
+        let mut hero_hits: Vec<(f32, bool)> = Vec::new();
+        let mut new_hazards: Vec<HazardZoneSim> = Vec::new();
+        let mut new_rings = Vec::new();
 
         for m in &mut self.monsters {
             m.state_time += dt;
             m.hit_flash = (m.hit_flash - dt).max(0.0);
             m.attack_cd = (m.attack_cd - dt).max(0.0);
+            m.shield_timer = (m.shield_timer - dt).max(0.0);
+            m.stun_timer = (m.stun_timer - dt).max(0.0);
+            m.freeze_timer = (m.freeze_timer - dt).max(0.0);
+            m.slow_timer = (m.slow_timer - dt).max(0.0);
+            if m.slow_timer <= 0.0 {
+                m.slow_frac = 0.0;
+            }
+            if m.is_elite && !m.affixes.is_empty() {
+                m.affix_cd = (m.affix_cd - dt).max(0.0);
+            }
 
             if m.state == AnimState::Death {
                 m.death_timer -= dt;
@@ -1161,10 +1874,72 @@ impl CombatWorld {
                 }
                 continue;
             }
+            if m.freeze_timer > 0.0 || m.stun_timer > 0.0 {
+                continue;
+            }
 
             let dx = hpos[0] - m.pos[0];
             let dy = hpos[1] - m.pos[1];
             let d = (dx * dx + dy * dy).sqrt();
+
+            // Periodic elite affix trigger when engaged
+            if m.is_elite && m.state != AnimState::Idle && m.affix_cd <= 0.0 && d <= m.aggro_range {
+                m.affix_cd = 5.2;
+                let pick_idx = ((m.id as usize) + (m.state_time as usize)) % m.affixes.len().max(1);
+                if let Some(&aff) = m.affixes.get(pick_idx) {
+                    let col = aff.color_rgba();
+                    match aff {
+                        EliteAffix::Frozen | EliteAffix::Arcane | EliteAffix::Jailer => {
+                            new_hazards.push(HazardZoneSim {
+                                pos: hpos,
+                                radius: if aff == EliteAffix::Frozen { 7.5 } else { 6.2 },
+                                damage: m.damage * 0.65,
+                                tick: 0.75,
+                                tick_timer: 0.0,
+                                age: 0.0,
+                                delay: 0.95,
+                                duration: 1.4,
+                                slow_frac: 0.0,
+                                from_enemy: true,
+                                color: col,
+                            });
+                            new_rings.push((hpos, 1.5, 7.5, col, 0.95));
+                        }
+                        EliteAffix::Molten => {
+                            new_hazards.push(HazardZoneSim {
+                                pos: m.pos,
+                                radius: 6.0,
+                                damage: m.damage * 0.45,
+                                tick: 0.45,
+                                tick_timer: 0.0,
+                                age: 0.0,
+                                delay: 0.25,
+                                duration: 2.2,
+                                slow_frac: 0.0,
+                                from_enemy: true,
+                                color: col,
+                            });
+                        }
+                        EliteAffix::Shielding => {
+                            m.shield_timer = 2.6;
+                            new_rings.push((m.pos, 1.5, 6.5, col, 0.55));
+                        }
+                        EliteAffix::Teleporter if d > 12.0 => {
+                            let (nx, ny) = norm_xy(dx, dy);
+                            let tx = hpos[0] - nx * 7.5;
+                            let ty = hpos[1] - ny * 7.5;
+                            if let Some(sq) = self.nav.sample(tx, ty) {
+                                if sq.is_walkable() {
+                                    new_rings.push((m.pos, 1.0, 5.5, col, 0.35));
+                                    m.pos = [tx, ty, sq.height];
+                                    new_rings.push((m.pos, 5.5, 1.0, col, 0.35));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
 
             match m.state {
                 AnimState::Idle => {
@@ -1184,7 +1959,11 @@ impl CombatWorld {
                     if !m.attack_hit_done && m.state_time >= MONSTER_ATTACK_HIT_TIME {
                         m.attack_hit_done = true;
                         if d <= m.attack_range + 2.8 {
-                            hero_hits.push(m.damage);
+                            let vamp = m.affixes.contains(&EliteAffix::Vampiric);
+                            hero_hits.push((m.damage, vamp));
+                            if vamp {
+                                m.hp = (m.hp + m.damage * 0.6).min(m.max_hp);
+                            }
                         }
                     }
                     if m.state_time >= MONSTER_ATTACK_DURATION {
@@ -1212,7 +1991,8 @@ impl CombatWorld {
                         m.attack_hit_done = false;
                     } else if d > m.attack_range * 0.78 {
                         let (nx, ny) = norm_xy(dx, dy);
-                        let moved = slide_move(&self.nav, &mut m.pos, nx, ny, m.move_speed, dt);
+                        let eff_spd = m.move_speed * (1.0 - m.slow_frac).clamp(0.35, 1.0);
+                        let moved = slide_move(&self.nav, &mut m.pos, nx, ny, eff_spd, dt);
                         if !moved {
                             // Subtle perpendicular steer around blocked NavMesh corners
                             let sgn = if (m.id & 1) == 0 { 1.0 } else { -1.0 };
@@ -1221,7 +2001,7 @@ impl CombatWorld {
                                 &mut m.pos,
                                 -ny * sgn,
                                 nx * sgn,
-                                m.move_speed * 0.7,
+                                eff_spd * 0.7,
                                 dt,
                             );
                         }
@@ -1245,33 +2025,57 @@ impl CombatWorld {
             }
         }
 
+        self.hazards.extend(new_hazards);
+        for (pos, r0, r1, col, dur) in new_rings {
+            self.spawn_ring(pos, r0, r1, col, dur);
+        }
+
         // Apply damage to hero
-        for raw in hero_hits {
-            if !self.hero.is_alive() || self.hero.invuln_timer > 0.0 {
-                break;
-            }
-            let dmg = (raw - self.hero.armor).max(2.0).round();
-            self.hero.hp = (self.hero.hp - dmg).max(0.0);
-            self.hero.hit_flash = 0.14;
-            self.hero.invuln_timer = 0.25;
-            self.sound_events.push(SoundEvent::HeroHit);
-            let p = self.hero.pos;
-            self.popups.push(DamagePopup {
-                pos: [p[0], p[1], p[2] + 8.5],
-                value: dmg as i32,
-                kind: PopupKind::HeroHit,
-                age: 0.0,
-                max_age: 0.75,
-            });
-            if self.hero.hp <= 0.0 {
-                self.hero.state = AnimState::Death;
-                self.hero.state_time = 0.0;
-                self.spawn_ring(p, 1.5, 14.0, [0.95, 0.12, 0.12, 0.90], 0.55);
-            }
+        for (raw, _vamp) in hero_hits {
+            self.apply_damage_to_hero(raw);
         }
 
         self.monsters
             .retain(|m| m.state != AnimState::Death || m.death_timer > 0.0);
+    }
+
+    fn apply_damage_to_hero(&mut self, raw: f32) {
+        if !self.hero.is_alive() || self.hero.invuln_timer > 0.0 {
+            return;
+        }
+        let barb_mit = if self.hero.class == HeroClass::Barbarian {
+            0.85
+        } else {
+            1.0
+        };
+        let mut dmg = ((raw * barb_mit) - (self.hero.armor + self.hero.buff_armor_bonus))
+            .max(2.0)
+            .round();
+        if self.hero.shield_hp > 0.0 {
+            let absorbed = self.hero.shield_hp.min(dmg);
+            self.hero.shield_hp -= absorbed;
+            dmg -= absorbed;
+        }
+        if dmg <= 0.0 {
+            return;
+        }
+        self.hero.hp = (self.hero.hp - dmg).max(0.0);
+        self.hero.hit_flash = 0.14;
+        self.hero.invuln_timer = 0.25;
+        self.sound_events.push(SoundEvent::HeroHit);
+        let p = self.hero.pos;
+        self.popups.push(DamagePopup {
+            pos: [p[0], p[1], p[2] + 8.5],
+            value: dmg as i32,
+            kind: PopupKind::HeroHit,
+            age: 0.0,
+            max_age: 0.75,
+        });
+        if self.hero.hp <= 0.0 {
+            self.hero.state = AnimState::Death;
+            self.hero.state_time = 0.0;
+            self.spawn_ring(p, 1.5, 14.0, [0.95, 0.12, 0.12, 0.90], 0.55);
+        }
     }
 
     fn resolve_separation(&mut self) {
@@ -1373,6 +2177,7 @@ impl CombatWorld {
                     cleave_held: d <= HERO_CLEAVE_RANGE,
                     whirlwind_held: d <= HERO_WW_RANGE && self.hero.fury >= 30.0,
                     dash_pressed: !dashed && d > 16.0,
+                    skill3_pressed: false,
                     potion_pressed: self.hero.hp < self.hero.max_hp * 0.6,
                     pickup_pressed: false,
                     dt: 1.0 / 30.0,
@@ -1482,7 +2287,7 @@ impl CombatWorld {
         // Save/load JSON roundtrip.
         let save = SaveData {
             version: SAVE_FORMAT_VERSION,
-            hero_class: "Barbarian".into(),
+            hero_class: self.hero.class.id().into(),
             area_id: self.area_id.clone(),
             level: self.hero.level,
             xp: self.hero.xp,
@@ -1511,6 +2316,114 @@ impl CombatWorld {
             sound_events,
         })
     }
+
+    /// Headless M3 smoke test: cycle through all 7 hero classes, trigger every skill slot,
+    /// and verify projectiles, ground hazards, summons, CC/buffs, elite affixes, and NavMesh bounds.
+    pub fn run_skills_smoke(
+        &mut self,
+        table: &[MonsterStats],
+        power_names: &HashMap<i32, String>,
+    ) -> Result<Vec<ClassSmokeRow>, String> {
+        let spawn = self.hero.pos;
+        let mut rows = Vec::with_capacity(HeroClass::ALL.len());
+        let mut total_proj = 0usize;
+        let mut total_haz = 0usize;
+        let mut total_sum = 0usize;
+        let mut elites_with_affix = 0usize;
+
+        for cls in HeroClass::ALL {
+            self.hero.respawn(spawn);
+            self.hero.kills = 0;
+            self.hero
+                .set_class(cls, power_names, &self.exp_table.clone());
+            self.projectiles.clear();
+            self.hazards.clear();
+            self.summons.clear();
+            self.drops.clear();
+            self.spawn_wave(table, 10);
+            elites_with_affix += self
+                .monsters
+                .iter()
+                .filter(|m| m.is_elite && !m.affixes.is_empty())
+                .count();
+
+            let pref = cls.preferred_combat_range();
+            let mut max_dmg = 0.0f32;
+            let mut peak_proj = 0usize;
+            let mut peak_haz = 0usize;
+            let mut peak_sum = 0usize;
+
+            for tick in 0..180u32 {
+                let inp = if let Some(ti) = self.nearest_alive_monster(self.hero.pos, 300.0) {
+                    let mp = self.monsters[ti].pos;
+                    let dx = mp[0] - self.hero.pos[0];
+                    let dy = mp[1] - self.hero.pos[1];
+                    let d = (dx * dx + dy * dy).sqrt();
+                    CombatInput {
+                        move_x: if d > pref * 0.72 { dx } else { 0.0 },
+                        move_y: if d > pref * 0.72 { dy } else { 0.0 },
+                        cleave_pressed: d <= pref + 6.0 && tick.is_multiple_of(5),
+                        cleave_held: d <= pref + 6.0,
+                        whirlwind_held: d <= pref + 4.0 && tick % 24 < 12,
+                        dash_pressed: tick == 8 || tick == 96,
+                        skill3_pressed: tick == 14 || tick == 110,
+                        potion_pressed: self.hero.hp < self.hero.max_hp * 0.65,
+                        pickup_pressed: false,
+                        dt: 1.0 / 30.0,
+                    }
+                } else {
+                    CombatInput {
+                        dt: 1.0 / 30.0,
+                        ..Default::default()
+                    }
+                };
+                self.step(inp);
+                if !self.nav.is_walkable(self.hero.pos[0], self.hero.pos[1]) {
+                    return Err(format!("{} escaped NavMesh during skills smoke", cls.id()));
+                }
+                peak_proj = peak_proj.max(self.projectiles.len());
+                peak_haz = peak_haz.max(self.hazards.len());
+                peak_sum = peak_sum.max(self.summons.len());
+                for m in &self.monsters {
+                    max_dmg = max_dmg.max(m.max_hp - m.hp);
+                }
+            }
+            if self.hero.kills == 0 && max_dmg <= 0.0 {
+                return Err(format!("{} dealt 0 damage in skills smoke", cls.id()));
+            }
+            total_proj += peak_proj;
+            total_haz += peak_haz;
+            total_sum += peak_sum;
+            rows.push(ClassSmokeRow {
+                class: cls,
+                kills: self.hero.kills,
+                max_dmg,
+                peak_proj,
+                peak_haz,
+                peak_sum,
+            });
+        }
+
+        if total_proj == 0 || total_haz == 0 || total_sum == 0 {
+            return Err(format!(
+                "missing skill primitive coverage (proj={total_proj}, haz={total_haz}, sum={total_sum})"
+            ));
+        }
+        if elites_with_affix == 0 {
+            return Err("no elite monster rolled affixes".into());
+        }
+        Ok(rows)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ClassSmokeRow {
+    pub class: HeroClass,
+    pub kills: u32,
+    pub max_dmg: f32,
+    pub peak_proj: usize,
+    pub peak_haz: usize,
+    pub peak_sum: usize,
 }
 
 #[derive(Clone, Debug)]

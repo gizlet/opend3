@@ -10,9 +10,12 @@ use crate::animset::AnimSet;
 use crate::appearance::Appearance;
 use crate::casc::CascArchive;
 use crate::gamebalance::GameBalance;
+use crate::globals::Globals;
 use crate::markerset::MarkerSet;
 use crate::monster::Monster;
+use crate::power::Power;
 use crate::scene::Scene;
+use crate::skillkit::SkillKit;
 use crate::soundbank::{Sound, SoundBank};
 use crate::stringlist::StringList;
 use crate::{read_sno_header, SnoGroup};
@@ -98,7 +101,7 @@ pub fn audit_archive(
 
 fn parser_mode_label(group: i32) -> &'static str {
     match group {
-        1 | 6 | 8 | 9 | 20 | 24 | 25 | 33 | 40 | 41 | 42 => "full",
+        1 | 6 | 8 | 9 | 20 | 21 | 24 | 25 | 29 | 33 | 39 | 40 | 41 | 42 => "full",
         _ => "header",
     }
 }
@@ -110,9 +113,12 @@ fn parse_one(group: i32, raw: &[u8]) -> std::result::Result<(), String> {
         8 => AnimSet::parse(raw).map(|_| ()),
         9 => Appearance::parse(raw).map(|_| ()),
         20 => GameBalance::parse(raw).map(|_| ()),
+        21 => Globals::parse(raw).map(|_| ()),
         24 => MarkerSet::parse(raw).map(|_| ()),
         25 => Monster::parse(raw).map(|_| ()),
+        29 => Power::parse(raw).map(|_| ()),
         33 => Scene::parse(raw).map(|_| ()),
+        39 => SkillKit::parse(raw).map(|_| ()),
         40 => Sound::parse(raw).map(|_| ()),
         41 => SoundBank::parse(raw).map(|_| ()),
         42 => StringList::parse(raw).map(|_| ()),

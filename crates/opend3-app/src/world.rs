@@ -15,8 +15,8 @@ use opend3_pack::preset::{
     collect_scene_props, load_area_preset, resolve_area_title, resolve_hero_appearance_sno,
 };
 use opend3_pack::{
-    npc_role, PackRuntime, PackedAnimClip, PackedItemTemplate, PackedMonsterArchetype,
-    PackedTownNpc, ANIM_IDLE, ANIM_SLOT_COUNT,
+    npc_role, PackRuntime, PackedAnimClip, PackedHeroAnims, PackedItemTemplate,
+    PackedMonsterArchetype, PackedTownNpc, ANIM_IDLE, ANIM_SLOT_COUNT,
 };
 use opend3_render::hud::MINIMAP_SIZE;
 use opend3_render::math::{
@@ -26,10 +26,11 @@ use opend3_render::skin::{SkinInstance, SkinTemplate};
 use opend3_render::{CullSphere, DrawCall, FrameStats, FxBeam, FxOrb, GpuAppearance, Renderer};
 use opend3_sim::combat::{
     AnimState, CombatInput, CombatWorld, HeroSim, MonsterStats, PopupKind, SoundEvent,
-    HERO_CLEAVE_RANGE, HERO_WW_MIN_FURY, HERO_WW_RANGE,
+    HERO_CLEAVE_RANGE,
 };
 use opend3_sim::items::{DropKind, EquipSlot, ItemRarity, ItemTemplate};
 use opend3_sim::save::{SaveData, DEFAULT_SAVE_FILE, SAVE_FORMAT_VERSION};
+use opend3_sim::skills::{HeroClass, SkillEffect};
 use opend3_sim::{NavTile, NavWorld};
 
 use crate::audio::{verify_audio_pack, GameAudio};
@@ -41,14 +42,16 @@ use crate::{
     SCANCODE_S, SCANCODE_UP, SCANCODE_W,
 };
 
+const SCANCODE_C: usize = 6;
 const SCANCODE_F: usize = 9;
 const SCANCODE_G: usize = 10;
 const SCANCODE_I: usize = 12;
 const SCANCODE_J: usize = 13;
 const SCANCODE_K: usize = 14;
-const SCANCODE_L: usize = 15;
 const SCANCODE_M: usize = 16;
+const SCANCODE_P: usize = 19;
 const SCANCODE_R: usize = 21;
+const SCANCODE_U: usize = 24;
 const SCANCODE_Y: usize = 28;
 const SCANCODE_1: usize = 30;
 const SCANCODE_2: usize = 31;
@@ -277,6 +280,7 @@ struct LoadedAreaGpu {
     /// `(prop_index, SkinInstance)` for animated town NPCs.
     npc_skins: HashMap<usize, SkinInstance>,
     monster_skins: HashMap<u32, SkinInstance>,
+    summon_skins: HashMap<u32, SkinInstance>,
     area_title: String,
     clear_rgba: [f32; 4],
     default_yaw: f32,
@@ -298,6 +302,9 @@ impl LoadedAreaGpu {
             inst.destroy(gpu);
         }
         for inst in self.monster_skins.into_values() {
+            inst.destroy(gpu);
+        }
+        for inst in self.summon_skins.into_values() {
             inst.destroy(gpu);
         }
     }
@@ -369,6 +376,7 @@ fn load_area_state(
         props: meta.props,
         npc_skins,
         monster_skins: HashMap::new(),
+        summon_skins: HashMap::new(),
         area_title: meta.area_title,
         clear_rgba: meta.clear_rgba,
         default_yaw: meta.default_yaw,
@@ -468,13 +476,29 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         WorldSource::Casc(_) => Vec::new(),
     };
 
-    let (item_templates, exp_table, town_npcs) = match &source {
+    let (item_templates, exp_table, town_npcs, hero_anims_map, power_names) = match &source {
         WorldSource::Pack(pack) => (
             convert_item_templates(&pack.catalog.items()),
             pack.catalog.exp_table(),
             pack.catalog.town_npcs(),
+            pack.catalog
+                .hero_anims()
+                .into_iter()
+                .map(|h| (h.hero_id.clone(), h))
+                .collect::<HashMap<String, PackedHeroAnims>>(),
+            pack.catalog
+                .powers()
+                .into_iter()
+                .map(|p| (p.sno_id, p.display_name))
+                .collect::<HashMap<i32, String>>(),
         ),
-        WorldSource::Casc(_) => (Vec::new(), Vec::new(), Vec::new()),
+        WorldSource::Casc(_) => (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            HashMap::new(),
+        ),
     };
 
     if opts.test_audio {
@@ -486,6 +510,40 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         };
         let n = verify_audio_pack(aud)?;
         println!("PASS --test-audio | verified {n} SFX/BGM clips");
+        return Ok(());
+    }
+
+    if opts.test_skills {
+        if monster_stats.is_empty() {
+            return Err(
+                "--test-skills requires a packed `.opend3/` dataset with monster archetypes".into(),
+            );
+        }
+        let spawn = initial_meta
+            .nav
+            .find_spawn(initial_meta.spawn_hint)
+            .ok_or_else(|| "no walkable spawn square".to_string())?;
+        let mut world = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
+        world.exp_table = exp_table;
+        let rows = world.run_skills_smoke(&monster_stats, &power_names)?;
+        for r in &rows {
+            println!(
+                "  class {:12} ({}) | kills={} max_dmg={:.0} proj={} haz={} sum={}",
+                r.class.id(),
+                r.class.name_zh(),
+                r.kills,
+                r.max_dmg,
+                r.peak_proj,
+                r.peak_haz,
+                r.peak_sum
+            );
+        }
+        println!(
+            "PASS --test-skills | verified {}/7 hero classes, heroes_packed={}, powers={}",
+            rows.len(),
+            hero_anims_map.len(),
+            power_names.len()
+        );
         return Ok(());
     }
 
@@ -596,7 +654,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     let mut clips: HashMap<(i32, i32), PackedAnimClip> = HashMap::new();
     let mut weapon_apps: HashMap<i32, GpuAppearance> = HashMap::new();
 
-    let (hero_app_sno, hero_weapon_sno, hero_anims) = match &source {
+    let (mut hero_app_sno, mut hero_weapon_sno, mut hero_anims) = match &source {
         WorldSource::Pack(pack) => (
             pack.world.hero_app_sno(),
             pack.world.hero_weapon_app_sno(),
@@ -690,12 +748,42 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     world.item_templates = item_templates.clone();
     world.exp_table = exp_table.clone();
     world.hero.default_weapon_app_sno = hero_weapon_sno;
+    let mut desired_class = opts
+        .hero_class
+        .as_deref()
+        .and_then(HeroClass::from_str_loose)
+        .unwrap_or(HeroClass::Barbarian);
     if let Some(ref sv) = loaded_save {
         world.hero.level = sv.level.max(1);
         world.hero.xp = sv.xp;
         world.hero.kills = sv.kills;
         world.hero.inventory = sv.inventory.clone();
+        if opts.hero_class.is_none() {
+            if let Some(saved_cls) = HeroClass::from_str_loose(&sv.hero_class) {
+                desired_class = saved_cls;
+            }
+        }
     }
+    world
+        .hero
+        .set_class(desired_class, &power_names, &world.exp_table.clone());
+    switch_hero_visuals(
+        &source,
+        &hero_anims_map,
+        desired_class,
+        &mut renderer,
+        &mut gpu,
+        &mut skin_templates,
+        &mut clips,
+        &mut weapon_apps,
+        &mut hero_app_sno,
+        &mut hero_weapon_sno,
+        &mut hero_anims,
+        &mut hero_skin,
+        &mut hero_static,
+        view_max_tex,
+    );
+    world.hero.default_weapon_app_sno = hero_weapon_sno;
     world.hero.recompute_stats(&world.exp_table);
     world.hero.hp = world.hero.max_hp;
     let initial_muted = loaded_save.as_ref().is_some_and(|s| s.muted);
@@ -733,27 +821,31 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
 
     // Optional deterministic combat bot steps before taking an action screenshot.
     if opts.sim_ticks > 0 {
+        let pref = world.hero.class.preferred_combat_range();
         for tick in 0..opts.sim_ticks {
             let inp = if let Some(ti) = world.nearest_alive_monster(world.hero.pos, 300.0) {
                 let mp = world.monsters[ti].pos;
                 let dx = mp[0] - world.hero.pos[0];
                 let dy = mp[1] - world.hero.pos[1];
                 let d = (dx * dx + dy * dy).sqrt();
+                let is_summon = matches!(world.hero.skills[3].effect, SkillEffect::Summon { .. });
                 CombatInput {
-                    move_x: dx,
-                    move_y: dy,
-                    cleave_pressed: d <= HERO_CLEAVE_RANGE && tick % 4 == 0,
-                    cleave_held: d <= HERO_CLEAVE_RANGE,
-                    whirlwind_held: d <= HERO_WW_RANGE
-                        && tick > opts.sim_ticks.saturating_sub(18)
-                        && world.hero.fury >= HERO_WW_MIN_FURY,
+                    move_x: if d > pref * 0.72 { dx } else { 0.0 },
+                    move_y: if d > pref * 0.72 { dy } else { 0.0 },
+                    cleave_pressed: d <= pref + 8.0 && tick.is_multiple_of(4),
+                    cleave_held: d <= pref + 8.0,
+                    whirlwind_held: d <= pref + 6.0 && tick % 20 < 12,
                     dash_pressed: tick == 4 && d > 18.0,
+                    skill3_pressed: (is_summon && tick == 10)
+                        || tick == opts.sim_ticks.saturating_sub(14).max(12),
                     potion_pressed: world.hero.hp < world.hero.max_hp * 0.6,
                     pickup_pressed: false,
                     dt: 1.0 / 30.0,
                 }
             } else {
                 CombatInput {
+                    skill3_pressed: tick == 4
+                        && matches!(world.hero.skills[3].effect, SkillEffect::Summon { .. }),
                     dt: 1.0 / 30.0,
                     ..Default::default()
                 }
@@ -766,6 +858,13 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             &archetypes,
             &skin_templates,
             &mut area_gpu.monster_skins,
+        );
+        sync_summon_skins(
+            &mut gpu,
+            &world,
+            &archetypes,
+            &skin_templates,
+            &mut area_gpu.summon_skins,
         );
     }
 
@@ -817,7 +916,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     if let Some(ref pname) = opts.ui_panel {
         let p = UiPanel::parse(pname);
         if p != UiPanel::None {
-            if world.hero.inventory.bag.is_empty() {
+            if world.hero.inventory.bag.is_empty() && p != UiPanel::Skills {
                 let hp = world.hero.pos;
                 for (slot, r) in [
                     (EquipSlot::Weapon, ItemRarity::Legendary),
@@ -832,6 +931,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 world.drops.clear();
             }
             ui.open(p, &mut world);
+            if pname.eq_ignore_ascii_case("class") || pname.eq_ignore_ascii_case("classes") {
+                ui.tab = 1;
+                ui.cursor = world.hero.class as usize;
+            }
         }
     }
 
@@ -946,16 +1049,20 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     let mut prev_b = false;
     let mut prev_y = false;
     let mut prev_l1 = false;
+    let mut prev_r1 = false;
     let mut prev_dpad = [false; 4];
     let mut frame_idx: u32 = 0;
 
     'main_loop: loop {
         let mut cleave_pressed = false;
         let mut dash_pressed = false;
+        let mut skill3_pressed = false;
         let mut potion_pressed = false;
         let mut interact_pressed = false;
         let mut respawn_pressed = false;
         let mut toggle_inv = false;
+        let mut toggle_skills = false;
+        let mut open_classes = false;
         let mut ui_confirm = false;
         let mut ui_tab = false;
         let mut ui_salvage_bulk = false;
@@ -985,6 +1092,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                         if ui.is_open() {
                             match scancode {
                                 SCANCODE_I => toggle_inv = true,
+                                SCANCODE_P => toggle_skills = true,
                                 SCANCODE_TAB => ui_tab = true,
                                 SCANCODE_RETURN | SCANCODE_SPACE | SCANCODE_J => ui_confirm = true,
                                 SCANCODE_Y => ui_salvage_bulk = true,
@@ -998,9 +1106,12 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                             match scancode {
                                 SCANCODE_H => show_telemetry = !show_telemetry,
                                 SCANCODE_I | SCANCODE_TAB => toggle_inv = true,
+                                SCANCODE_P => toggle_skills = true,
+                                SCANCODE_C => open_classes = true,
                                 SCANCODE_G => interact_pressed = true,
                                 SCANCODE_J => cleave_pressed = true,
-                                SCANCODE_SPACE | SCANCODE_L => dash_pressed = true,
+                                SCANCODE_SPACE => dash_pressed = true,
+                                SCANCODE_U => skill3_pressed = true,
                                 SCANCODE_F => potion_pressed = true,
                                 SCANCODE_R => respawn_pressed = true,
                                 SCANCODE_M => {
@@ -1074,6 +1185,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         let btn_x = inp.mapped.down(Button::X);
         let btn_y = inp.mapped.down(Button::Y);
         let btn_l1 = inp.mapped.down(Button::L1);
+        let btn_r1 = inp.mapped.down(Button::R1);
         let dpad = [
             inp.mapped.down(Button::Left),
             inp.mapped.down(Button::Right),
@@ -1136,6 +1248,9 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             if btn_y && !prev_y {
                 potion_pressed = true;
             }
+            if btn_r1 && !prev_r1 {
+                skill3_pressed = true;
+            }
         }
         prev_select = sel;
         prev_start = start_btn;
@@ -1143,14 +1258,27 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         prev_b = btn_b;
         prev_y = btn_y;
         prev_l1 = btn_l1;
+        prev_r1 = btn_r1;
         prev_dpad = dpad;
 
         if toggle_inv {
-            if ui.is_open() {
+            if ui.panel == UiPanel::Inventory {
                 ui.close();
             } else {
                 ui.open(UiPanel::Inventory, &mut world);
             }
+        }
+        if toggle_skills {
+            if ui.panel == UiPanel::Skills {
+                ui.close();
+            } else {
+                ui.open(UiPanel::Skills, &mut world);
+            }
+        }
+        if open_classes {
+            ui.open(UiPanel::Skills, &mut world);
+            ui.tab = 1;
+            ui.cursor = world.hero.class as usize;
         }
         if ui.is_open() {
             if ui_move != (0, 0) {
@@ -1166,6 +1294,35 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             if ui_salvage_bulk {
                 ui.salvage_bulk(&mut world);
             }
+        }
+        if let Some(next_cls) = ui.pending_class_switch.take() {
+            world.summons.clear();
+            world
+                .hero
+                .set_class(next_cls, &power_names, &world.exp_table.clone());
+            switch_hero_visuals(
+                &source,
+                &hero_anims_map,
+                next_cls,
+                &mut renderer,
+                &mut gpu,
+                &mut skin_templates,
+                &mut clips,
+                &mut weapon_apps,
+                &mut hero_app_sno,
+                &mut hero_weapon_sno,
+                &mut hero_anims,
+                &mut hero_skin,
+                &mut hero_static,
+                view_max_tex,
+            );
+            world.hero.default_weapon_app_sno = hero_weapon_sno;
+            world.hero.recompute_stats(&world.exp_table);
+            world.hero.hp = world.hero.max_hp;
+            world.push_toast(
+                format!("已切换职业：{}", next_cls.name_zh()),
+                next_cls.accent_rgba(),
+            );
         }
         if interact_pressed && !ui.is_open() && !world.try_pickup_nearest_item(14.0) {
             if let Some(npc) = find_nearby_npc(&town_npcs, &world.area_id, world.hero.pos, 18.0) {
@@ -1256,10 +1413,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             sy -= 1.0;
         }
 
-        if inp.mapped.down(Button::L1) || keys[SCANCODE_Q] {
+        if keys[SCANCODE_Q] {
             yaw -= 75.0 * dt;
         }
-        if inp.mapped.down(Button::R1) || keys[SCANCODE_E] {
+        if keys[SCANCODE_E] {
             yaw += 75.0 * dt;
         }
         if inp.mapped.down(Button::R2) || keys[SCANCODE_EQUALS] {
@@ -1283,6 +1440,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 cleave_held: (btn_a || keys[SCANCODE_J] || mouse_left) && !interact_pressed,
                 whirlwind_held: btn_x || keys[SCANCODE_K] || mouse_right,
                 dash_pressed,
+                skill3_pressed,
                 potion_pressed,
                 pickup_pressed: false,
                 dt,
@@ -1314,6 +1472,13 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 &archetypes,
                 &skin_templates,
                 &mut area_gpu.monster_skins,
+            );
+            sync_summon_skins(
+                &mut gpu,
+                &world,
+                &archetypes,
+                &skin_templates,
+                &mut area_gpu.summon_skins,
             );
         }
 
@@ -1593,6 +1758,12 @@ fn render_frame(
             [2.6, 2.2, 2.0, 1.0]
         } else if !m.is_alive() {
             [0.62, 0.62, 0.68, 1.0]
+        } else if m.freeze_timer > 0.0 {
+            [0.55, 1.25, 1.85, 1.0]
+        } else if m.stun_timer > 0.0 {
+            [1.65, 1.48, 0.72, 1.0]
+        } else if m.shield_timer > 0.0 {
+            [1.85, 1.70, 0.85, 1.0]
         } else if m.is_elite {
             [1.30, 1.12, 0.62, 1.0]
         } else {
@@ -1631,6 +1802,48 @@ fn render_frame(
                     ));
                 }
             }
+        }
+    }
+
+    // Summons (reusing Skeleton archetype skinned with ethereal class tint)
+    if let Some(s_arch) = archetypes.get(2).or_else(|| archetypes.first()) {
+        if let Some(tmpl) = skin_templates.get(&s_arch.app_sno) {
+            for s in &world.summons {
+                if let Some(inst) = area_gpu.summon_skins.get_mut(&s.id) {
+                    if let Some(clip) = pick_clip(clips, s_arch.app_sno, &s_arch.anims, s.state) {
+                        inst.update_staggered(
+                            gpu,
+                            tmpl,
+                            clip,
+                            s.state_time * 1.15,
+                            s.state.is_looping(),
+                            now_sec,
+                            frame_idx,
+                            force_skin,
+                        );
+                    }
+                }
+            }
+        }
+        for s in &world.summons {
+            let ac = s.owner_class.accent_rgba();
+            let model = from_quat_pos_scale(rotation_z(s.yaw), s.pos, 0.88);
+            if let Some(inst) = area_gpu.summon_skins.get(&s.id) {
+                draws.push(DrawCall {
+                    appearance: &inst.appearance,
+                    model,
+                    tint: [
+                        0.55 + ac[0] * 0.95,
+                        0.55 + ac[1] * 0.95,
+                        0.55 + ac[2] * 0.95,
+                        1.0,
+                    ],
+                    use_lightmap: false,
+                    lm_gain: 1.0,
+                });
+            }
+            shadows.push((s.pos, 1.7));
+            fx_rings.push((s.pos, 2.5, [ac[0], ac[1], ac[2], 0.52]));
         }
     }
 
@@ -1684,6 +1897,57 @@ fn render_frame(
     let mut fx_beams = Vec::new();
     let mut fx_orbs = Vec::new();
     let pulse = (now_sec as f32 * 3.6).sin() * 0.5 + 0.5;
+    if world.hero.buff_timer > 0.0 || world.hero.shield_hp > 0.0 {
+        let ac = world.hero.class.accent_rgba();
+        fx_rings.push((
+            world.hero.pos,
+            4.2 + pulse * 0.5,
+            [ac[0], ac[1], ac[2], 0.65],
+        ));
+    }
+    for p in &world.projectiles {
+        fx_orbs.push(FxOrb {
+            pos: p.pos,
+            radius: p.radius * (0.95 + pulse * 0.15),
+            color: [p.color[0], p.color[1], p.color[2], 0.96],
+        });
+        fx_orbs.push(FxOrb {
+            pos: [
+                p.pos[0] - p.dir[0] * 2.2,
+                p.pos[1] - p.dir[1] * 2.2,
+                p.pos[2],
+            ],
+            radius: p.radius * 0.55,
+            color: [p.color[0], p.color[1], p.color[2], 0.52],
+        });
+    }
+    for hz in &world.hazards {
+        let c = hz.color;
+        if hz.age < hz.delay {
+            let frac = (hz.age / hz.delay.max(0.01)).clamp(0.0, 1.0);
+            fx_rings.push((hz.pos, hz.radius, [c[0], c[1], c[2], 0.72]));
+            fx_rings.push((hz.pos, hz.radius * frac, [1.0, 0.95, 0.85, 0.65]));
+            // Falling meteor/orb visual during telegraph delay
+            if !hz.from_enemy && hz.delay >= 0.3 {
+                fx_orbs.push(FxOrb {
+                    pos: [hz.pos[0], hz.pos[1], hz.pos[2] + (1.0 - frac) * 32.0 + 2.0],
+                    radius: 3.4,
+                    color: [c[0], c[1], c[2], 0.98],
+                });
+            }
+        } else {
+            fx_rings.push((
+                hz.pos,
+                hz.radius * (0.92 + pulse * 0.08),
+                [c[0], c[1], c[2], 0.48 + pulse * 0.18],
+            ));
+            fx_orbs.push(FxOrb {
+                pos: [hz.pos[0], hz.pos[1], hz.pos[2] + 1.4],
+                radius: hz.radius * 0.24,
+                color: [c[0], c[1], c[2], 0.62],
+            });
+        }
+    }
     for npc in town_npcs {
         if npc.area_id == world.area_id {
             let col = if npc.role == npc_role::BLACKSMITH {
@@ -1951,13 +2215,17 @@ fn build_hud(
     if show_telemetry {
         let line1 = if world.is_town {
             format!(
-                "Lv.{} | 击杀 {} | {}G",
-                world.hero.level, world.hero.kills, world.hero.inventory.gold
+                "Lv.{} {} | 击杀 {} | {}G",
+                world.hero.level,
+                world.hero.class.name_zh(),
+                world.hero.kills,
+                world.hero.inventory.gold
             )
         } else {
             format!(
-                "Lv.{} | 第{}波 | 剩余 {} | {}G",
+                "Lv.{} {} | 第{}波 | 剩余 {} | {}G",
                 world.hero.level,
+                world.hero.class.name_zh(),
                 world.wave,
                 world.alive_monsters(),
                 world.hero.inventory.gold
@@ -2033,18 +2301,32 @@ fn build_hud(
         let bx = (swf - bw) * 0.5;
         let by = pad + lh * 0.95 + 3.0;
         let tw = hud.measure_text(&title, scale * 0.92);
+        let affix_line = if m.is_elite && !m.affixes.is_empty() {
+            m.affixes
+                .iter()
+                .map(|a| a.name_zh())
+                .collect::<Vec<_>>()
+                .join(" · ")
+        } else {
+            String::new()
+        };
+        let extra_h = if affix_line.is_empty() {
+            0.0
+        } else {
+            lh * 0.78 + 2.0
+        };
         hud.rect(
             bx - 6.0,
             pad,
             bw + 12.0,
-            lh * 0.95 + bh + 9.0,
+            lh * 0.95 + bh + 9.0 + extra_h,
             [12, 12, 16, 185],
         );
         hud.rect_outline(
             bx - 6.0,
             pad,
             bw + 12.0,
-            lh * 0.95 + bh + 9.0,
+            lh * 0.95 + bh + 9.0 + extra_h,
             1.0,
             if m.is_elite {
                 [235, 185, 64, 230]
@@ -2085,6 +2367,16 @@ fn build_hud(
             &hp_txt,
             [252, 246, 240, 245],
         );
+        if !affix_line.is_empty() {
+            let aw = hud.measure_text(&affix_line, scale * 0.70);
+            hud.text(
+                (swf - aw) * 0.5,
+                by + bh + 2.0,
+                scale * 0.70,
+                &affix_line,
+                [168, 224, 255, 245],
+            );
+        }
     } else if !world.is_town && world.alive_monsters() == 0 && !archetypes.is_empty() {
         let msg = format!("第 {} 波已清空！按 R / Start 下一波 · 1 回城", world.wave);
         draw_banner(
@@ -2148,12 +2440,12 @@ fn build_hud(
     );
     hud.place_minimap(mm_x, mm_y, mm_px, mm_px);
 
-    // 6. Bottom-center Diablo-style HP globe + 4-skill bar + Fury globe
+    // 6. Bottom-center Diablo-style HP globe + 5-slot skill/potion bar + class resource globe
     let globe_r = (30.0 * scale).round();
-    let slot_w = (46.0 * scale).round();
+    let slot_w = (44.0 * scale).round();
     let slot_h = (38.0 * scale).round();
-    let slot_gap = (6.0 * scale).round();
-    let bar_w = slot_w * 4.0 + slot_gap * 3.0 + pad * 1.4;
+    let slot_gap = (5.0 * scale).round();
+    let bar_w = slot_w * 5.0 + slot_gap * 4.0 + pad * 1.4;
     let bar_h = slot_h + (14.0 * scale).round();
     let bottom_margin = if show_telemetry {
         pad + lh * 0.85 + 6.0
@@ -2180,21 +2472,42 @@ fn build_hud(
         [198, 152, 58, 240],
     );
 
-    let skills: [(&str, &str, bool, f32, [u8; 4]); 4] = [
-        ("A/J", "顺劈", true, 0.0, [168, 72, 34, 210]),
+    let tint_of = |c: [f32; 4]| -> [u8; 4] {
+        [
+            (c[0] * 172.0).clamp(24.0, 215.0) as u8,
+            (c[1] * 172.0).clamp(24.0, 215.0) as u8,
+            (c[2] * 172.0).clamp(24.0, 215.0) as u8,
+            215,
+        ]
+    };
+    let skills: [(&str, &str, bool, f32, [u8; 4]); 5] = [
+        (
+            "A/J",
+            &world.hero.skills[0].short_name,
+            world.hero.is_skill_ready(0),
+            world.hero.skill_cds[0],
+            tint_of(world.hero.skills[0].color),
+        ),
         (
             "X/K",
-            "旋风",
-            world.hero.fury >= HERO_WW_MIN_FURY || world.hero.state == AnimState::Whirlwind,
-            0.0,
-            [188, 108, 24, 215],
+            &world.hero.skills[1].short_name,
+            world.hero.is_skill_ready(1),
+            world.hero.skill_cds[1],
+            tint_of(world.hero.skills[1].color),
         ),
         (
             "B/Spc",
-            "冲锋",
-            world.hero.dash_cd <= 0.0,
-            world.hero.dash_cd,
-            [156, 132, 42, 210],
+            &world.hero.skills[2].short_name,
+            world.hero.is_skill_ready(2),
+            world.hero.skill_cds[2],
+            tint_of(world.hero.skills[2].color),
+        ),
+        (
+            "R1/U",
+            &world.hero.skills[3].short_name,
+            world.hero.is_skill_ready(3),
+            world.hero.skill_cds[3],
+            tint_of(world.hero.skills[3].color),
         ),
         (
             "Y/F",
@@ -2272,7 +2585,8 @@ fn build_hud(
         [255, 244, 240, 250],
     );
 
-    // Right amber Fury globe
+    // Right class-tinted resource globe
+    let (res_dark, res_bright) = world.hero.class.resource_colors();
     let fury_cx = bar_x + bar_w + globe_r + pad * 0.6;
     let fury_frac = (world.hero.fury / world.hero.max_fury.max(1.0)).clamp(0.0, 1.0);
     hud.globe(
@@ -2280,27 +2594,36 @@ fn build_hud(
         globe_cy,
         globe_r,
         fury_frac,
-        [24, 16, 10, 230],
-        [152, 62, 10, 245],
-        [248, 162, 34, 245],
+        [24, 16, 18, 230],
+        res_dark,
+        res_bright,
         [168, 134, 78, 235],
     );
     let f_str = format!("{:.0}", world.hero.fury);
-    let ftw = hud.measure_text(&f_str, scale * 0.88);
+    let ftw = hud.measure_text(&f_str, scale * 0.86);
     hud.text(
         fury_cx - ftw * 0.5,
-        globe_cy - lh * 0.45,
-        scale * 0.88,
+        globe_cy - lh * 0.62,
+        scale * 0.86,
         &f_str,
-        [255, 248, 232, 250],
+        [255, 248, 236, 250],
+    );
+    let rlbl = world.hero.class.resource_name_zh();
+    let rlw = hud.measure_text(rlbl, scale * 0.58);
+    hud.text(
+        fury_cx - rlw * 0.5,
+        globe_cy + lh * 0.16,
+        scale * 0.58,
+        rlbl,
+        [235, 226, 206, 230],
     );
 
     // 7. Compact bottom hint strip
     if show_telemetry {
         let hint = if sw <= 660 {
-            "A顺劈/拾取 X旋风 B冲锋 Y血瓶  Sel背包 Start切图  R刷怪"
+            "A/X/B/R1技能 Y血瓶  Sel背包 Start切图  R刷怪"
         } else {
-            "WASD移动 J/左键顺劈 K/右键旋风 Spc冲锋 F血瓶 G拾取/交互 I背包 1-4切图 R刷怪 F5存档 M静音"
+            "WASD移动 J/K/Spc/U技能 F血瓶 G拾取/交互 I背包 P技能/C换职 1-4切图 R刷怪 F5存档 M静音"
         };
         let hw = hud.measure_text(hint, scale * 0.72) + pad * 1.4;
         let hh = lh * 0.78 + 4.0;
@@ -2398,10 +2721,100 @@ fn find_nearby_npc<'a>(
     best
 }
 
+fn sync_summon_skins(
+    gpu: &mut GfxDevice,
+    world: &CombatWorld,
+    archetypes: &[PackedMonsterArchetype],
+    skin_templates: &HashMap<i32, SkinTemplate>,
+    summon_skins: &mut HashMap<u32, SkinInstance>,
+) {
+    let alive_ids: HashSet<u32> = world.summons.iter().map(|s| s.id).collect();
+    let dead_ids: Vec<u32> = summon_skins
+        .keys()
+        .copied()
+        .filter(|id| !alive_ids.contains(id))
+        .collect();
+    for id in dead_ids {
+        if let Some(inst) = summon_skins.remove(&id) {
+            inst.destroy(gpu);
+        }
+    }
+    let Some(s_arch) = archetypes.get(2).or_else(|| archetypes.first()) else {
+        return;
+    };
+    let Some(tmpl) = skin_templates.get(&s_arch.app_sno) else {
+        return;
+    };
+    for s in &world.summons {
+        if summon_skins.contains_key(&s.id) {
+            continue;
+        }
+        if let Ok(inst) = SkinInstance::new(gpu, tmpl, s.id) {
+            summon_skins.insert(s.id, inst);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn switch_hero_visuals(
+    source: &WorldSource,
+    hero_anims_map: &HashMap<String, PackedHeroAnims>,
+    class: HeroClass,
+    renderer: &mut Renderer,
+    gpu: &mut GfxDevice,
+    skin_templates: &mut HashMap<i32, SkinTemplate>,
+    clips: &mut HashMap<(i32, i32), PackedAnimClip>,
+    weapon_apps: &mut HashMap<i32, GpuAppearance>,
+    hero_app_sno: &mut i32,
+    hero_weapon_sno: &mut i32,
+    hero_anims: &mut [i32; ANIM_SLOT_COUNT],
+    hero_skin: &mut Option<SkinInstance>,
+    hero_static: &mut Option<GpuAppearance>,
+    max_tex: u32,
+) {
+    let WorldSource::Pack(pack) = source else {
+        return;
+    };
+    let Some(info) = hero_anims_map.get(class.id()) else {
+        return;
+    };
+    if info.weapon_app_sno > 0 {
+        *hero_weapon_sno = ensure_weapon_loaded(
+            source,
+            renderer,
+            gpu,
+            weapon_apps,
+            info.weapon_app_sno,
+            *hero_weapon_sno,
+            max_tex,
+        );
+    }
+    if info.app_sno <= 0 || (*hero_app_sno == info.app_sno && hero_skin.is_some()) {
+        *hero_anims = info.anims;
+        return;
+    }
+    if load_skin_template(pack, renderer, gpu, skin_templates, info.app_sno) {
+        for a in info.anims {
+            load_clip(pack, clips, info.app_sno, a);
+        }
+        if let Ok(inst) = SkinInstance::new(gpu, &skin_templates[&info.app_sno], 0) {
+            if let Some(old) = hero_skin.take() {
+                old.destroy(gpu);
+            }
+            if let Some(old) = hero_static.take() {
+                renderer.destroy_appearance(gpu, old);
+            }
+            *hero_app_sno = info.app_sno;
+            *hero_anims = info.anims;
+            *hero_skin = Some(inst);
+        }
+    }
+}
+
 fn write_hero_save(path: &std::path::Path, world: &CombatWorld, muted: bool) -> Result<(), String> {
     let sv = SaveData {
         version: SAVE_FORMAT_VERSION,
-        hero_class: "Barbarian".into(),
+        hero_class: world.hero.class.id().into(),
         area_id: world.area_id.clone(),
         level: world.hero.level,
         xp: world.hero.xp,

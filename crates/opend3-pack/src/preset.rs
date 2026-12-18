@@ -246,42 +246,62 @@ pub fn resolve_hero_appearance_sno(arc: &CascArchive) -> i32 {
         .unwrap_or(BARBARIAN_APPEARANCE_FALLBACK_SNO)
 }
 
+/// Resolve the 8 canonical animation SNOs (`-1` if absent) for any hero actor.
+pub fn resolve_hero_anims_for_actor(
+    arc: &CascArchive,
+    cache: &mut HashMap<i32, Option<AnimSet>>,
+    actor_sno: i32,
+    stance_idx: usize,
+    overrides: [Option<&str>; 4], // [attack1, attack2, secondary/whirlwind, dash]
+) -> [i32; ANIM_SLOT_COUNT] {
+    let mut out = [-1i32; ANIM_SLOT_COUNT];
+    let aset = arc
+        .read_sno_base(actor_sno)
+        .ok()
+        .and_then(|b| Actor::parse(&b).ok())
+        .map(|a| a.anim_set_sno)
+        .unwrap_or(-1);
+    let pick = |tags: &[u32], c: &mut HashMap<i32, Option<AnimSet>>| {
+        resolve_anim_tag(arc, c, aset, stance_idx, tags)
+            .or_else(|| resolve_anim_tag(arc, c, aset, stance::ONE_HAND_SLASH, tags))
+            .or_else(|| resolve_anim_tag(arc, c, aset, stance::DEFAULT, tags))
+            .unwrap_or(-1)
+    };
+    let find_opt = |name: Option<&str>| name.and_then(|n| arc.find_sno(SnoGroup::Anim as i32, n));
+    out[ANIM_IDLE] = pick(&[anim_tag::IDLE, anim_tag::TOWN_IDLE], cache);
+    out[ANIM_RUN] = pick(&[anim_tag::RUN, anim_tag::WALK], cache);
+    out[ANIM_ATTACK1] = find_opt(overrides[0]).unwrap_or_else(|| pick(&[anim_tag::ATTACK1], cache));
+    out[ANIM_ATTACK2] = find_opt(overrides[1])
+        .unwrap_or_else(|| pick(&[anim_tag::ATTACK2, anim_tag::ATTACK1], cache));
+    out[ANIM_WHIRLWIND] = find_opt(overrides[2]).unwrap_or(out[ANIM_ATTACK1]);
+    out[ANIM_DASH] = find_opt(overrides[3]).unwrap_or(out[ANIM_RUN]);
+    out[ANIM_HIT] = pick(&[anim_tag::HIT], cache);
+    out[ANIM_DEATH] = pick(&[anim_tag::DEATH, anim_tag::DEATH_ALT], cache);
+    out
+}
+
 /// Resolve the 8 canonical Barbarian 1H-slash animation SNOs (`-1` if absent).
 pub fn resolve_hero_anims(
     arc: &CascArchive,
     cache: &mut HashMap<i32, Option<AnimSet>>,
 ) -> [i32; ANIM_SLOT_COUNT] {
-    let mut out = [-1i32; ANIM_SLOT_COUNT];
-    let aset = arc
-        .read_sno(BARBARIAN_ACTOR_SNO)
-        .ok()
-        .and_then(|b| Actor::parse(&b).ok())
-        .map(|a| a.anim_set_sno)
-        .unwrap_or(-1);
-    let st = stance::ONE_HAND_SLASH;
-    let pick = |tags: &[u32], c: &mut HashMap<i32, Option<AnimSet>>| {
-        resolve_anim_tag(arc, c, aset, st, tags).unwrap_or(-1)
-    };
-    out[ANIM_IDLE] = pick(&[anim_tag::IDLE, anim_tag::TOWN_IDLE], cache);
-    out[ANIM_RUN] = pick(&[anim_tag::RUN, anim_tag::WALK], cache);
-    out[ANIM_ATTACK1] = arc
-        .find_sno(SnoGroup::Anim as i32, "barbarian_male_1HS_Cleave_01")
-        .unwrap_or_else(|| pick(&[anim_tag::ATTACK1], cache));
-    out[ANIM_ATTACK2] = arc
-        .find_sno(SnoGroup::Anim as i32, "barbarian_male_1HS_Cleave_02")
-        .unwrap_or(out[ANIM_ATTACK1]);
-    out[ANIM_WHIRLWIND] = arc
-        .find_sno(SnoGroup::Anim as i32, "barbarian_male_1HS_Whirlwind")
-        .unwrap_or(out[ANIM_ATTACK1]);
-    out[ANIM_DASH] = arc
-        .find_sno(
-            SnoGroup::Anim as i32,
-            "barbarian_male_1HS_Furious_Charge_Loop",
-        )
-        .or_else(|| arc.find_sno(SnoGroup::Anim as i32, "barbarian_male_Leap_Attack_Air"))
-        .unwrap_or(out[ANIM_RUN]);
-    out[ANIM_HIT] = pick(&[anim_tag::HIT], cache);
-    out[ANIM_DEATH] = pick(&[anim_tag::DEATH, anim_tag::DEATH_ALT], cache);
+    let mut out = resolve_hero_anims_for_actor(
+        arc,
+        cache,
+        BARBARIAN_ACTOR_SNO,
+        stance::ONE_HAND_SLASH,
+        [
+            Some("barbarian_male_1HS_Cleave_01"),
+            Some("barbarian_male_1HS_Cleave_02"),
+            Some("barbarian_male_1HS_Whirlwind"),
+            Some("barbarian_male_1HS_Furious_Charge_Loop"),
+        ],
+    );
+    if out[ANIM_DASH] == out[ANIM_RUN] {
+        if let Some(leap) = arc.find_sno(SnoGroup::Anim as i32, "barbarian_male_Leap_Attack_Air") {
+            out[ANIM_DASH] = leap;
+        }
+    }
     out
 }
 

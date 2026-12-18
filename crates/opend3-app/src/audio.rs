@@ -229,6 +229,8 @@ impl GameAudio {
                 SoundEvent::Potion => ("sfx_potion", 0.80),
                 SoundEvent::UiOpen => ("sfx_ui_open", 0.65),
                 SoundEvent::UiClick => ("sfx_ui_click", 0.55),
+                SoundEvent::SkillCast => ("sfx_cleave", 0.62),
+                SoundEvent::Summon => ("sfx_level_up", 0.58),
             };
             self.mixer.play_cached_with(key, gain, || {
                 let (codec, raw) = pack.read(key).ok()?;
