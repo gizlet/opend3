@@ -65,6 +65,78 @@ impl NavWorld {
         self.sample(wx, wy).map(|s| s.height)
     }
 
+    pub fn walkable_count(&self) -> usize {
+        self.tiles
+            .iter()
+            .flat_map(|t| t.squares.iter())
+            .filter(|s| s.is_walkable())
+            .count()
+    }
+
+    /// Run a deterministic headless walk smoke test starting near `hint`.
+    /// Verifies the player can move across walkable NavMesh cells, snaps Z to `NavGridSquare.height`,
+    /// and never steps onto a non-walkable cell even when pushed hard against walls.
+    pub fn run_walk_smoke(
+        &self,
+        hint: Option<[f32; 2]>,
+    ) -> Result<([f32; 3], [f32; 3], f32, usize), String> {
+        let spawn = self
+            .find_spawn(hint)
+            .ok_or_else(|| "no walkable spawn square in NavWorld".to_string())?;
+        if !self.is_walkable(spawn[0], spawn[1]) {
+            return Err("spawn is not walkable".into());
+        }
+        let mut player = PlayerState {
+            pos: spawn,
+            yaw: 0.0,
+            speed: 24.0,
+        };
+        let dirs: [(f32, f32); 8] = [
+            (1.0, 0.0),
+            (0.0, 1.0),
+            (-1.0, 0.0),
+            (0.0, -1.0),
+            (0.707, 0.707),
+            (-0.707, 0.707),
+            (-0.707, -0.707),
+            (0.707, -0.707),
+        ];
+        let mut total_dist = 0.0f32;
+        let mut wall_blocks = 0usize;
+        for &(dx, dy) in &dirs {
+            for _ in 0..80 {
+                let prev = player.pos;
+                let moved = player.step_walk(self, dx, dy, 1.0 / 30.0);
+                if !self.is_walkable(player.pos[0], player.pos[1]) {
+                    return Err(format!(
+                        "player escaped NavMesh to ({:.2},{:.2},{:.2})",
+                        player.pos[0], player.pos[1], player.pos[2]
+                    ));
+                }
+                let expected_z = self.height_at(player.pos[0], player.pos[1]).unwrap_or(0.0);
+                if (player.pos[2] - expected_z).abs() > 1e-3 {
+                    return Err(format!(
+                        "player Z mismatch: {:.3} vs nav {:.3}",
+                        player.pos[2], expected_z
+                    ));
+                }
+                if moved {
+                    total_dist += ((player.pos[0] - prev[0]).powi(2)
+                        + (player.pos[1] - prev[1]).powi(2))
+                    .sqrt();
+                } else {
+                    wall_blocks += 1;
+                }
+            }
+        }
+        if total_dist < 5.0 {
+            return Err(format!(
+                "player barely moved ({total_dist:.2} units) from spawn {spawn:?}"
+            ));
+        }
+        Ok((spawn, player.pos, total_dist, wall_blocks))
+    }
+
     /// Find the closest walkable tile-center spawn near `(hint_x, hint_y)`.
     pub fn find_spawn(&self, hint: Option<[f32; 2]>) -> Option<[f32; 3]> {
         let (hx, hy) = hint.map(|h| (h[0], h[1])).unwrap_or_else(|| {

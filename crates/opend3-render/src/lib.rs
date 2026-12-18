@@ -1,6 +1,7 @@
 //! Thin isometric renderer for `opend3` over `game-kit-gfx` (GL 3.3/GLES 3.0 + Vulkan 1.3)
 //! using offline-compiled single-source WGSL shaders (`game-kit-shader`).
 
+pub mod hud;
 pub mod math;
 #[rustfmt::skip]
 mod shaders_gen;
@@ -9,18 +10,19 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use game_kit_gfx::{
-    impl_gfx_pod, slice_as_bytes, Bindings, BlendState, BufferDesc, BufferId, BufferUsage,
-    CullMode, DepthState, Filter, FrontFace, GfxDevice, IndexType, PassAction, PipelineDesc,
-    PipelineId, Primitive, RenderTargetDesc, RenderTargetId, SamplerDesc, ShaderId, TextureDesc,
-    TextureFormat, TextureId, TextureMip, VertexAttr, VertexBufferLayout, VertexFormat, VertexStep,
-    Wrap,
+    impl_gfx_pod, slice_as_bytes, Bindings, BlendState, BufferDesc, BufferId, BufferKind,
+    BufferUsage, CullMode, DepthState, Filter, FrontFace, GfxDevice, IndexType, PassAction,
+    PipelineDesc, PipelineId, Primitive, RenderTargetDesc, RenderTargetId, SamplerDesc, ShaderId,
+    TextureDesc, TextureFormat, TextureId, TextureMip, VertexAttr, VertexBufferLayout,
+    VertexFormat, VertexStep, Wrap,
 };
 use game_kit_pack::Aabb;
 use opend3_formats::appearance::{AlphaMode, Appearance};
 use opend3_formats::casc::CascArchive;
 use opend3_formats::texture::decode_texture_sno;
 
-use crate::math::Mat4;
+use crate::hud::HudRenderer;
+use crate::math::{mul_mat4, Mat4};
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -71,6 +73,7 @@ pub struct GpuSubMesh {
     pub diffuse: TextureId,
     pub lightmap: Option<TextureId>,
     pub alpha_mode: AlphaMode,
+    pub bounds: Aabb,
     pub mat_name: String,
     pub obj_name: String,
 }
@@ -93,9 +96,16 @@ pub struct DrawCall<'a> {
     pub lm_gain: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct CullSphere {
+    pub center: [f32; 3],
+    pub radius: f32,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameStats {
     pub draws: usize,
+    pub culled: usize,
     pub triangles: usize,
     pub textures_cached: usize,
     pub vram_tex_bytes: usize,
@@ -110,10 +120,15 @@ pub struct Renderer {
     pipe_additive: PipelineId,
     pipe_blit: PipelineId,
     white_tex: TextureId,
+    shadow_tex: TextureId,
+    shadow_vbo: BufferId,
+    shadow_ibo: BufferId,
     tex_cache: HashMap<(i32, u32), TextureId>,
     tex_failed: HashMap<(i32, u32), ()>,
     vram_tex_bytes: usize,
     offscreen: Option<(RenderTargetId, u32, u32)>,
+    compose_rt: Option<(RenderTargetId, u32, u32)>,
+    pub hud: HudRenderer,
 }
 
 impl Renderer {
@@ -226,6 +241,81 @@ impl Renderer {
             label: "white_1x1",
         })?;
 
+        // Procedural 32x32 soft radial blob shadow texture (zero shadow-map cost).
+        const SD: usize = 32;
+        let mut s_rgba = vec![0u8; SD * SD * 4];
+        for y in 0..SD {
+            for x in 0..SD {
+                let u = (x as f32 + 0.5) / SD as f32 * 2.0 - 1.0;
+                let v = (y as f32 + 0.5) / SD as f32 * 2.0 - 1.0;
+                let r = (u * u + v * v).sqrt().min(1.0);
+                let a = ((1.0 - r * r).powi(2) * 165.0) as u8;
+                let i = (y * SD + x) * 4;
+                s_rgba[i..i + 4].copy_from_slice(&[0, 0, 0, a]);
+            }
+        }
+        let shadow_tex = gpu.create_texture(&TextureDesc {
+            width: SD as u32,
+            height: SD as u32,
+            format: TextureFormat::Rgba8,
+            sampler: SamplerDesc::linear_clamp(),
+            mips: &[TextureMip {
+                width: SD as u32,
+                height: SD as u32,
+                data: &s_rgba,
+            }],
+            generate_mipmaps: false,
+            label: "blob_shadow",
+        })?;
+
+        let s_verts = [
+            MeshVertex {
+                pos: [-1.0, -1.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv0: [0.0, 0.0],
+                uv1: [0.0, 0.0],
+                color: [255; 4],
+            },
+            MeshVertex {
+                pos: [1.0, -1.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv0: [1.0, 0.0],
+                uv1: [0.0, 0.0],
+                color: [255; 4],
+            },
+            MeshVertex {
+                pos: [1.0, 1.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv0: [1.0, 1.0],
+                uv1: [0.0, 0.0],
+                color: [255; 4],
+            },
+            MeshVertex {
+                pos: [-1.0, 1.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv0: [0.0, 1.0],
+                uv1: [0.0, 0.0],
+                color: [255; 4],
+            },
+        ];
+        let s_idx: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let shadow_vbo = gpu.create_buffer(&BufferDesc {
+            kind: BufferKind::Vertex,
+            usage: BufferUsage::Immutable,
+            size: 0,
+            data: Some(slice_as_bytes(&s_verts)),
+            label: "shadow_vbo",
+        })?;
+        let shadow_ibo = gpu.create_buffer(&BufferDesc {
+            kind: BufferKind::Index,
+            usage: BufferUsage::Immutable,
+            size: 0,
+            data: Some(slice_as_bytes(&s_idx)),
+            label: "shadow_ibo",
+        })?;
+
+        let hud = HudRenderer::new(gpu, true)?;
+
         Ok(Self {
             sh_mesh,
             sh_blit,
@@ -235,10 +325,15 @@ impl Renderer {
             pipe_additive,
             pipe_blit,
             white_tex,
+            shadow_tex,
+            shadow_vbo,
+            shadow_ibo,
             tex_cache: HashMap::new(),
             tex_failed: HashMap::new(),
-            vram_tex_bytes: 4,
+            vram_tex_bytes: 4 + SD * SD * 4,
             offscreen: None,
+            compose_rt: None,
+            hud,
         })
     }
 
@@ -248,29 +343,22 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<RenderTargetId, String> {
-        let width = width.max(1);
-        let height = height.max(1);
-        if let Some((rt, w, h)) = self.offscreen {
-            if w == width && h == height {
-                return Ok(rt);
-            }
-            gpu.destroy_render_target(rt);
-        }
-        let rt = gpu.create_render_target(&RenderTargetDesc {
+        ensure_rt(&mut self.offscreen, gpu, width, height, "opend3_scene_rt")
+    }
+
+    pub fn ensure_compose_rt(
+        &mut self,
+        gpu: &mut GfxDevice,
+        width: u32,
+        height: u32,
+    ) -> Result<RenderTargetId, String> {
+        ensure_rt(
+            &mut self.compose_rt,
+            gpu,
             width,
             height,
-            with_depth: true,
-            sampler: SamplerDesc {
-                min_filter: Filter::Linear,
-                mag_filter: Filter::Linear,
-                mip_filter: None,
-                wrap_u: Wrap::ClampToEdge,
-                wrap_v: Wrap::ClampToEdge,
-            },
-            label: "opend3_scene_rt",
-        })?;
-        self.offscreen = Some((rt, width, height));
-        Ok(rt)
+            "opend3_compose_rt",
+        )
     }
 
     pub fn get_or_load_texture(
@@ -358,11 +446,13 @@ impl Renderer {
             if !include_all && !Appearance::is_default_visible(sub) {
                 continue;
             }
+            let mut sb = Aabb::EMPTY;
             let verts: Vec<MeshVertex> = sub
                 .vertices
                 .iter()
                 .map(|v| {
                     bounds.expand(v.pos);
+                    sb.expand(v.pos);
                     MeshVertex {
                         pos: v.pos,
                         normal: v.normal,
@@ -373,14 +463,14 @@ impl Renderer {
                 })
                 .collect();
             let vbo = gpu.create_buffer(&BufferDesc {
-                kind: game_kit_gfx::BufferKind::Vertex,
+                kind: BufferKind::Vertex,
                 usage: BufferUsage::Immutable,
                 size: 0,
                 data: Some(slice_as_bytes(&verts)),
                 label: "app_vbo",
             })?;
             let ibo = gpu.create_buffer(&BufferDesc {
-                kind: game_kit_gfx::BufferKind::Index,
+                kind: BufferKind::Index,
                 usage: BufferUsage::Immutable,
                 size: 0,
                 data: Some(slice_as_bytes(&sub.indices)),
@@ -396,9 +486,14 @@ impl Renderer {
                 .and_then(|m| m.diffuse_sno)
                 .and_then(|tid| self.get_or_load_texture(gpu, arc, tid, max_tex, false))
                 .unwrap_or(self.white_tex);
+            let lm_max = if max_tex == 0 {
+                0
+            } else {
+                max_tex.saturating_mul(2).min(1024)
+            };
             let lightmap = sm
                 .and_then(|m| m.lightmap_sno)
-                .and_then(|tid| self.get_or_load_texture(gpu, arc, tid, max_tex.max(512), true));
+                .and_then(|tid| self.get_or_load_texture(gpu, arc, tid, lm_max, true));
 
             total_vertices += verts.len();
             total_triangles += sub.indices.len() / 3;
@@ -410,6 +505,7 @@ impl Renderer {
                 diffuse,
                 lightmap,
                 alpha_mode,
+                bounds: sb,
                 mat_name: sub.mat_name.clone(),
                 obj_name: sub.obj_name.clone(),
             });
@@ -429,6 +525,15 @@ impl Renderer {
         })
     }
 
+    pub fn destroy_appearance(&self, gpu: &mut GfxDevice, app: GpuAppearance) {
+        for sm in app.submeshes {
+            gpu.destroy_buffer(sm.vbo);
+            gpu.destroy_buffer(sm.ibo);
+        }
+    }
+
+    /// Render 3D draw calls plus optional `(world_pos, radius)` soft blob shadows into the offscreen target.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_to_offscreen(
         &mut self,
         gpu: &mut GfxDevice,
@@ -437,6 +542,8 @@ impl Renderer {
         clear_rgba: [f32; 4],
         frame: &FrameParams,
         draws: &[DrawCall<'_>],
+        shadows: &[([f32; 3], f32)],
+        cull: Option<CullSphere>,
     ) -> Result<(RenderTargetId, FrameStats), String> {
         let rt = self.ensure_offscreen(gpu, width, height)?;
         let mut stats = FrameStats {
@@ -446,14 +553,48 @@ impl Renderer {
         };
 
         let mut pass = gpu.begin_pass(Some(rt), PassAction::clear(clear_rgba));
-        // Two-pass order: opaque + alphatest, then alphablend + additive.
         for transparent_pass in [false, true] {
             for dc in draws {
+                let (obj_scale, tx, ty, tz) = model_scale_and_translation(&dc.model);
                 for sm in &dc.appearance.submeshes {
                     let is_trans =
                         matches!(sm.alpha_mode, AlphaMode::AlphaBlend | AlphaMode::Additive);
                     if is_trans != transparent_pass {
                         continue;
+                    }
+                    if let Some(cs) = cull {
+                        let lc = [
+                            (sm.bounds.min[0] + sm.bounds.max[0]) * 0.5,
+                            (sm.bounds.min[1] + sm.bounds.max[1]) * 0.5,
+                            (sm.bounds.min[2] + sm.bounds.max[2]) * 0.5,
+                        ];
+                        let he = [
+                            (sm.bounds.max[0] - sm.bounds.min[0]) * 0.5,
+                            (sm.bounds.max[1] - sm.bounds.min[1]) * 0.5,
+                            (sm.bounds.max[2] - sm.bounds.min[2]) * 0.5,
+                        ];
+                        let r = (he[0] * he[0] + he[1] * he[1] + he[2] * he[2]).sqrt() * obj_scale;
+                        let wc = [
+                            dc.model[0][0] * lc[0]
+                                + dc.model[1][0] * lc[1]
+                                + dc.model[2][0] * lc[2]
+                                + tx,
+                            dc.model[0][1] * lc[0]
+                                + dc.model[1][1] * lc[1]
+                                + dc.model[2][1] * lc[2]
+                                + ty,
+                            dc.model[0][2] * lc[0]
+                                + dc.model[1][2] * lc[1]
+                                + dc.model[2][2] * lc[2]
+                                + tz,
+                        ];
+                        let dx = wc[0] - cs.center[0];
+                        let dy = wc[1] - cs.center[1];
+                        let limit = cs.radius + r;
+                        if dx * dx + dy * dy > limit * limit {
+                            stats.culled += 1;
+                            continue;
+                        }
                     }
                     let (pipe, cutoff) = match sm.alpha_mode {
                         AlphaMode::Opaque => (self.pipe_opaque, 0.0),
@@ -486,15 +627,74 @@ impl Renderer {
                     stats.triangles += (sm.index_count / 3) as usize;
                 }
             }
+            if !transparent_pass && !shadows.is_empty() {
+                pass.set_pipeline(self.pipe_blend);
+                pass.set_uniform(0, frame);
+                pass.set_bindings(&Bindings {
+                    vertex_buffers: &[self.shadow_vbo],
+                    vertex_offsets: &[],
+                    index_buffer: Some((self.shadow_ibo, IndexType::U16, 0)),
+                    textures: &[self.shadow_tex, self.white_tex],
+                });
+                for &(pos, radius) in shadows {
+                    if let Some(cs) = cull {
+                        let dx = pos[0] - cs.center[0];
+                        let dy = pos[1] - cs.center[1];
+                        if dx * dx + dy * dy > (cs.radius + radius).powi(2) {
+                            continue;
+                        }
+                    }
+                    let model = mul_mat4(
+                        [
+                            [1.0, 0.0, 0.0, 0.0],
+                            [0.0, 1.0, 0.0, 0.0],
+                            [0.0, 0.0, 1.0, 0.0],
+                            [pos[0], pos[1], pos[2] + 0.14, 1.0],
+                        ],
+                        [
+                            [radius, 0.0, 0.0, 0.0],
+                            [0.0, radius, 0.0, 0.0],
+                            [0.0, 0.0, 1.0, 0.0],
+                            [0.0, 0.0, 0.0, 1.0],
+                        ],
+                    );
+                    pass.set_uniform(
+                        1,
+                        &DrawParams {
+                            model,
+                            tint: [1.0, 1.0, 1.0, 1.0],
+                            flags: [0.0, 0.0, 0.0, 1.0],
+                        },
+                    );
+                    pass.draw_indexed(0, 6, 1);
+                    stats.draws += 1;
+                    stats.triangles += 2;
+                }
+            }
         }
         pass.end();
         Ok((rt, stats))
     }
 
-    pub fn blit_to_screen(&self, gpu: &mut GfxDevice, rt: RenderTargetId) {
+    /// Blit `scene_rt` and overlay the queued HUD into either the swapchain (`target = None`)
+    /// or a full-resolution compose target (used by `--screenshot` so HUD is captured too).
+    pub fn compose(
+        &mut self,
+        gpu: &mut GfxDevice,
+        scene_rt: RenderTargetId,
+        target: Option<RenderTargetId>,
+        screen_w: u32,
+        screen_h: u32,
+        draw_hud: bool,
+    ) {
+        let hud_batch = if draw_hud {
+            Some(self.hud.upload(gpu))
+        } else {
+            None
+        };
         let origin_top_left = if gpu.caps().origin_top_left { 1.0 } else { 0.0 };
-        let rt_tex = gpu.render_target_texture(rt);
-        let mut pass = gpu.begin_pass(None, PassAction::clear([0.05, 0.05, 0.07, 1.0]));
+        let rt_tex = gpu.render_target_texture(scene_rt);
+        let mut pass = gpu.begin_pass(target, PassAction::clear([0.05, 0.05, 0.07, 1.0]));
         pass.set_pipeline(self.pipe_blit);
         pass.set_uniform(
             0,
@@ -509,6 +709,10 @@ impl Renderer {
             textures: &[rt_tex],
         });
         pass.draw(0, 3, 1);
+        if let Some((main_quads, mm_first)) = hud_batch {
+            self.hud
+                .draw(&mut pass, screen_w, screen_h, main_quads, mm_first);
+        }
         pass.end();
     }
 
@@ -524,13 +728,20 @@ impl Renderer {
     }
 
     pub fn destroy(self, gpu: &mut GfxDevice) {
+        self.hud.destroy(gpu);
         if let Some((rt, _, _)) = self.offscreen {
+            gpu.destroy_render_target(rt);
+        }
+        if let Some((rt, _, _)) = self.compose_rt {
             gpu.destroy_render_target(rt);
         }
         for tid in self.tex_cache.into_values() {
             gpu.destroy_texture(tid);
         }
         gpu.destroy_texture(self.white_tex);
+        gpu.destroy_texture(self.shadow_tex);
+        gpu.destroy_buffer(self.shadow_vbo);
+        gpu.destroy_buffer(self.shadow_ibo);
         gpu.destroy_pipeline(self.pipe_opaque);
         gpu.destroy_pipeline(self.pipe_alphatest);
         gpu.destroy_pipeline(self.pipe_blend);
@@ -539,4 +750,44 @@ impl Renderer {
         gpu.destroy_shader(self.sh_mesh);
         gpu.destroy_shader(self.sh_blit);
     }
+}
+
+fn ensure_rt(
+    slot: &mut Option<(RenderTargetId, u32, u32)>,
+    gpu: &mut GfxDevice,
+    width: u32,
+    height: u32,
+    label: &str,
+) -> Result<RenderTargetId, String> {
+    let width = width.max(1);
+    let height = height.max(1);
+    if let Some((rt, w, h)) = *slot {
+        if w == width && h == height {
+            return Ok(rt);
+        }
+        gpu.destroy_render_target(rt);
+    }
+    let rt = gpu.create_render_target(&RenderTargetDesc {
+        width,
+        height,
+        with_depth: true,
+        sampler: SamplerDesc {
+            min_filter: Filter::Linear,
+            mag_filter: Filter::Linear,
+            mip_filter: None,
+            wrap_u: Wrap::ClampToEdge,
+            wrap_v: Wrap::ClampToEdge,
+        },
+        label,
+    })?;
+    *slot = Some((rt, width, height));
+    Ok(rt)
+}
+
+#[inline]
+fn model_scale_and_translation(m: &Mat4) -> (f32, f32, f32, f32) {
+    let sx = (m[0][0] * m[0][0] + m[0][1] * m[0][1] + m[0][2] * m[0][2]).sqrt();
+    let sy = (m[1][0] * m[1][0] + m[1][1] * m[1][1] + m[1][2] * m[1][2]).sqrt();
+    let sz = (m[2][0] * m[2][0] + m[2][1] * m[2][1] + m[2][2] * m[2][2]).sqrt();
+    (sx.max(sy).max(sz), m[3][0], m[3][1], m[3][2])
 }

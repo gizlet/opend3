@@ -124,7 +124,8 @@ impl TextureHeader {
     }
 }
 
-/// Decode a `Textures` SNO buffer to RGBA8, skipping mips larger than `max_dim`.
+/// Decode a `Textures` SNO buffer to RGBA8, skipping mips larger than `max_dim` (and 2x2
+/// box-downsampling single-mip textures that still exceed `max_dim`).
 pub fn decode_texture_sno(buf: &[u8], max_dim: u32) -> Result<DecodedTexture> {
     let hdr = TextureHeader::parse(buf)?;
     let mip = hdr.pick_mip(max_dim);
@@ -133,25 +134,25 @@ pub fn decode_texture_sno(buf: &[u8], max_dim: u32) -> Result<DecodedTexture> {
     let h = mip.height;
     let px_count = (w as usize) * (h as usize);
 
-    match hdr.format {
+    let mut dec = match hdr.format {
         TexFormat::Dxt1 | TexFormat::Dxt1a => {
             let interleaved = interleave_planar_dxt1(w, h, payload)?;
             let dds = wrap_dds_fourcc(w, h, b"DXT1", &interleaved);
-            let mut dec = decode_dds(&dds, max_dim.max(w.max(h)))?;
+            let mut dec = decode_dds(&dds, w.max(h))?;
             if hdr.format == TexFormat::Dxt1 {
                 dec.has_alpha = false;
             }
-            Ok(dec)
+            dec
         }
         TexFormat::Dxt3 => {
             let interleaved = interleave_planar_dxt3(w, h, payload)?;
             let dds = wrap_dds_fourcc(w, h, b"DXT3", &interleaved);
-            Ok(decode_dds(&dds, max_dim.max(w.max(h)))?)
+            decode_dds(&dds, w.max(h))?
         }
         TexFormat::Dxt5 => {
             let interleaved = interleave_planar_dxt5(w, h, payload)?;
             let dds = wrap_dds_fourcc(w, h, b"DXT5", &interleaved);
-            Ok(decode_dds(&dds, max_dim.max(w.max(h)))?)
+            decode_dds(&dds, w.max(h))?
         }
         TexFormat::Bgra8 => {
             if payload.len() < px_count * 4 {
@@ -165,12 +166,12 @@ pub fn decode_texture_sno(buf: &[u8], max_dim: u32) -> Result<DecodedTexture> {
                 }
                 rgba.extend_from_slice(&[c[2], c[1], c[0], c[3]]);
             }
-            Ok(DecodedTexture {
+            DecodedTexture {
                 width: w,
                 height: h,
                 has_alpha,
                 rgba,
-            })
+            }
         }
         TexFormat::Bgr565 => {
             if payload.len() < px_count * 2 {
@@ -184,12 +185,12 @@ pub fn decode_texture_sno(buf: &[u8], max_dim: u32) -> Result<DecodedTexture> {
                 let b = ((v & 0x1F) * 255 / 31) as u8;
                 rgba.extend_from_slice(&[r, g, b, 255]);
             }
-            Ok(DecodedTexture {
+            DecodedTexture {
                 width: w,
                 height: h,
                 has_alpha: false,
                 rgba,
-            })
+            }
         }
         TexFormat::A8 => {
             if payload.len() < px_count {
@@ -199,18 +200,62 @@ pub fn decode_texture_sno(buf: &[u8], max_dim: u32) -> Result<DecodedTexture> {
             for &a in &payload[..px_count] {
                 rgba.extend_from_slice(&[a, a, a, 255]);
             }
-            Ok(DecodedTexture {
+            DecodedTexture {
                 width: w,
                 height: h,
                 has_alpha: false,
                 rgba,
-            })
+            }
         }
-        TexFormat::Unsupported(raw) => Err(FormatError::Unsupported(format!(
-            "unsupported texture format {raw} in SNO {}",
-            hdr.sno_id
-        ))),
+        TexFormat::Unsupported(raw) => {
+            return Err(FormatError::Unsupported(format!(
+                "unsupported texture format {raw} in SNO {}",
+                hdr.sno_id
+            )));
+        }
+    };
+    // Single-mip textures (such as 2048x2048 baked autoLM lightmaps) cannot be capped by mip-skip
+    // alone; halve them via 2x2 box filtering so `--max-tex` bounds VRAM deterministically.
+    if max_dim > 0 {
+        while dec.width > max_dim || dec.height > max_dim {
+            if dec.width == 1 && dec.height == 1 {
+                break;
+            }
+            downsample_half(&mut dec);
+        }
     }
+    Ok(dec)
+}
+
+fn downsample_half(tex: &mut DecodedTexture) {
+    let sw = tex.width as usize;
+    let sh = tex.height as usize;
+    let dw = (sw / 2).max(1);
+    let dh = (sh / 2).max(1);
+    let mut out = vec![0u8; dw * dh * 4];
+    for y in 0..dh {
+        let sy0 = y * 2;
+        let sy1 = (sy0 + 1).min(sh - 1);
+        for x in 0..dw {
+            let sx0 = x * 2;
+            let sx1 = (sx0 + 1).min(sw - 1);
+            let i00 = (sy0 * sw + sx0) * 4;
+            let i10 = (sy0 * sw + sx1) * 4;
+            let i01 = (sy1 * sw + sx0) * 4;
+            let i11 = (sy1 * sw + sx1) * 4;
+            let di = (y * dw + x) * 4;
+            for c in 0..4 {
+                let sum = tex.rgba[i00 + c] as u16
+                    + tex.rgba[i10 + c] as u16
+                    + tex.rgba[i01 + c] as u16
+                    + tex.rgba[i11 + c] as u16;
+                out[di + c] = ((sum + 2) / 4) as u8;
+            }
+        }
+    }
+    tex.width = dw as u32;
+    tex.height = dh as u32;
+    tex.rgba = out;
 }
 
 fn block_count(w: u32, h: u32) -> usize {
@@ -352,5 +397,28 @@ mod tests {
             &i5[16..32],
             &[3, 4, 20, 21, 22, 23, 24, 25, 40, 41, 42, 43, 60, 61, 62, 63]
         );
+    }
+
+    #[test]
+    fn downsamples_single_mip_when_exceeding_max_dim() {
+        let mut buf = vec![0u8; 0x100 + 16];
+        buf[0..4].copy_from_slice(&SNO_MAGIC.to_le_bytes());
+        buf[4..8].copy_from_slice(&EXPECTED_TEXTURE_VERSION.to_le_bytes());
+        buf[0x10..0x14].copy_from_slice(&100i32.to_le_bytes());
+        buf[0x20..0x24].copy_from_slice(&0u32.to_le_bytes()); // Bgra8
+        buf[0x24..0x28].copy_from_slice(&2u32.to_le_bytes());
+        buf[0x28..0x2c].copy_from_slice(&2u32.to_le_bytes());
+        buf[0x2c..0x30].copy_from_slice(&1u32.to_le_bytes());
+        buf[0x34..0x38].copy_from_slice(&1u32.to_le_bytes());
+        buf[0x38..0x3c].copy_from_slice(&0xF0u32.to_le_bytes());
+        buf[0x3c..0x40].copy_from_slice(&16u32.to_le_bytes());
+        // Four pixels (BGRA): R=0, 100, 100, 200 -> avg R=100; A=255
+        buf[0x100..0x104].copy_from_slice(&[0, 0, 0, 255]);
+        buf[0x104..0x108].copy_from_slice(&[0, 40, 100, 255]);
+        buf[0x108..0x10c].copy_from_slice(&[0, 40, 100, 255]);
+        buf[0x10c..0x110].copy_from_slice(&[0, 80, 200, 255]);
+        let dec = decode_texture_sno(&buf, 1).unwrap();
+        assert_eq!((dec.width, dec.height), (1, 1));
+        assert_eq!(dec.rgba, [100, 40, 0, 255]);
     }
 }

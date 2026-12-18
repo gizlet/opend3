@@ -83,14 +83,18 @@ impl SubMaterial {
             return AlphaMode::Opaque;
         };
         let l = name.to_ascii_lowercase();
-        if l.contains("additive") || l.contains("add_") {
+        if l.contains("additive") || l.contains("add_") || l.contains("add2x") || l.contains("glow")
+        {
             AlphaMode::Additive
         } else if l.contains("alphatest") || l.contains("foliage") {
             AlphaMode::AlphaTest
         } else if l.contains("transparent")
             || l.contains("blend")
+            || l.contains("alpha")
             || l.contains("water")
             || l.contains("glass")
+            || l.contains("puddle")
+            || l.contains("decal")
         {
             AlphaMode::AlphaBlend
         } else {
