@@ -10,6 +10,7 @@ use crate::items::{
     roll_vendor_stock, DerivedStats, DropKind, EquipSlot, GroundDrop, Inventory, ItemInstance,
     ItemRarity, ItemTemplate,
 };
+use crate::quest::{QuestEvent, QuestLog};
 use crate::save::{SaveData, SAVE_FORMAT_VERSION};
 use crate::skills::{EliteAffix, HeroClass, SkillEffect, SkillSpec};
 use crate::{NavWorld, PlayerState};
@@ -327,11 +328,28 @@ impl HeroSim {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct BossTelegraph {
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub timer: f32,
+    pub max_timer: f32,
+    /// `0` = heavy cleave, `1` = summon skeletons, `2` = teleport slam.
+    pub kind: u8,
+}
+
 #[derive(Clone, Debug)]
 pub struct MonsterSim {
     pub id: u32,
     pub kind_idx: usize,
     pub is_elite: bool,
+    pub is_boss: bool,
+    pub boss_id: Option<String>,
+    pub boss_name: Option<String>,
+    pub boss_phase: u8,
+    pub boss_scale: f32,
+    pub boss_special_cd: f32,
+    pub boss_telegraph: Option<BossTelegraph>,
     pub pos: [f32; 3],
     pub yaw: f32,
     pub home_pos: [f32; 3],
@@ -367,7 +385,9 @@ impl MonsterSim {
 
     #[inline]
     pub fn scale(&self) -> f32 {
-        if self.is_elite {
+        if self.is_boss {
+            self.boss_scale.max(1.25)
+        } else if self.is_elite {
             1.24
         } else {
             1.0
@@ -404,6 +424,9 @@ pub enum SoundEvent {
     UiClick,
     SkillCast,
     Summon,
+    BossRoar,
+    QuestUpdate,
+    QuestComplete,
 }
 
 #[derive(Clone, Debug)]
@@ -512,6 +535,10 @@ pub struct CombatWorld {
     pub item_templates: Vec<ItemTemplate>,
     pub exp_table: Vec<u32>,
     pub target_monster_id: Option<u32>,
+    pub recent_kills: u32,
+    pub boss_defeated_ids: Vec<String>,
+    pub pending_boss_phase_event: Option<u8>,
+    pub boss_phases_seen: u8,
     next_id: u32,
     rng: u64,
 }
@@ -551,6 +578,10 @@ impl CombatWorld {
             item_templates: Vec::new(),
             exp_table: Vec::new(),
             target_monster_id: None,
+            recent_kills: 0,
+            boss_defeated_ids: Vec::new(),
+            pending_boss_phase_event: None,
+            boss_phases_seen: 0,
             next_id: 1,
             rng: 0x9E37_79B9_7F4A_7C15,
         }
@@ -832,6 +863,13 @@ impl CombatWorld {
                 id,
                 kind_idx,
                 is_elite,
+                is_boss: false,
+                boss_id: None,
+                boss_name: None,
+                boss_phase: 1,
+                boss_scale: 1.0,
+                boss_special_cd: 0.0,
+                boss_telegraph: None,
                 pos,
                 yaw,
                 home_pos: pos,
@@ -868,6 +906,134 @@ impl CombatWorld {
                 age: 0.0,
                 max_age: 0.5,
             });
+        }
+    }
+
+    pub fn active_boss(&self) -> Option<&MonsterSim> {
+        self.monsters.iter().find(|m| m.is_boss && m.is_alive())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_boss(
+        &mut self,
+        id: &str,
+        name: &str,
+        max_hp: f32,
+        damage: f32,
+        radius: f32,
+        scale: f32,
+        xp: u32,
+        pos_hint: Option<[f32; 3]>,
+    ) -> u32 {
+        if let Some(existing) = self.monsters.iter().find(|m| m.is_boss && m.is_alive()) {
+            return existing.id;
+        }
+        let hpos = self.hero.pos;
+        let pos = pos_hint.unwrap_or_else(|| {
+            let mut best = [hpos[0] + 18.0, hpos[1] + 18.0, hpos[2]];
+            for step in 0..16 {
+                let ang = (step as f32) * std::f32::consts::TAU / 16.0;
+                let tx = hpos[0] + ang.cos() * 24.0;
+                let ty = hpos[1] + ang.sin() * 24.0;
+                if let Some(sq) = self.nav.sample(tx, ty) {
+                    if sq.is_walkable() {
+                        best = [tx, ty, sq.height];
+                        break;
+                    }
+                }
+            }
+            best
+        });
+        let mid = self.alloc_id();
+        let yaw = (hpos[1] - pos[1]).atan2(hpos[0] - pos[0]);
+        self.monsters.push(MonsterSim {
+            id: mid,
+            kind_idx: usize::MAX,
+            is_elite: true,
+            is_boss: true,
+            boss_id: Some(id.to_string()),
+            boss_name: Some(name.to_string()),
+            boss_phase: 1,
+            boss_scale: scale,
+            boss_special_cd: 2.0,
+            boss_telegraph: None,
+            pos,
+            yaw,
+            home_pos: pos,
+            hp: max_hp,
+            max_hp,
+            radius,
+            aggro_range: 120.0,
+            attack_range: 11.5,
+            move_speed: 14.5,
+            damage,
+            xp,
+            state: AnimState::Run,
+            state_time: 0.0,
+            attack_cd: 0.6,
+            attack_hit_done: false,
+            hit_flash: 0.0,
+            death_timer: 0.0,
+            anim_offset: 0.0,
+            affixes: Vec::new(),
+            affix_cd: 0.0,
+            shield_timer: 0.0,
+            stun_timer: 0.0,
+            freeze_timer: 0.0,
+            slow_timer: 0.0,
+            slow_frac: 0.0,
+        });
+        self.boss_phases_seen |= 1;
+        self.pending_boss_phase_event = Some(1);
+        self.spawn_ring(pos, 2.0, 20.0, [0.95, 0.22, 0.22, 0.92], 0.65);
+        self.sound_events.push(SoundEvent::BossRoar);
+        self.push_toast(format!("首领现身：{name}！"), [1.0, 0.36, 0.28, 1.0]);
+        mid
+    }
+
+    pub fn grant_quest_reward(&mut self, xp: u32, gold: u32, rarity: ItemRarity) -> ItemInstance {
+        self.hero.inventory.gold = self.hero.inventory.gold.saturating_add(gold);
+        self.grant_hero_xp(xp);
+        let mut r = self.rng;
+        let slot = roll_random_drop_slot(&mut r);
+        let uid = self.hero.inventory.alloc_uid();
+        let item = roll_item_for_slot(
+            &mut r,
+            uid,
+            self.hero.level.max(1),
+            slot,
+            rarity,
+            &self.item_templates,
+        );
+        self.rng = r;
+        if !self.hero.inventory.is_bag_full() {
+            self.hero.inventory.add_to_bag(item.clone());
+        } else {
+            let p = self.hero.pos;
+            self.spawn_forced_item(p, slot, rarity);
+        }
+        self.sound_events.push(SoundEvent::QuestComplete);
+        item
+    }
+
+    fn grant_hero_xp(&mut self, xp: u32) {
+        self.hero.xp += xp;
+        while self.hero.xp >= self.hero.xp_next {
+            self.hero.xp -= self.hero.xp_next;
+            self.hero.level += 1;
+            self.hero.recompute_stats(&self.exp_table);
+            self.hero.hp = self.hero.max_hp;
+            self.hero.fury = self.hero.max_fury;
+            let hp = self.hero.pos;
+            self.popups.push(DamagePopup {
+                pos: [hp[0], hp[1], hp[2] + 10.0],
+                value: self.hero.level as i32,
+                kind: PopupKind::LevelUp,
+                age: 0.0,
+                max_age: 1.4,
+            });
+            self.spawn_ring(hp, 2.0, 22.0, [1.0, 0.90, 0.35, 0.95], 0.65);
+            self.sound_events.push(SoundEvent::LevelUp);
         }
     }
 
@@ -1709,7 +1875,7 @@ impl CombatWorld {
             self.hero.hp = (self.hero.hp + self.hero.life_on_hit).min(self.hero.max_hp);
         }
 
-        let (mid, mpos, killed, xp, is_elite, kind_idx) = {
+        let (mid, mpos, killed, xp, is_elite, is_boss, boss_id, kind_idx) = {
             let m = &mut self.monsters[idx];
             if !m.is_alive() {
                 return;
@@ -1726,7 +1892,13 @@ impl CombatWorld {
                 m.state = AnimState::Run;
                 m.state_time = 0.0;
             }
-            let kb = if m.is_elite { kb_dist * 0.45 } else { kb_dist };
+            let kb = if m.is_boss {
+                0.0
+            } else if m.is_elite {
+                kb_dist * 0.45
+            } else {
+                kb_dist
+            };
             if kb > 0.05 {
                 let mut p = m.pos;
                 slide_move(&self.nav, &mut p, kb_dir[0], kb_dir[1], kb, 1.0);
@@ -1736,13 +1908,25 @@ impl CombatWorld {
                 m.state = AnimState::Death;
                 m.state_time = 0.0;
                 m.death_timer = MONSTER_CORPSE_TTL;
-                (m.id, m.pos, true, m.xp, m.is_elite, m.kind_idx)
+                m.boss_telegraph = None;
+                (
+                    m.id,
+                    m.pos,
+                    true,
+                    m.xp,
+                    m.is_elite,
+                    m.is_boss,
+                    m.boss_id.clone(),
+                    m.kind_idx,
+                )
             } else {
                 if allow_stagger && !m.is_elite && m.state != AnimState::Attack1 {
                     m.state = AnimState::Hit;
                     m.state_time = 0.0;
                 }
-                (m.id, m.pos, false, 0, m.is_elite, m.kind_idx)
+                (
+                    m.id, m.pos, false, 0, m.is_elite, m.is_boss, None, m.kind_idx,
+                )
             }
         };
 
@@ -1764,29 +1948,26 @@ impl CombatWorld {
         let is_skeleton = kind_idx >= 2;
         if killed {
             self.hero.kills += 1;
-            self.hero.xp += xp;
+            self.recent_kills += 1;
             self.hero.fury = (self.hero.fury + 6.0).min(self.hero.max_fury);
-            self.spawn_ring(mpos, 1.0, 7.5, [0.95, 0.25, 0.18, 0.70], 0.30);
+            self.spawn_ring(
+                mpos,
+                1.0,
+                if is_boss { 18.0 } else { 7.5 },
+                [0.95, 0.25, 0.18, 0.78],
+                0.36,
+            );
             self.sound_events
                 .push(SoundEvent::MonsterDeath { is_skeleton });
             self.spawn_loot_burst(mpos, is_elite);
-            while self.hero.xp >= self.hero.xp_next {
-                self.hero.xp -= self.hero.xp_next;
-                self.hero.level += 1;
-                self.hero.recompute_stats(&self.exp_table);
-                self.hero.hp = self.hero.max_hp;
-                self.hero.fury = self.hero.max_fury;
-                let hp = self.hero.pos;
-                self.popups.push(DamagePopup {
-                    pos: [hp[0], hp[1], hp[2] + 10.0],
-                    value: self.hero.level as i32,
-                    kind: PopupKind::LevelUp,
-                    age: 0.0,
-                    max_age: 1.4,
-                });
-                self.spawn_ring(hp, 2.0, 22.0, [1.0, 0.90, 0.35, 0.95], 0.65);
-                self.sound_events.push(SoundEvent::LevelUp);
+            if is_boss {
+                self.spawn_forced_item(mpos, EquipSlot::Weapon, ItemRarity::Legendary);
+                if let Some(bid) = boss_id {
+                    self.boss_defeated_ids.push(bid);
+                }
+                self.push_toast("首领已被击败！", [1.0, 0.84, 0.32, 1.0]);
             }
+            self.grant_hero_xp(xp);
         } else {
             self.sound_events
                 .push(SoundEvent::MonsterHit { is_skeleton });
@@ -1847,6 +2028,8 @@ impl CombatWorld {
         let mut hero_hits: Vec<(f32, bool)> = Vec::new();
         let mut new_hazards: Vec<HazardZoneSim> = Vec::new();
         let mut new_rings = Vec::new();
+        let mut boss_summon_origins: Vec<[f32; 3]> = Vec::new();
+        let mut boss_phase_transitions: Vec<u8> = Vec::new();
 
         for m in &mut self.monsters {
             m.state_time += dt;
@@ -1881,6 +2064,94 @@ impl CombatWorld {
             let dx = hpos[0] - m.pos[0];
             let dy = hpos[1] - m.pos[1];
             let d = (dx * dx + dy * dy).sqrt();
+
+            // Multi-phase Boss AI (100% -> 65% -> 30%)
+            if m.is_boss {
+                let frac = (m.hp / m.max_hp.max(1.0)).clamp(0.0, 1.0);
+                if frac <= 0.65 && m.boss_phase < 2 {
+                    m.boss_phase = 2;
+                    boss_phase_transitions.push(2);
+                    boss_summon_origins.push(m.pos);
+                    new_rings.push((m.pos, 2.0, 19.0, [0.32, 0.92, 0.84, 0.92], 0.65));
+                    m.state = AnimState::Whirlwind;
+                    m.state_time = 0.0;
+                    m.boss_special_cd = 1.6;
+                } else if frac <= 0.30 && m.boss_phase < 3 {
+                    m.boss_phase = 3;
+                    m.move_speed *= 1.22;
+                    m.damage *= 1.20;
+                    boss_phase_transitions.push(3);
+                    new_rings.push((m.pos, 2.0, 22.0, [1.0, 0.24, 0.18, 0.95], 0.72));
+                    m.boss_special_cd = 1.0;
+                }
+                if let Some(mut tg) = m.boss_telegraph {
+                    tg.timer -= dt;
+                    if tg.timer <= 0.0 {
+                        m.boss_telegraph = None;
+                        if tg.kind == 2 {
+                            // Teleport slam
+                            if let Some(sq) = self.nav.sample(tg.pos[0], tg.pos[1]) {
+                                if sq.is_walkable() {
+                                    m.pos = [tg.pos[0], tg.pos[1], sq.height];
+                                }
+                            }
+                            new_rings.push((m.pos, 2.0, tg.radius, [1.0, 0.26, 0.18, 0.95], 0.45));
+                            if dist2_xy([hpos[0], hpos[1]], [m.pos[0], m.pos[1]])
+                                <= (tg.radius + HERO_RADIUS).powi(2)
+                            {
+                                hero_hits.push((m.damage * 1.45, false));
+                            }
+                        } else if tg.kind == 1 {
+                            boss_summon_origins.push(m.pos);
+                            new_rings.push((m.pos, 1.5, 13.0, [0.32, 0.92, 0.84, 0.90], 0.45));
+                        } else {
+                            // Heavy cleave
+                            new_rings.push((tg.pos, 2.0, tg.radius, [1.0, 0.48, 0.18, 0.92], 0.36));
+                            if dist2_xy([hpos[0], hpos[1]], [tg.pos[0], tg.pos[1]])
+                                <= (tg.radius + HERO_RADIUS).powi(2)
+                            {
+                                hero_hits.push((m.damage * 1.35, false));
+                            }
+                        }
+                        m.boss_special_cd = if m.boss_phase >= 3 { 3.2 } else { 4.2 };
+                    } else {
+                        m.boss_telegraph = Some(tg);
+                        continue;
+                    }
+                } else {
+                    m.boss_special_cd = (m.boss_special_cd - dt).max(0.0);
+                    if m.boss_special_cd <= 0.0 && d <= 52.0 {
+                        m.yaw = dy.atan2(dx);
+                        let (kind, pos, rad, windup) = if m.boss_phase >= 3 && d > 12.0 {
+                            (2, hpos, 12.5, 0.85)
+                        } else if m.boss_phase == 2 && (m.state_time as u32).is_multiple_of(2) {
+                            (1, m.pos, 10.0, 0.80)
+                        } else {
+                            let (nx, ny) = norm_xy(dx, dy);
+                            (
+                                0,
+                                [m.pos[0] + nx * 7.0, m.pos[1] + ny * 7.0, m.pos[2]],
+                                12.0,
+                                0.78,
+                            )
+                        };
+                        m.boss_telegraph = Some(BossTelegraph {
+                            pos,
+                            radius: rad,
+                            timer: windup,
+                            max_timer: windup,
+                            kind,
+                        });
+                        m.state = if kind == 1 {
+                            AnimState::Whirlwind
+                        } else {
+                            AnimState::Attack2
+                        };
+                        m.state_time = 0.0;
+                        continue;
+                    }
+                }
+            }
 
             // Periodic elite affix trigger when engaged
             if m.is_elite && m.state != AnimState::Idle && m.affix_cd <= 0.0 && d <= m.aggro_range {
@@ -2028,6 +2299,68 @@ impl CombatWorld {
         self.hazards.extend(new_hazards);
         for (pos, r0, r1, col, dur) in new_rings {
             self.spawn_ring(pos, r0, r1, col, dur);
+        }
+        for ph in boss_phase_transitions {
+            self.boss_phases_seen |= 1 << (ph.saturating_sub(1).min(2));
+            self.pending_boss_phase_event = Some(ph);
+            self.sound_events.push(SoundEvent::BossRoar);
+            let msg = if ph == 2 {
+                "骷髅王进入第二阶段：唤起亡灵卫兵！"
+            } else {
+                "骷髅王狂暴（第三阶段）：瞬移重击！"
+            };
+            self.push_toast(msg, [1.0, 0.42, 0.24, 1.0]);
+        }
+        for origin in boss_summon_origins {
+            let cur_minions = self
+                .monsters
+                .iter()
+                .filter(|m| !m.is_boss && m.is_alive())
+                .count();
+            if cur_minions >= 6 {
+                continue;
+            }
+            for k in 0..2 {
+                let sp = self.scatter_drop_pos(origin, 5.0, 9.0);
+                let id = self.alloc_id();
+                self.monsters.push(MonsterSim {
+                    id,
+                    kind_idx: 2,
+                    is_elite: false,
+                    is_boss: false,
+                    boss_id: None,
+                    boss_name: None,
+                    boss_phase: 1,
+                    boss_scale: 0.92,
+                    boss_special_cd: 0.0,
+                    boss_telegraph: None,
+                    pos: sp,
+                    yaw: (k as f32) * std::f32::consts::PI,
+                    home_pos: sp,
+                    hp: 65.0,
+                    max_hp: 65.0,
+                    radius: 1.9,
+                    aggro_range: 64.0,
+                    attack_range: 7.5,
+                    move_speed: 15.5,
+                    damage: 11.0,
+                    xp: 20,
+                    state: AnimState::Run,
+                    state_time: 0.0,
+                    attack_cd: 0.4,
+                    attack_hit_done: false,
+                    hit_flash: 0.0,
+                    death_timer: 0.0,
+                    anim_offset: 0.0,
+                    affixes: Vec::new(),
+                    affix_cd: 0.0,
+                    shield_timer: 0.0,
+                    stun_timer: 0.0,
+                    freeze_timer: 0.0,
+                    slow_timer: 0.0,
+                    slow_frac: 0.0,
+                });
+            }
         }
 
         // Apply damage to hero
@@ -2414,6 +2747,137 @@ impl CombatWorld {
         }
         Ok(rows)
     }
+
+    /// Headless M4 campaign smoke test: complete `q_fallen_star` end-to-end across all steps,
+    /// including activating the gizmo, killing 6 undead, defeating the 3-phase Skeleton King,
+    /// collecting the Legendary reward, and verifying `completed_quests` in `save.json`.
+    pub fn run_quest_boss_smoke(
+        &mut self,
+        table: &[MonsterStats],
+    ) -> Result<QuestSmokeReport, String> {
+        let mut qlog = QuestLog::new();
+        qlog.on_talk_npc("leah")
+            .ok_or_else(|| "failed to advance talk_leah".to_string())?;
+        qlog.on_talk_npc("cain")
+            .ok_or_else(|| "failed to advance talk_cain".to_string())?;
+        qlog.on_interact_gizmo("cath_seal")
+            .ok_or_else(|| "failed to advance activate_seal".to_string())?;
+
+        self.hero.level = 5;
+        self.hero.recompute_stats(&self.exp_table.clone());
+        self.hero.hp = self.hero.max_hp;
+        self.spawn_wave(table, 10);
+
+        let mut spawned_boss = false;
+        let mut boss_defeated = false;
+        for tick in 0..900u32 {
+            let target_pos = self.active_boss().map(|b| b.pos).or_else(|| {
+                self.nearest_alive_monster(self.hero.pos, 300.0)
+                    .map(|i| self.monsters[i].pos)
+            });
+            let Some(mp) = target_pos else {
+                if !spawned_boss {
+                    self.spawn_wave(table, 6);
+                    continue;
+                }
+                break;
+            };
+            let dx = mp[0] - self.hero.pos[0];
+            let dy = mp[1] - self.hero.pos[1];
+            let d = (dx * dx + dy * dy).sqrt();
+            self.step(CombatInput {
+                move_x: dx,
+                move_y: dy,
+                cleave_pressed: d <= 18.0 && tick.is_multiple_of(4),
+                cleave_held: d <= 18.0,
+                whirlwind_held: d <= 15.0 && self.hero.fury >= 12.0,
+                dash_pressed: tick.is_multiple_of(90) && d > 16.0,
+                skill3_pressed: tick.is_multiple_of(120) && d <= 20.0,
+                potion_pressed: self.hero.hp < self.hero.max_hp * 0.75,
+                pickup_pressed: false,
+                dt: 1.0 / 30.0,
+            });
+            if !self.hero.is_alive() {
+                self.hero.full_heal();
+            }
+            if !self.nav.is_walkable(self.hero.pos[0], self.hero.pos[1]) {
+                return Err("hero escaped NavMesh during quest smoke".into());
+            }
+            let rk = std::mem::take(&mut self.recent_kills);
+            if let Some(QuestEvent::StepAdvanced {
+                should_spawn_boss: Some(bid),
+                ..
+            }) = qlog.on_kill_monster(rk)
+            {
+                self.spawn_boss(&bid, "骷髅王", 780.0, 20.0, 3.4, 1.38, 480, None);
+                spawned_boss = true;
+            }
+            let defeated = std::mem::take(&mut self.boss_defeated_ids);
+            for bid in defeated {
+                if qlog.on_defeat_boss(&bid).is_some() {
+                    boss_defeated = true;
+                }
+            }
+            if boss_defeated {
+                break;
+            }
+        }
+        if !spawned_boss {
+            return Err("quest smoke never triggered Skeleton King spawn".into());
+        }
+        if !boss_defeated {
+            return Err("quest smoke failed to defeat Skeleton King".into());
+        }
+        if self.boss_phases_seen != 0b111 {
+            return Err(format!(
+                "boss did not enter all 3 phases (mask=0b{:03b})",
+                self.boss_phases_seen
+            ));
+        }
+        let reward_item = match qlog.on_talk_npc("leah") {
+            Some(QuestEvent::QuestCompleted {
+                xp,
+                gold,
+                item_rarity,
+                ..
+            }) => self.grant_quest_reward(xp, gold, item_rarity),
+            other => return Err(format!("expected QuestCompleted on turn-in, got {other:?}")),
+        };
+        if !qlog.is_completed("q_fallen_star") {
+            return Err("q_fallen_star not marked completed".into());
+        }
+        let save = SaveData {
+            version: SAVE_FORMAT_VERSION,
+            hero_class: self.hero.class.id().into(),
+            area_id: "tristram".into(),
+            level: self.hero.level,
+            xp: self.hero.xp,
+            kills: self.hero.kills,
+            muted: false,
+            inventory: self.hero.inventory.clone(),
+            completed_quests: qlog.completed.clone(),
+        };
+        let loaded = SaveData::from_json(&save.to_json())?;
+        if !loaded.completed_quests.iter().any(|q| q == "q_fallen_star") {
+            return Err("completed_quests failed to roundtrip in save.json".into());
+        }
+        Ok(QuestSmokeReport {
+            kills: self.hero.kills,
+            boss_phases_mask: self.boss_phases_seen,
+            reward_name: reward_item.display_name(),
+            gold: self.hero.inventory.gold,
+            completed_count: loaded.completed_quests.len(),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct QuestSmokeReport {
+    pub kills: u32,
+    pub boss_phases_mask: u8,
+    pub reward_name: String,
+    pub gold: u32,
+    pub completed_count: usize,
 }
 
 #[derive(Clone, Copy, Debug)]

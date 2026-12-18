@@ -2,6 +2,7 @@
 
 pub mod combat;
 pub mod items;
+pub mod quest;
 pub mod save;
 pub mod skills;
 
