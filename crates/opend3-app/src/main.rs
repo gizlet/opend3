@@ -72,10 +72,12 @@ fn usage() -> ! {
            --test-audio          Decode every packed SFX/BGM clip and verify non-silent PCM\n\
            --class <name>        Hero class: barbarian|demonhunter|wizard|witchdoctor|monk|crusader|necromancer\n\
            --spawn-boss          Spawn the Skeleton King boss immediately in the current area\n\
+           --title               Start on the live 3D Title / Character Select screen\n\
+           --demo-gear           Equip sample Legendary/Set/Rare/Magic gear + offhand before --screenshot\n\
            --no-audio            Disable runtime audio playback\n\
            --save-dir <dir>      Directory for save.json (defaults to $GIZLET_SAVE_DIR)\n\
            --sim-ticks <n>       Advance deterministic combat AI for N ticks before --screenshot\n\
-           --ui-panel <name>     Open modal panel before --screenshot (inv|blacksmith|merchant|skills|quests|dialogue)\n\
+           --ui-panel <name>     Open modal panel before --screenshot (inv|blacksmith|merchant|skills|quests|dialogue|title|map)\n\
            --demo-loot           Spawn sample dropped gear near hero before --screenshot\n\
            --backend <mode>      auto | gl | vk (default: auto)\n\
            --locale <code>       Preferred locale package (e.g. zhCN, enUS)\n\
@@ -118,6 +120,8 @@ pub(crate) struct Opts {
     pub(crate) test_audio: bool,
     pub(crate) hero_class: Option<String>,
     pub(crate) spawn_boss: bool,
+    pub(crate) start_title: bool,
+    pub(crate) demo_gear: bool,
     pub(crate) no_audio: bool,
     pub(crate) demo_loot: bool,
     pub(crate) save_dir: Option<String>,
@@ -178,6 +182,8 @@ fn parse_opts(args: &[String]) -> Opts {
             "--test-audio" => o.test_audio = true,
             "--class" => o.hero_class = Some(next(&mut i).to_string()),
             "--spawn-boss" => o.spawn_boss = true,
+            "--title" => o.start_title = true,
+            "--demo-gear" => o.demo_gear = true,
             "--no-audio" => o.no_audio = true,
             "--demo-loot" => o.demo_loot = true,
             "--save-dir" => o.save_dir = Some(next(&mut i).to_string()),
@@ -588,6 +594,8 @@ pub(crate) fn make_frame(
             eye[1],
             eye[2],
         ],
+        light_pos: [[0.0; 4]; 8],
+        light_color: [[0.0; 4]; 8],
     }
 }
 

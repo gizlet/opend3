@@ -1,21 +1,23 @@
 // Single-source WGSL shaders for opend3 (compiled offline by `game-kit-shader`).
-// Vertex-lit directional + hemisphere lighting keeps the GLES 3.0 fragment stage
-// to pure texture sampling + multiply in mediump FP16 (Mali-G31 budget).
+// Vertex-lit directional + hemisphere + up to 8 dynamic point lights keeps the
+// GLES 3.0 fragment stage to pure texture sampling + multiply (Mali-G31 budget).
 
 struct FrameParams {
     view_proj: mat4x4<f32>,
-    sun_dir: vec4<f32>,     // xyz normalized towards sun, w = unused
-    sun_color: vec4<f32>,   // rgb intensity
-    hemi_sky: vec4<f32>,    // rgb
-    hemi_ground: vec4<f32>, // rgb
-    fog_color: vec4<f32>,   // rgb, w = fog_start
-    fog_params: vec4<f32>,  // x = inv_fog_range (0 = disabled), y = cam_x, z = cam_y, w = cam_z
+    sun_dir: vec4<f32>,               // xyz normalized towards sun, w = point_light_count (0..8)
+    sun_color: vec4<f32>,             // rgb intensity
+    hemi_sky: vec4<f32>,              // rgb
+    hemi_ground: vec4<f32>,           // rgb
+    fog_color: vec4<f32>,             // rgb, w = fog_start
+    fog_params: vec4<f32>,            // x = inv_fog_range (0 = disabled), y = cam_x, z = cam_y, w = cam_z
+    light_pos: array<vec4<f32>, 8>,   // xyz = world pos, w = inv_radius
+    light_color: array<vec4<f32>, 8>, // rgb = color * intensity, w = unused
 };
 
 struct DrawParams {
     model: mat4x4<f32>,
     tint: vec4<f32>,
-    flags: vec4<f32>,       // x = use_lightmap, y = alpha_cutoff, z = use_vcolor, w = lm_gain
+    flags: vec4<f32>, // x = use_lightmap, y = alpha_cutoff, z = 0 none / 1 vcolor dye / 2 unlit particle, w = lm_gain
 };
 
 @group(0) @binding(0) var<uniform> frame_u: FrameParams;
@@ -38,7 +40,7 @@ struct MeshOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv0: vec2<f32>,
     @location(1) uv1: vec2<f32>,
-    @location(2) lit: vec4<f32>, // rgb = vertex lighting, a = fog factor
+    @location(2) lit: vec4<f32>, // rgb = vertex lighting (or unlit particle rgb*a), a = fog factor
 };
 
 @vertex
@@ -49,6 +51,11 @@ fn vs_mesh(in: MeshIn) -> MeshOut {
     out.uv0 = in.uv0;
     out.uv1 = in.uv1;
 
+    if (draw_u.flags.z > 1.5) {
+        out.lit = vec4<f32>(in.color.rgb * in.color.a, 0.0);
+        return out;
+    }
+
     let wn_raw = (draw_u.model * vec4<f32>(in.normal, 0.0)).xyz;
     let wn_len = max(length(wn_raw), 0.0001);
     let wn = wn_raw / wn_len;
@@ -58,6 +65,23 @@ fn vs_mesh(in: MeshIn) -> MeshOut {
     let hemi_t = clamp(wn.z * 0.5 + 0.5, 0.0, 1.0);
     let hemi = mix(frame_u.hemi_ground.rgb, frame_u.hemi_sky.rgb, hemi_t);
     var lit_rgb = hemi + frame_u.sun_color.rgb * ndl;
+
+    let n_lights = i32(frame_u.sun_dir.w + 0.5);
+    for (var i = 0; i < 8; i = i + 1) {
+        if (i >= n_lights) {
+            break;
+        }
+        let lp = frame_u.light_pos[i];
+        let to_l = lp.xyz - wp.xyz;
+        let dist = length(to_l);
+        let att = clamp(1.0 - dist * lp.w, 0.0, 1.0);
+        if (att > 0.0) {
+            let ldir = to_l / max(dist, 0.001);
+            let wrap = max(dot(wn, ldir) * 0.75 + 0.25, 0.15);
+            lit_rgb = lit_rgb + frame_u.light_color[i].rgb * (att * att * wrap);
+        }
+    }
+
     if (draw_u.flags.z > 0.5) {
         lit_rgb = lit_rgb * in.color.rgb;
     }
@@ -75,13 +99,20 @@ fn vs_mesh(in: MeshIn) -> MeshOut {
 @fragment
 fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     let albedo = textureSample(tex_diff, smp_diff, in.uv0);
+    if (draw_u.flags.z > 1.5) {
+        let c = albedo.rgb * in.lit.rgb * draw_u.tint.rgb;
+        if (albedo.a < 0.02) {
+            discard;
+        }
+        return vec4<f32>(c, albedo.a * draw_u.tint.a);
+    }
     if (draw_u.flags.y > 0.0 && albedo.a < draw_u.flags.y) {
         discard;
     }
     var light = in.lit.rgb;
     if (draw_u.flags.x > 0.5) {
         let lm = textureSample(tex_lm, smp_lm, in.uv1).rgb * draw_u.flags.w;
-        light = max(lm, frame_u.hemi_ground.rgb * 0.45) + in.lit.rgb * 0.25;
+        light = max(lm, frame_u.hemi_ground.rgb * 0.38) + in.lit.rgb * 0.42;
     }
     var rgb = albedo.rgb * draw_u.tint.rgb * light;
     rgb = mix(rgb, frame_u.fog_color.rgb, in.lit.a);

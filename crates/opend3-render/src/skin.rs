@@ -116,12 +116,18 @@ pub struct SkinInstance {
     pub appearance: GpuAppearance,
     pub right_weapon_local: Option<Mat4>,
     pub left_weapon_local: Option<Mat4>,
+    /// Optional per-submesh vertex dye colors (`[r, g, b, 255]`) for paperdoll gear tinting.
+    pub submesh_colors: Vec<[u8; 4]>,
     scratch: Vec<Vec<MeshVertex>>,
     local_pose: Vec<Prs>,
+    prev_local_pose: Vec<Prs>,
     world_pose: Vec<Prs>,
     skin_mats: Vec<[[f32; 4]; 3]>,
     last_eval_sec: f64,
     last_clip_sno: i32,
+    blend_t: f32,
+    blend_dur: f32,
+    last_norm_phase: f32,
     phase: u32,
 }
 
@@ -177,17 +183,24 @@ impl SkinInstance {
             },
             right_weapon_local: None,
             left_weapon_local: None,
+            submesh_colors: Vec::new(),
             scratch,
             local_pose: vec![Prs::default(); nb],
+            prev_local_pose: vec![Prs::default(); nb],
             world_pose: vec![Prs::default(); nb],
             skin_mats: vec![[[0.0; 4]; 3]; nb],
             last_eval_sec: -10.0,
             last_clip_sno: -1,
+            blend_t: 1.0,
+            blend_dur: 0.12,
+            last_norm_phase: 0.0,
             phase,
         })
     }
 
-    /// Evaluate and upload skinned vertices at up to 30 Hz (staggered across `frame_idx`).
+    /// Evaluate and upload skinned vertices at up to 30 Hz (staggered across `frame_idx`),
+    /// with smooth cross-fade blending on clip transitions. Returns `true` when crossing a
+    /// canonical animation event phase (`0.35` or `0.85`).
     #[allow(clippy::too_many_arguments)]
     pub fn update_staggered(
         &mut self,
@@ -199,15 +212,23 @@ impl SkinInstance {
         now_sec: f64,
         frame_idx: u32,
         force: bool,
-    ) {
+    ) -> bool {
         if tmpl.bones.is_empty() || clip.frame_count == 0 {
-            return;
+            return false;
         }
         let clip_changed = self.last_clip_sno != clip.anim_sno;
+        let blending = self.blend_t < self.blend_dur;
         let stale = now_sec - self.last_eval_sec >= (1.0 / 30.0);
         let my_slot = ((frame_idx.wrapping_add(self.phase)) & 1) == 0;
-        if !force && !clip_changed && (!stale || !my_slot) {
-            return;
+        if !force && !clip_changed && !blending && (!stale || !my_slot) {
+            return false;
+        }
+        let dt = ((now_sec - self.last_eval_sec) as f32).clamp(0.0, 0.1);
+        if clip_changed && self.last_clip_sno != -1 && !force {
+            self.prev_local_pose.copy_from_slice(&self.local_pose);
+            self.blend_t = 0.0;
+        } else if blending {
+            self.blend_t = (self.blend_t + dt).min(self.blend_dur);
         }
         self.last_eval_sec = now_sec;
         self.last_clip_sno = clip.anim_sno;
@@ -263,6 +284,29 @@ impl SkinInstance {
             }
         }
 
+        if self.blend_t < self.blend_dur && self.blend_dur > 1e-4 {
+            let w = (self.blend_t / self.blend_dur).clamp(0.0, 1.0);
+            for i in 0..nb {
+                let a = self.prev_local_pose[i];
+                let b = self.local_pose[i];
+                self.local_pose[i] = Prs {
+                    q: nlerp_quat(a.q, b.q, w),
+                    p: [
+                        a.p[0] + (b.p[0] - a.p[0]) * w,
+                        a.p[1] + (b.p[1] - a.p[1]) * w,
+                        a.p[2] + (b.p[2] - a.p[2]) * w,
+                    ],
+                    s: a.s + (b.s - a.s) * w,
+                };
+            }
+        }
+
+        let norm_phase = if max_f > 0.0 { f / max_f } else { 0.0 };
+        let event_hit = !clip_changed
+            && ((self.last_norm_phase < 0.35 && norm_phase >= 0.35)
+                || (self.last_norm_phase < 0.85 && norm_phase >= 0.85));
+        self.last_norm_phase = norm_phase;
+
         for i in 0..nb {
             let par = tmpl.bones[i].parent;
             let lp = self.local_pose[i];
@@ -298,7 +342,13 @@ impl SkinInstance {
                 continue;
             }
             let out = &mut self.scratch[si];
+            let sub_col = self
+                .submesh_colors
+                .get(si)
+                .copied()
+                .unwrap_or([255, 255, 255, 255]);
             for (vi, (bv, sk)) in sm.bind_verts.iter().zip(&sm.skin).enumerate() {
+                out[vi].color = sub_col;
                 let w0 = sk.weight[0] as f32;
                 let w1 = sk.weight[1] as f32;
                 let w2 = sk.weight[2] as f32;
@@ -348,6 +398,7 @@ impl SkinInstance {
             }
             gpu.update_buffer(self.appearance.submeshes[si].vbo, slice_as_bytes(out));
         }
+        event_hit
     }
 
     pub fn destroy(self, gpu: &mut GfxDevice) {

@@ -29,12 +29,13 @@ pub use archive::{
 };
 pub use audio::{AudioAsset, AudioPack, AUDIO_CODEC_FSB5, AUDIO_CODEC_OGG, AUDIO_CODEC_WAV};
 pub use catalog::{
-    npc_role, CatalogPack, PackedBossDef, PackedDialogue, PackedDialogueLine, PackedGizmo,
-    PackedHeroAnims, PackedHeroDef, PackedItemTemplate, PackedLore, PackedMonsterAffix,
-    PackedPowerInfo, PackedQuestSummary, PackedSkillKit, PackedTownNpc, TAG_BOSSES,
-    TAG_CONVERSATIONS, TAG_EXP, TAG_GIZMOS, TAG_HANDICAP, TAG_HEROES, TAG_HERO_ANIMS, TAG_ITEMS,
-    TAG_LORE, TAG_MONSTER_AFFIXES, TAG_MONSTER_LEVELS, TAG_POWERS, TAG_QUESTS, TAG_SKILLKITS,
-    TAG_TOWN_NPCS,
+    npc_role, CatalogPack, PackedAreaLight, PackedAreaWeather, PackedBossDef, PackedDialogue,
+    PackedDialogueLine, PackedGizmo, PackedHeroAnims, PackedHeroDef, PackedItemTemplate,
+    PackedLore, PackedMonsterAffix, PackedPowerInfo, PackedQuestSummary, PackedSkillKit,
+    PackedTownNpc, PackedVfxPreset, TAG_BOSSES, TAG_CONVERSATIONS, TAG_EXP, TAG_GIZMOS,
+    TAG_HANDICAP, TAG_HEROES, TAG_HERO_ANIMS, TAG_ITEMS, TAG_LIGHTS, TAG_LORE, TAG_MONSTER_AFFIXES,
+    TAG_MONSTER_LEVELS, TAG_PARTICLES, TAG_POWERS, TAG_QUESTS, TAG_SKILLKITS, TAG_TOWN_NPCS,
+    TAG_WEATHER,
 };
 pub use manifest::{find_pack_dir, PackManifest};
 pub use mesh::{PackedAppearance, PackedSkin, PackedSubMesh, PackedVertex};

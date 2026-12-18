@@ -48,6 +48,9 @@ pub const TAG_CONVERSATIONS: [u8; 4] = *b"CONV";
 pub const TAG_LORE: [u8; 4] = *b"LORE";
 pub const TAG_BOSSES: [u8; 4] = *b"BOSS";
 pub const TAG_GIZMOS: [u8; 4] = *b"GZMO";
+pub const TAG_LIGHTS: [u8; 4] = *b"LGHT";
+pub const TAG_WEATHER: [u8; 4] = *b"WTHR";
+pub const TAG_PARTICLES: [u8; 4] = *b"PART";
 
 pub mod npc_role {
     pub const BLACKSMITH: u8 = 1;
@@ -187,6 +190,40 @@ pub struct PackedGizmo {
     pub name: String,
     pub pos: [f32; 3],
     pub app_sno: i32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedAreaLight {
+    pub area_id: String,
+    pub pos: [f32; 3],
+    pub color: [f32; 3],
+    pub radius: f32,
+    pub intensity: f32,
+    pub flicker: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedAreaWeather {
+    pub area_id: String,
+    pub fog_color: [f32; 3],
+    pub fog_start: f32,
+    pub fog_range: f32,
+    pub sun_color: [f32; 3],
+    pub hemi_sky: [f32; 3],
+    pub hemi_ground: [f32; 3],
+    pub rain_rate: f32,
+    pub mote_rate: f32,
+    pub mote_color: [f32; 3],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedVfxPreset {
+    pub id: String,
+    pub sno_id: i32,
+    pub color: [f32; 4],
+    pub rate: f32,
+    pub lifetime: f32,
+    pub size: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -902,6 +939,151 @@ impl CatalogPack {
         }
         out
     }
+
+    pub fn set_area_lights(&mut self, rows: &[PackedAreaLight]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 48);
+        w.write_u32(rows.len() as u32);
+        for l in rows {
+            w.write_str(&l.area_id);
+            for &v in &l.pos {
+                w.write_f32(v);
+            }
+            for &v in &l.color {
+                w.write_f32(v);
+            }
+            w.write_f32(l.radius);
+            w.write_f32(l.intensity);
+            w.write_f32(l.flicker);
+        }
+        self.set_section(TAG_LIGHTS, w.into_bytes());
+    }
+
+    pub fn area_lights(&self) -> Vec<PackedAreaLight> {
+        let Some(buf) = self.section(TAG_LIGHTS) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let Ok(area_id) = r.read_str() else { break };
+            let (Ok(px), Ok(py), Ok(pz)) = (r.read_f32(), r.read_f32(), r.read_f32()) else {
+                break;
+            };
+            let (Ok(cr), Ok(cg), Ok(cb)) = (r.read_f32(), r.read_f32(), r.read_f32()) else {
+                break;
+            };
+            let (Ok(radius), Ok(intensity), Ok(flicker)) =
+                (r.read_f32(), r.read_f32(), r.read_f32())
+            else {
+                break;
+            };
+            out.push(PackedAreaLight {
+                area_id,
+                pos: [px, py, pz],
+                color: [cr, cg, cb],
+                radius,
+                intensity,
+                flicker,
+            });
+        }
+        out
+    }
+
+    pub fn set_area_weather(&mut self, rows: &[PackedAreaWeather]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 88);
+        w.write_u32(rows.len() as u32);
+        for wt in rows {
+            w.write_str(&wt.area_id);
+            for &v in &wt.fog_color {
+                w.write_f32(v);
+            }
+            w.write_f32(wt.fog_start);
+            w.write_f32(wt.fog_range);
+            for &v in &wt.sun_color {
+                w.write_f32(v);
+            }
+            for &v in &wt.hemi_sky {
+                w.write_f32(v);
+            }
+            for &v in &wt.hemi_ground {
+                w.write_f32(v);
+            }
+            w.write_f32(wt.rain_rate);
+            w.write_f32(wt.mote_rate);
+            for &v in &wt.mote_color {
+                w.write_f32(v);
+            }
+        }
+        self.set_section(TAG_WEATHER, w.into_bytes());
+    }
+
+    pub fn area_weather(&self) -> Vec<PackedAreaWeather> {
+        let Some(buf) = self.section(TAG_WEATHER) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        let read3 = |r: &mut BinReader<'_>| -> Option<[f32; 3]> {
+            Some([r.read_f32().ok()?, r.read_f32().ok()?, r.read_f32().ok()?])
+        };
+        for _ in 0..n {
+            let Ok(area_id) = r.read_str() else { break };
+            let Some(fog_color) = read3(&mut r) else {
+                break;
+            };
+            let (Ok(fog_start), Ok(fog_range)) = (r.read_f32(), r.read_f32()) else {
+                break;
+            };
+            let Some(sun_color) = read3(&mut r) else {
+                break;
+            };
+            let Some(hemi_sky) = read3(&mut r) else { break };
+            let Some(hemi_ground) = read3(&mut r) else {
+                break;
+            };
+            let (Ok(rain_rate), Ok(mote_rate)) = (r.read_f32(), r.read_f32()) else {
+                break;
+            };
+            let Some(mote_color) = read3(&mut r) else {
+                break;
+            };
+            out.push(PackedAreaWeather {
+                area_id,
+                fog_color,
+                fog_start,
+                fog_range,
+                sun_color,
+                hemi_sky,
+                hemi_ground,
+                rain_rate,
+                mote_rate,
+                mote_color,
+            });
+        }
+        out
+    }
+
+    pub fn set_vfx_presets(&mut self, rows: &[PackedVfxPreset]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 40);
+        w.write_u32(rows.len() as u32);
+        for v in rows {
+            w.write_str(&v.id);
+            w.write_i32(v.sno_id);
+            for &c in &v.color {
+                w.write_f32(c);
+            }
+            w.write_f32(v.rate);
+            w.write_f32(v.lifetime);
+            w.write_f32(v.size);
+        }
+        self.set_section(TAG_PARTICLES, w.into_bytes());
+    }
 }
 
 pub struct CatalogBuildSummary {
@@ -1408,6 +1590,15 @@ pub fn collect_game_catalog(
     // Extract real localized Act I dialogues.
     let dialogues = collect_act1_dialogues(arc);
     let lore = collect_act1_lore(arc);
+    let area_lights = collect_area_lights(areas);
+    let area_weather = collect_area_weather(arc);
+    let vfx_presets = collect_vfx_presets(arc);
+    // Pack a few offhand appearance meshes for full-body paperdoll gear swaps.
+    for off_sno in [405428, 14841, 141547] {
+        if arc.read_sno_base(off_sno).is_ok() {
+            needed_apps.entry(off_sno).or_insert((false, false));
+        }
+    }
 
     let mut powers = Vec::with_capacity(power_snos.len());
     for psno in power_snos {
@@ -1468,6 +1659,9 @@ pub fn collect_game_catalog(
     catalog.set_lore(&lore);
     catalog.set_bosses(&bosses);
     catalog.set_gizmos(&gizmos);
+    catalog.set_area_lights(&area_lights);
+    catalog.set_area_weather(&area_weather);
+    catalog.set_vfx_presets(&vfx_presets);
 
     CatalogBuildSummary {
         catalog,
@@ -1605,6 +1799,206 @@ fn hero_visual_preset(
         ),
         _ => (false, default_weapon, stance::ONE_HAND_SLASH, [None; 4]),
     }
+}
+
+fn collect_area_lights(areas: &[PackedArea]) -> Vec<PackedAreaLight> {
+    let mut out = Vec::new();
+    let specs = [
+        (
+            "tristram",
+            [161.7, 75.0],
+            4.5,
+            [0.32, 0.72, 1.0],
+            26.0,
+            1.15,
+            0.08,
+        ),
+        (
+            "tristram",
+            [173.0, 67.0],
+            6.0,
+            [1.0, 0.62, 0.24],
+            28.0,
+            1.25,
+            0.22,
+        ),
+        (
+            "tristram",
+            [145.0, 89.0],
+            6.0,
+            [1.0, 0.70, 0.30],
+            24.0,
+            1.00,
+            0.16,
+        ),
+        (
+            "tristram",
+            [160.0, 94.0],
+            6.0,
+            [1.0, 0.76, 0.38],
+            22.0,
+            0.90,
+            0.14,
+        ),
+        (
+            "cathedral",
+            [129.0, 236.0],
+            7.0,
+            [1.0, 0.84, 0.40],
+            34.0,
+            1.40,
+            0.18,
+        ),
+        (
+            "cathedral",
+            [118.0, 224.0],
+            6.5,
+            [1.0, 0.56, 0.20],
+            30.0,
+            1.25,
+            0.26,
+        ),
+        (
+            "cathedral",
+            [144.0, 224.0],
+            6.5,
+            [1.0, 0.56, 0.20],
+            30.0,
+            1.25,
+            0.26,
+        ),
+        (
+            "cathedral",
+            [126.0, 254.0],
+            6.5,
+            [0.36, 0.76, 1.0],
+            32.0,
+            1.05,
+            0.12,
+        ),
+        (
+            "cain",
+            [131.0, 108.0],
+            6.5,
+            [1.0, 0.72, 0.36],
+            32.0,
+            1.25,
+            0.15,
+        ),
+        (
+            "inn",
+            [116.0, 80.0],
+            6.5,
+            [1.0, 0.64, 0.28],
+            34.0,
+            1.35,
+            0.20,
+        ),
+    ];
+    for (area_id, xy, dz, color, radius, intensity, flicker) in specs {
+        let z = areas
+            .iter()
+            .find(|a| a.id == area_id)
+            .map_or(0.0, |a| snap_to_area_walkable(a, xy)[2]);
+        out.push(PackedAreaLight {
+            area_id: area_id.into(),
+            pos: [xy[0], xy[1], z + dz],
+            color,
+            radius,
+            intensity,
+            flicker,
+        });
+    }
+    out
+}
+
+fn collect_area_weather(arc: &CascArchive) -> Vec<PackedAreaWeather> {
+    let has_rain_sno = arc
+        .read_sno_base(414628)
+        .ok()
+        .and_then(|b| opend3_formats::vfx::parse_weather(&b).ok())
+        .is_some();
+    vec![
+        PackedAreaWeather {
+            area_id: "tristram".into(),
+            fog_color: [0.06, 0.09, 0.13],
+            fog_start: 85.0,
+            fog_range: 140.0,
+            sun_color: [0.68, 0.74, 0.88],
+            hemi_sky: [0.30, 0.38, 0.56],
+            hemi_ground: [0.18, 0.17, 0.16],
+            rain_rate: if has_rain_sno { 110.0 } else { 80.0 },
+            mote_rate: 12.0,
+            mote_color: [0.72, 0.86, 1.0],
+        },
+        PackedAreaWeather {
+            area_id: "cathedral".into(),
+            fog_color: [0.04, 0.05, 0.08],
+            fog_start: 75.0,
+            fog_range: 130.0,
+            sun_color: [0.76, 0.72, 0.68],
+            hemi_sky: [0.28, 0.32, 0.44],
+            hemi_ground: [0.16, 0.14, 0.13],
+            rain_rate: 0.0,
+            mote_rate: 32.0,
+            mote_color: [1.0, 0.72, 0.34],
+        },
+        PackedAreaWeather {
+            area_id: "cain".into(),
+            fog_color: [0.07, 0.05, 0.04],
+            fog_start: 70.0,
+            fog_range: 120.0,
+            sun_color: [0.88, 0.74, 0.54],
+            hemi_sky: [0.40, 0.34, 0.28],
+            hemi_ground: [0.22, 0.16, 0.12],
+            rain_rate: 0.0,
+            mote_rate: 20.0,
+            mote_color: [1.0, 0.86, 0.54],
+        },
+        PackedAreaWeather {
+            area_id: "inn".into(),
+            fog_color: [0.08, 0.05, 0.04],
+            fog_start: 70.0,
+            fog_range: 120.0,
+            sun_color: [0.92, 0.72, 0.50],
+            hemi_sky: [0.42, 0.32, 0.24],
+            hemi_ground: [0.24, 0.16, 0.12],
+            rain_rate: 0.0,
+            mote_rate: 22.0,
+            mote_color: [1.0, 0.78, 0.42],
+        },
+    ]
+}
+
+fn collect_vfx_presets(arc: &CascArchive) -> Vec<PackedVfxPreset> {
+    let mut out = Vec::new();
+    for (id, sno, color, rate, life, size) in [
+        ("ember_smoke", 1543, [1.0, 0.58, 0.20, 0.85], 24.0, 1.4, 0.8),
+        ("hit_spark", 1543, [1.0, 0.86, 0.48, 0.95], 16.0, 0.38, 0.55),
+        (
+            "arcane_mote",
+            1543,
+            [0.72, 0.46, 1.0, 0.90],
+            20.0,
+            0.65,
+            0.65,
+        ),
+    ] {
+        let verified = arc
+            .read_sno_base(sno)
+            .ok()
+            .and_then(|b| opend3_formats::vfx::parse_particle(&b).ok())
+            .is_some();
+        out.push(PackedVfxPreset {
+            id: id.into(),
+            sno_id: if verified { sno } else { -1 },
+            color,
+            rate,
+            lifetime: life,
+            size,
+        });
+    }
+    out
 }
 
 fn read_sl_map(arc: &CascArchive, sno_id: i32) -> HashMap<String, String> {

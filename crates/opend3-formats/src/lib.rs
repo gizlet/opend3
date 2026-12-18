@@ -22,6 +22,7 @@ pub mod skillkit;
 pub mod soundbank;
 pub mod stringlist;
 pub mod texture;
+pub mod vfx;
 
 use std::fmt;
 
