@@ -20,7 +20,7 @@ evdev = ["game-kit-host/evdev"]
 
 [dependencies]
 game-kit-gfx = { workspace = true, features = ["font"] }
-game-kit-host = { workspace = true, features = ["input", "font"] }
+game-kit-host = { workspace = true, features = ["input", "font", "audio-ogg"] }
 opend3-formats.workspace = true
 opend3-pack.workspace = true
 opend3-render.workspace = true

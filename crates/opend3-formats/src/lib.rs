@@ -8,9 +8,13 @@ pub mod actor;
 pub mod anim;
 pub mod animset;
 pub mod appearance;
+pub mod audit;
 pub mod casc;
+pub mod gamebalance;
 pub mod markerset;
+pub mod monster;
 pub mod scene;
+pub mod soundbank;
 pub mod stringlist;
 pub mod texture;
 
@@ -106,19 +110,17 @@ pub enum SnoGroup {
     Condition = 51,
     TreasureClass = 52,
     Account = 53,
-    Material = 56,
-    Lore = 57,
-    Reverb = 58,
-    Music = 59,
-    Tutorial = 60,
-    BossEncounter = 61,
-    Accolade = 62,
-    AnimTree = 63,
-    Vibrations = 64,
-    Act = 66,
+    Act = 56,
+    Material = 57,
+    QuestRange = 58,
+    Lore = 59,
+    Reverb = 60,
+    PhysMesh = 61,
+    Music = 62,
+    Tutorial = 63,
+    BossEncounter = 64,
+    AnimTree = 66,
     MaterialValue = 67,
-    QuestRange = 68,
-    LoreChests = 69,
 }
 
 impl SnoGroup {
@@ -171,19 +173,17 @@ impl SnoGroup {
             51 => "Condition",
             52 => "TreasureClass",
             53 => "Account",
-            56 => "Material",
-            57 => "Lore",
-            58 => "Reverb",
-            59 => "Music",
-            60 => "Tutorial",
-            61 => "BossEncounter",
-            62 => "Accolade",
-            63 => "AnimTree",
-            64 => "Vibrations",
-            66 => "Act",
+            56 => "Act",
+            57 => "Material",
+            58 => "QuestRange",
+            59 => "Lore",
+            60 => "Reverb",
+            61 => "PhysMesh",
+            62 => "Music",
+            63 => "Tutorial",
+            64 => "BossEncounter",
+            66 => "AnimTree",
             67 => "MaterialValue",
-            68 => "QuestRange",
-            69 => "LoreChests",
             _ => "Unknown",
         }
     }
@@ -264,11 +264,26 @@ pub fn read_u16(buf: &[u8], pos: usize) -> Result<u16> {
 }
 
 #[inline]
+pub fn read_i16(buf: &[u8], pos: usize) -> Result<i16> {
+    Ok(read_u16(buf, pos)? as i16)
+}
+
+#[inline]
 pub fn read_u32(buf: &[u8], pos: usize) -> Result<u32> {
     let b = buf
         .get(pos..pos + 4)
         .ok_or_else(|| FormatError::Invalid(format!("EOF reading u32 at 0x{pos:x}")))?;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+#[inline]
+pub fn read_u64(buf: &[u8], pos: usize) -> Result<u64> {
+    let b = buf
+        .get(pos..pos + 8)
+        .ok_or_else(|| FormatError::Invalid(format!("EOF reading u64 at 0x{pos:x}")))?;
+    Ok(u64::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
 }
 
 #[inline]

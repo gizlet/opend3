@@ -3,6 +3,12 @@
 
 use opend3_formats::NAV_CELL_SIZE;
 
+use crate::items::{
+    default_craft_recipes, roll_item_for_slot, roll_random_drop_slot, roll_rarity,
+    roll_vendor_stock, DerivedStats, DropKind, EquipSlot, GroundDrop, Inventory, ItemInstance,
+    ItemRarity, ItemTemplate,
+};
+use crate::save::{SaveData, SAVE_FORMAT_VERSION};
 use crate::{NavWorld, PlayerState};
 
 pub const HERO_BASE_SPEED: f32 = 27.0;
@@ -103,15 +109,24 @@ pub struct HeroSim {
     pub invuln_timer: f32,
     pub damage_base: f32,
     pub armor: f32,
+    pub crit_chance: f32,
+    pub crit_damage: f32,
+    pub life_on_hit: f32,
+    pub move_speed_mult: f32,
+    pub default_weapon_app_sno: i32,
+    pub inventory: Inventory,
+    pub stats: DerivedStats,
 }
 
 impl HeroSim {
     pub fn new(spawn: [f32; 3]) -> Self {
+        let inventory = Inventory::new();
+        let stats = DerivedStats::compute(1, &inventory, -1);
         Self {
             pos: spawn,
             yaw: 0.35,
-            hp: 320.0,
-            max_hp: 320.0,
+            hp: stats.max_hp,
+            max_hp: stats.max_hp,
             fury: 45.0,
             max_fury: 100.0,
             level: 1,
@@ -130,9 +145,39 @@ impl HeroSim {
             potion_cd: 0.0,
             hit_flash: 0.0,
             invuln_timer: 0.0,
-            damage_base: 34.0,
-            armor: 4.0,
+            damage_base: (stats.damage_min + stats.damage_max) * 0.5,
+            armor: stats.armor,
+            crit_chance: stats.crit_chance,
+            crit_damage: stats.crit_damage,
+            life_on_hit: stats.life_on_hit,
+            move_speed_mult: stats.move_speed_mult,
+            default_weapon_app_sno: -1,
+            inventory,
+            stats,
         }
+    }
+
+    pub fn recompute_stats(&mut self, exp_table: &[u32]) {
+        self.inventory.ensure_slots();
+        let prev_max = self.max_hp.max(1.0);
+        let ratio = (self.hp / prev_max).clamp(0.0, 1.0);
+        let s = DerivedStats::compute(self.level, &self.inventory, self.default_weapon_app_sno);
+        self.stats = s;
+        self.max_hp = s.max_hp;
+        if self.hp > 0.0 {
+            self.hp = (s.max_hp * ratio).clamp(1.0, s.max_hp);
+        }
+        self.damage_base = (s.damage_min + s.damage_max) * 0.5;
+        self.armor = s.armor;
+        self.crit_chance = s.crit_chance;
+        self.crit_damage = s.crit_damage;
+        self.life_on_hit = s.life_on_hit;
+        self.move_speed_mult = s.move_speed_mult;
+        self.xp_next = xp_for_level(self.level, exp_table);
+    }
+
+    pub fn weapon_app_sno(&self) -> i32 {
+        self.stats.weapon_app_sno
     }
 
     pub fn is_alive(&self) -> bool {
@@ -221,6 +266,34 @@ pub enum PopupKind {
     HeroHit,
     Heal,
     LevelUp,
+    Gold,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundEvent {
+    Cleave,
+    Whirlwind,
+    Charge,
+    HeroHit,
+    MonsterHit { is_skeleton: bool },
+    MonsterDeath { is_skeleton: bool },
+    GoldPickup,
+    GlobePickup,
+    ItemDrop(ItemRarity),
+    ItemPickup,
+    ItemEquip,
+    LevelUp,
+    Potion,
+    UiOpen,
+    UiClick,
+}
+
+#[derive(Clone, Debug)]
+pub struct Toast {
+    pub text: String,
+    pub color: [f32; 4],
+    pub age: f32,
+    pub max_age: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -252,6 +325,7 @@ pub struct CombatInput {
     pub whirlwind_held: bool,
     pub dash_pressed: bool,
     pub potion_pressed: bool,
+    pub pickup_pressed: bool,
     pub dt: f32,
 }
 
@@ -262,8 +336,13 @@ pub struct CombatWorld {
     pub wave: u32,
     pub hero: HeroSim,
     pub monsters: Vec<MonsterSim>,
+    pub drops: Vec<GroundDrop>,
     pub popups: Vec<DamagePopup>,
     pub rings: Vec<FxRing>,
+    pub toasts: Vec<Toast>,
+    pub sound_events: Vec<SoundEvent>,
+    pub item_templates: Vec<ItemTemplate>,
+    pub exp_table: Vec<u32>,
     pub target_monster_id: Option<u32>,
     next_id: u32,
     rng: u64,
@@ -293,12 +372,181 @@ impl CombatWorld {
             wave: 0,
             hero,
             monsters: Vec::new(),
+            drops: Vec::new(),
             popups: Vec::new(),
             rings: Vec::new(),
+            toasts: Vec::new(),
+            sound_events: Vec::new(),
+            item_templates: Vec::new(),
+            exp_table: Vec::new(),
             target_monster_id: None,
             next_id: 1,
             rng: 0x9E37_79B9_7F4A_7C15,
         }
+    }
+
+    pub fn push_toast(&mut self, text: impl Into<String>, color: [f32; 4]) {
+        self.toasts.push(Toast {
+            text: text.into(),
+            color,
+            age: 0.0,
+            max_age: 2.8,
+        });
+        if self.toasts.len() > 5 {
+            self.toasts.remove(0);
+        }
+    }
+
+    pub fn drain_sound_events(&mut self) -> Vec<SoundEvent> {
+        std::mem::take(&mut self.sound_events)
+    }
+
+    pub fn nearest_item_drop(&self, origin: [f32; 3], max_dist: f32) -> Option<usize> {
+        let mut best = None;
+        let mut best_d2 = max_dist * max_dist;
+        for (i, d) in self.drops.iter().enumerate() {
+            if !matches!(d.kind, DropKind::Item(_)) {
+                continue;
+            }
+            let d2 = dist2_xy([origin[0], origin[1]], [d.pos[0], d.pos[1]]);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = Some(i);
+            }
+        }
+        best
+    }
+
+    pub fn try_pickup_nearest_item(&mut self, max_dist: f32) -> bool {
+        let Some(idx) = self.nearest_item_drop(self.hero.pos, max_dist) else {
+            return false;
+        };
+        if self.hero.inventory.is_bag_full() {
+            self.push_toast("背包已满！按 I 打开背包清理", [1.0, 0.38, 0.32, 1.0]);
+            return false;
+        }
+        let drop = self.drops.remove(idx);
+        if let DropKind::Item(item) = drop.kind {
+            let label = item.display_name();
+            let col = item.rarity.color_rgba();
+            let uid = self.hero.inventory.alloc_uid();
+            let mut owned = item;
+            owned.uid = uid;
+            self.hero.inventory.add_to_bag(owned);
+            self.sound_events.push(SoundEvent::ItemPickup);
+            self.push_toast(format!("拾取：{label}"), col);
+            return true;
+        }
+        false
+    }
+
+    pub fn spawn_loot_burst(&mut self, pos: [f32; 3], is_elite: bool) {
+        let lv = self.hero.level.max(1);
+        // Always scatter some gold
+        let gold = ((12.0 + lv as f32 * 8.0)
+            * if is_elite { 2.8 } else { 1.0 }
+            * (0.75 + self.next_f32() * 0.5))
+            .round() as u32;
+        if gold > 0 {
+            let gp = self.scatter_drop_pos(pos, 2.0, 4.5);
+            let id = self.alloc_id();
+            self.drops.push(GroundDrop {
+                id,
+                pos: gp,
+                kind: DropKind::Gold(gold),
+                age: 0.0,
+            });
+        }
+        // Health globe chance
+        if is_elite || self.next_f32() < 0.30 {
+            let hp = self.scatter_drop_pos(pos, 2.5, 5.5);
+            let id = self.alloc_id();
+            self.drops.push(GroundDrop {
+                id,
+                pos: hp,
+                kind: DropKind::HealthGlobe(0.28),
+                age: 0.0,
+            });
+        }
+        // Equipment drop(s)
+        let n_items = if is_elite {
+            2
+        } else if self.next_f32() < 0.55 {
+            1
+        } else {
+            0
+        };
+        for _ in 0..n_items {
+            let mut r = self.rng;
+            let rarity = roll_rarity(&mut r, is_elite);
+            let slot = roll_random_drop_slot(&mut r);
+            let uid = self.hero.inventory.alloc_uid();
+            let item = roll_item_for_slot(&mut r, uid, lv, slot, rarity, &self.item_templates);
+            self.rng = r;
+            let ip = self.scatter_drop_pos(pos, 2.5, 6.5);
+            let id = self.alloc_id();
+            let col = item.rarity.color_rgba();
+            self.sound_events.push(SoundEvent::ItemDrop(item.rarity));
+            if item.rarity >= ItemRarity::Rare {
+                self.spawn_ring(ip, 1.0, 11.0, col, 0.55);
+            }
+            self.drops.push(GroundDrop {
+                id,
+                pos: ip,
+                kind: DropKind::Item(item),
+                age: 0.0,
+            });
+        }
+        if self.drops.len() > 64 {
+            let excess = self.drops.len() - 64;
+            self.drops.drain(0..excess);
+        }
+    }
+
+    pub fn spawn_forced_item(
+        &mut self,
+        pos: [f32; 3],
+        slot: EquipSlot,
+        rarity: ItemRarity,
+    ) -> ItemInstance {
+        let mut r = self.rng;
+        let uid = self.hero.inventory.alloc_uid();
+        let item = roll_item_for_slot(
+            &mut r,
+            uid,
+            self.hero.level.max(1),
+            slot,
+            rarity,
+            &self.item_templates,
+        );
+        self.rng = r;
+        let id = self.alloc_id();
+        self.drops.push(GroundDrop {
+            id,
+            pos,
+            kind: DropKind::Item(item.clone()),
+            age: 0.0,
+        });
+        item
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    fn scatter_drop_pos(&mut self, origin: [f32; 3], r_min: f32, r_max: f32) -> [f32; 3] {
+        let ang = self.next_f32() * std::f32::consts::TAU;
+        let dist = r_min + self.next_f32() * (r_max - r_min);
+        let nx = origin[0] + ang.cos() * dist;
+        let ny = origin[1] + ang.sin() * dist;
+        if let Some(sq) = self.nav.sample(nx, ny) {
+            if sq.is_walkable() {
+                return [nx, ny, sq.height];
+            }
+        }
+        origin
     }
 
     pub fn alive_monsters(&self) -> usize {
@@ -471,6 +719,15 @@ impl CombatWorld {
         }
         self.rings.retain(|r| r.age < r.max_age);
 
+        for t in &mut self.toasts {
+            t.age += dt;
+        }
+        self.toasts.retain(|t| t.age < t.max_age);
+
+        for d in &mut self.drops {
+            d.age += dt;
+        }
+
         // Cooldowns & timers
         self.hero.dash_cd = (self.hero.dash_cd - dt).max(0.0);
         self.hero.potion_cd = (self.hero.potion_cd - dt).max(0.0);
@@ -491,6 +748,7 @@ impl CombatWorld {
 
         self.step_monsters(dt);
         self.resolve_separation();
+        self.step_drops(input.pickup_pressed);
 
         // Clear target if dead/gone
         if let Some(tid) = self.target_monster_id {
@@ -517,6 +775,7 @@ impl CombatWorld {
                 max_age: 0.85,
             });
             self.spawn_ring(p, 1.5, 10.5, [0.25, 0.95, 0.42, 0.85], 0.36);
+            self.sound_events.push(SoundEvent::Potion);
         }
 
         let mlen = (input.move_x * input.move_x + input.move_y * input.move_y).sqrt();
@@ -544,6 +803,7 @@ impl CombatWorld {
             self.hero.state = AnimState::Dash;
             self.hero.state_time = 0.0;
             self.spawn_ring(self.hero.pos, 1.5, 11.0, [1.0, 0.78, 0.25, 0.9], 0.28);
+            self.sound_events.push(SoundEvent::Charge);
         }
 
         // Active Dash
@@ -590,6 +850,7 @@ impl CombatWorld {
                 self.hero.state = AnimState::Whirlwind;
                 self.hero.state_time = 0.0;
                 self.hero.ww_tick = 0.04; // quick first pulse
+                self.sound_events.push(SoundEvent::Whirlwind);
             }
             self.hero.fury = (self.hero.fury - HERO_WW_FURY_PER_SEC * dt).max(0.0);
             if has_move {
@@ -652,7 +913,8 @@ impl CombatWorld {
 
         // Normal Run / Idle
         if has_move {
-            let moved = slide_move(&self.nav, &mut self.hero.pos, mx, my, HERO_BASE_SPEED, dt);
+            let spd = HERO_BASE_SPEED * self.hero.move_speed_mult.clamp(0.8, 1.45);
+            let moved = slide_move(&self.nav, &mut self.hero.pos, mx, my, spd, dt);
             self.hero.yaw = my.atan2(mx);
             if moved {
                 self.hero.set_state(AnimState::Run);
@@ -685,6 +947,7 @@ impl CombatWorld {
         };
         self.hero.state_time = 0.0;
         self.hero.attack_hit_done = false;
+        self.sound_events.push(SoundEvent::Cleave);
     }
 
     fn execute_cleave_hit(&mut self) {
@@ -735,13 +998,22 @@ impl CombatWorld {
         kb_dist: f32,
         allow_stagger: bool,
     ) {
-        let is_crit = self.next_f32() < 0.22;
+        let is_crit = self.next_f32() < self.hero.crit_chance.clamp(0.05, 0.75);
         let jitter = 0.90 + self.next_f32() * 0.20;
-        let dmg = (raw_dmg * jitter * if is_crit { 1.65 } else { 1.0 })
-            .round()
-            .max(1.0);
+        let dmg = (raw_dmg
+            * jitter
+            * if is_crit {
+                1.0 + self.hero.crit_damage
+            } else {
+                1.0
+            })
+        .round()
+        .max(1.0);
+        if self.hero.life_on_hit > 0.0 && self.hero.is_alive() {
+            self.hero.hp = (self.hero.hp + self.hero.life_on_hit).min(self.hero.max_hp);
+        }
 
-        let (mid, mpos, killed, xp) = {
+        let (mid, mpos, killed, xp, is_elite, kind_idx) = {
             let m = &mut self.monsters[idx];
             if !m.is_alive() {
                 return;
@@ -763,13 +1035,13 @@ impl CombatWorld {
                 m.state = AnimState::Death;
                 m.state_time = 0.0;
                 m.death_timer = MONSTER_CORPSE_TTL;
-                (m.id, m.pos, true, m.xp)
+                (m.id, m.pos, true, m.xp, m.is_elite, m.kind_idx)
             } else {
                 if allow_stagger && !m.is_elite && m.state != AnimState::Attack1 {
                     m.state = AnimState::Hit;
                     m.state_time = 0.0;
                 }
-                (m.id, m.pos, false, 0)
+                (m.id, m.pos, false, 0, m.is_elite, m.kind_idx)
             }
         };
 
@@ -788,20 +1060,21 @@ impl CombatWorld {
             max_age: 0.72,
         });
 
+        let is_skeleton = kind_idx >= 2;
         if killed {
             self.hero.kills += 1;
             self.hero.xp += xp;
             self.hero.fury = (self.hero.fury + 6.0).min(self.hero.max_fury);
             self.spawn_ring(mpos, 1.0, 7.5, [0.95, 0.25, 0.18, 0.70], 0.30);
+            self.sound_events
+                .push(SoundEvent::MonsterDeath { is_skeleton });
+            self.spawn_loot_burst(mpos, is_elite);
             while self.hero.xp >= self.hero.xp_next {
                 self.hero.xp -= self.hero.xp_next;
                 self.hero.level += 1;
-                self.hero.xp_next = ((self.hero.xp_next as f32) * 1.45).round() as u32;
-                self.hero.max_hp += 28.0;
+                self.hero.recompute_stats(&self.exp_table);
                 self.hero.hp = self.hero.max_hp;
                 self.hero.fury = self.hero.max_fury;
-                self.hero.damage_base += 4.5;
-                self.hero.armor += 1.5;
                 let hp = self.hero.pos;
                 self.popups.push(DamagePopup {
                     pos: [hp[0], hp[1], hp[2] + 10.0],
@@ -811,7 +1084,58 @@ impl CombatWorld {
                     max_age: 1.4,
                 });
                 self.spawn_ring(hp, 2.0, 22.0, [1.0, 0.90, 0.35, 0.95], 0.65);
+                self.sound_events.push(SoundEvent::LevelUp);
             }
+        } else {
+            self.sound_events
+                .push(SoundEvent::MonsterHit { is_skeleton });
+        }
+    }
+
+    fn step_drops(&mut self, pickup_pressed: bool) {
+        if !self.hero.is_alive() {
+            return;
+        }
+        let hpos = self.hero.pos;
+        let auto_r2 = 10.5 * 10.5;
+        let mut collected_gold = 0u32;
+        let mut collected_globe = false;
+        self.drops.retain(|d| {
+            let d2 = dist2_xy([hpos[0], hpos[1]], [d.pos[0], d.pos[1]]);
+            if d2 > auto_r2 {
+                return true;
+            }
+            match d.kind {
+                DropKind::Gold(amt) => {
+                    collected_gold = collected_gold.saturating_add(amt);
+                    false
+                }
+                DropKind::HealthGlobe(frac) => {
+                    let heal = (self.hero.max_hp * frac).round();
+                    self.hero.hp = (self.hero.hp + heal).min(self.hero.max_hp);
+                    collected_globe = true;
+                    false
+                }
+                DropKind::Item(_) => true,
+            }
+        });
+        if collected_gold > 0 {
+            self.hero.inventory.gold = self.hero.inventory.gold.saturating_add(collected_gold);
+            self.sound_events.push(SoundEvent::GoldPickup);
+            self.popups.push(DamagePopup {
+                pos: [hpos[0], hpos[1], hpos[2] + 7.5],
+                value: collected_gold as i32,
+                kind: PopupKind::Gold,
+                age: 0.0,
+                max_age: 0.75,
+            });
+        }
+        if collected_globe {
+            self.sound_events.push(SoundEvent::GlobePickup);
+            self.spawn_ring(hpos, 1.5, 8.5, [0.95, 0.22, 0.28, 0.85], 0.30);
+        }
+        if pickup_pressed {
+            self.try_pickup_nearest_item(14.0);
         }
     }
 
@@ -930,6 +1254,7 @@ impl CombatWorld {
             self.hero.hp = (self.hero.hp - dmg).max(0.0);
             self.hero.hit_flash = 0.14;
             self.hero.invuln_timer = 0.25;
+            self.sound_events.push(SoundEvent::HeroHit);
             let p = self.hero.pos;
             self.popups.push(DamagePopup {
                 pos: [p[0], p[1], p[2] + 8.5],
@@ -1049,6 +1374,7 @@ impl CombatWorld {
                     whirlwind_held: d <= HERO_WW_RANGE && self.hero.fury >= 30.0,
                     dash_pressed: !dashed && d > 16.0,
                     potion_pressed: self.hero.hp < self.hero.max_hp * 0.6,
+                    pickup_pressed: false,
                     dt: 1.0 / 30.0,
                 };
                 if inp.dash_pressed {
@@ -1073,6 +1399,148 @@ impl CombatWorld {
         }
         Ok((spawned, self.hero.kills, max_dmg_dealt))
     }
+
+    /// Headless end-to-end M2b loot/equipment/blacksmith/vendor/save-load smoke test.
+    pub fn run_loot_smoke(&mut self, table: &[MonsterStats]) -> Result<LootSmokeReport, String> {
+        let dps_before = self.hero.stats.dps;
+        let gold_before = self.hero.inventory.gold;
+        self.spawn_wave(table, 8);
+        let (_, kills, _) = self.run_combat_smoke(table)?;
+        if kills == 0 {
+            return Err("loot smoke killed 0 monsters".into());
+        }
+        // Guarantee at least one weapon & one common item right under the hero for deterministic pickup.
+        let p = self.hero.pos;
+        self.spawn_forced_item(p, EquipSlot::Weapon, ItemRarity::Legendary);
+        self.spawn_forced_item(p, EquipSlot::Boots, ItemRarity::Common);
+        let drops_seen = self.drops.len();
+        let mut picked = 0usize;
+        while self.try_pickup_nearest_item(20.0) {
+            picked += 1;
+        }
+        if picked == 0 {
+            return Err("loot smoke picked up 0 items".into());
+        }
+        // Equip best weapon & best armor in bag.
+        let mut equipped_count = 0usize;
+        for _ in 0..self.hero.inventory.bag.len() {
+            if let Some((bi, _)) = self
+                .hero
+                .inventory
+                .bag
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.power_score().total_cmp(&b.1.power_score()))
+            {
+                let item = &self.hero.inventory.bag[bi];
+                let better = self
+                    .hero
+                    .inventory
+                    .equipped_at(item.slot)
+                    .is_none_or(|cur| item.power_score() > cur.power_score() + 0.1);
+                if better && self.hero.inventory.equip_from_bag(bi).is_some() {
+                    equipped_count += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        self.hero.recompute_stats(&self.exp_table);
+        let dps_after = self.hero.stats.dps;
+        if dps_after <= dps_before {
+            return Err(format!(
+                "equipping loot did not raise DPS ({dps_before:.1} -> {dps_after:.1})"
+            ));
+        }
+
+        // Test vendor buy + sell + salvage + craft.
+        let mut rng = 0xCAFE_BABEu64;
+        let stock = roll_vendor_stock(&mut rng, self.hero.level, &self.item_templates);
+        let need_gold = stock[0].buy_value().saturating_add(300);
+        self.hero.inventory.gold = self.hero.inventory.gold.saturating_add(need_gold);
+        self.hero
+            .inventory
+            .buy_item(&stock[0])
+            .map_err(|e| format!("vendor buy failed: {e}"))?;
+        let (salvaged, _) = self.hero.inventory.salvage_all_common_magic();
+        if !self.hero.inventory.bag.is_empty() {
+            self.hero.inventory.salvage_from_bag(0);
+        }
+        self.hero.inventory.materials.reusable_parts += 4;
+        self.hero.inventory.materials.arcane_dust += 2;
+        let recipes = default_craft_recipes();
+        let crafted = self
+            .hero
+            .inventory
+            .craft(&recipes[1], self.hero.level, &self.item_templates, &mut rng)
+            .map_err(|e| format!("blacksmith craft failed: {e}"))?;
+        let _ = self
+            .hero
+            .inventory
+            .sell_from_bag(self.hero.inventory.bag.len() - 1);
+
+        // Save/load JSON roundtrip.
+        let save = SaveData {
+            version: SAVE_FORMAT_VERSION,
+            hero_class: "Barbarian".into(),
+            area_id: self.area_id.clone(),
+            level: self.hero.level,
+            xp: self.hero.xp,
+            kills: self.hero.kills,
+            muted: false,
+            inventory: self.hero.inventory.clone(),
+            completed_quests: Vec::new(),
+        };
+        let json = save.to_json();
+        let loaded = SaveData::from_json(&json)?;
+        if loaded.to_json() != json {
+            return Err("save JSON canonical roundtrip mismatch".into());
+        }
+        let sound_events = self.drain_sound_events().len();
+        Ok(LootSmokeReport {
+            kills,
+            drops_seen,
+            picked,
+            equipped_count,
+            salvaged,
+            crafted_name: crafted.display_name(),
+            dps_before,
+            dps_after,
+            gold_gained: self.hero.inventory.gold.saturating_sub(gold_before),
+            save_bytes: json.len(),
+            sound_events,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LootSmokeReport {
+    pub kills: u32,
+    pub drops_seen: usize,
+    pub picked: usize,
+    pub equipped_count: usize,
+    pub salvaged: usize,
+    pub crafted_name: String,
+    pub dps_before: f32,
+    pub dps_after: f32,
+    pub gold_gained: u32,
+    pub save_bytes: usize,
+    pub sound_events: usize,
+}
+
+/// Level-up XP threshold backed by `ExperienceTable` (with gentle early pacing for Lv.1-5).
+pub fn xp_for_level(level: u32, exp_table: &[u32]) -> u32 {
+    let idx = level.saturating_sub(1) as usize;
+    if let Some(&raw) = exp_table.get(idx) {
+        if raw > 0 {
+            return raw.max(140);
+        }
+    }
+    let mut need = 140.0f32;
+    for _ in 1..level {
+        need *= 1.45;
+    }
+    need.round() as u32
 }
 
 #[inline]

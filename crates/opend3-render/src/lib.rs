@@ -101,6 +101,21 @@ pub struct DrawCall<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct FxBeam {
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub height: f32,
+    pub color: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FxOrb {
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub color: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct CullSphere {
     pub center: [f32; 3],
     pub radius: f32,
@@ -129,8 +144,12 @@ pub struct Renderer {
     white_tex: TextureId,
     shadow_tex: TextureId,
     ring_tex: TextureId,
+    beam_tex: TextureId,
+    glow_tex: TextureId,
     shadow_vbo: BufferId,
     shadow_ibo: BufferId,
+    beam_vbo: BufferId,
+    beam_ibo: BufferId,
     tex_cache: HashMap<(i32, u32), TextureId>,
     tex_failed: HashMap<(i32, u32), ()>,
     packed_tex_cache: HashMap<(String, bool), TextureId>,
@@ -353,6 +372,129 @@ impl Renderer {
             label: "shadow_ibo",
         })?;
 
+        // Procedural vertical light-beam texture (bright narrow core, fades upward).
+        let mut b_rgba = vec![0u8; SD * SD * 4];
+        let mut g_rgba = vec![0u8; SD * SD * 4];
+        for y in 0..SD {
+            let v = (y as f32 + 0.5) / SD as f32;
+            let v_beam = (1.0 - v).powf(1.55) * (v * 10.0).min(1.0);
+            let gy = v * 2.0 - 1.0;
+            for x in 0..SD {
+                let gx = (x as f32 + 0.5) / SD as f32 * 2.0 - 1.0;
+                let horiz = (1.0 - gx.abs()).powf(2.6);
+                let core = (1.0 - (gx.abs() * 3.0).min(1.0)).powi(2) * 0.65;
+                let bv = ((horiz * 0.72 + core) * v_beam).min(1.0);
+                let b8 = (bv * 255.0) as u8;
+                let r = (gx * gx + gy * gy).sqrt().min(1.0);
+                let gv = (1.0 - r).powf(2.1);
+                let g8 = (gv * 255.0) as u8;
+                let i = (y * SD + x) * 4;
+                b_rgba[i..i + 4].copy_from_slice(&[b8, b8, b8, b8]);
+                g_rgba[i..i + 4].copy_from_slice(&[g8, g8, g8, g8]);
+            }
+        }
+        let beam_tex = gpu.create_texture(&TextureDesc {
+            width: SD as u32,
+            height: SD as u32,
+            format: TextureFormat::Rgba8,
+            sampler: SamplerDesc::linear_clamp(),
+            mips: &[TextureMip {
+                width: SD as u32,
+                height: SD as u32,
+                data: &b_rgba,
+            }],
+            generate_mipmaps: false,
+            label: "fx_beam",
+        })?;
+        let glow_tex = gpu.create_texture(&TextureDesc {
+            width: SD as u32,
+            height: SD as u32,
+            format: TextureFormat::Rgba8,
+            sampler: SamplerDesc::linear_clamp(),
+            mips: &[TextureMip {
+                width: SD as u32,
+                height: SD as u32,
+                data: &g_rgba,
+            }],
+            generate_mipmaps: false,
+            label: "fx_glow",
+        })?;
+
+        // Two crossed vertical quads (Z in 0..1) so beams/orbs stay visible from any orbit angle.
+        let b_verts = [
+            MeshVertex {
+                pos: [-1.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                uv0: [0.0, 0.0],
+                uv1: [0.0; 2],
+                color: [255; 4],
+            },
+            MeshVertex {
+                pos: [1.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                uv0: [1.0, 0.0],
+                uv1: [0.0; 2],
+                color: [255; 4],
+            },
+            MeshVertex {
+                pos: [1.0, 0.0, 1.0],
+                normal: [0.0, 1.0, 0.0],
+                uv0: [1.0, 1.0],
+                uv1: [0.0; 2],
+                color: [255; 4],
+            },
+            MeshVertex {
+                pos: [-1.0, 0.0, 1.0],
+                normal: [0.0, 1.0, 0.0],
+                uv0: [0.0, 1.0],
+                uv1: [0.0; 2],
+                color: [255; 4],
+            },
+            MeshVertex {
+                pos: [0.0, -1.0, 0.0],
+                normal: [1.0, 0.0, 0.0],
+                uv0: [0.0, 0.0],
+                uv1: [0.0; 2],
+                color: [255; 4],
+            },
+            MeshVertex {
+                pos: [0.0, 1.0, 0.0],
+                normal: [1.0, 0.0, 0.0],
+                uv0: [1.0, 0.0],
+                uv1: [0.0; 2],
+                color: [255; 4],
+            },
+            MeshVertex {
+                pos: [0.0, 1.0, 1.0],
+                normal: [1.0, 0.0, 0.0],
+                uv0: [1.0, 1.0],
+                uv1: [0.0; 2],
+                color: [255; 4],
+            },
+            MeshVertex {
+                pos: [0.0, -1.0, 1.0],
+                normal: [1.0, 0.0, 0.0],
+                uv0: [0.0, 1.0],
+                uv1: [0.0; 2],
+                color: [255; 4],
+            },
+        ];
+        let b_idx: [u16; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let beam_vbo = gpu.create_buffer(&BufferDesc {
+            kind: BufferKind::Vertex,
+            usage: BufferUsage::Immutable,
+            size: 0,
+            data: Some(slice_as_bytes(&b_verts)),
+            label: "beam_vbo",
+        })?;
+        let beam_ibo = gpu.create_buffer(&BufferDesc {
+            kind: BufferKind::Index,
+            usage: BufferUsage::Immutable,
+            size: 0,
+            data: Some(slice_as_bytes(&b_idx)),
+            label: "beam_ibo",
+        })?;
+
         let hud = HudRenderer::new(gpu, true)?;
 
         Ok(Self {
@@ -366,8 +508,12 @@ impl Renderer {
             white_tex,
             shadow_tex,
             ring_tex,
+            beam_tex,
+            glow_tex,
             shadow_vbo,
             shadow_ibo,
+            beam_vbo,
+            beam_ibo,
             tex_cache: HashMap::new(),
             tex_failed: HashMap::new(),
             packed_tex_cache: HashMap::new(),
@@ -749,10 +895,10 @@ impl Renderer {
         }
     }
 
-    /// Render 3D draw calls, soft blob shadows `(pos, radius)`, and optional additive ground
-    /// VFX rings `(pos, radius, rgba)` into the offscreen target.
+    /// Render 3D draw calls, blob shadows, additive ground VFX rings, vertical loot beams,
+    /// and crossed additive glow orbs into the offscreen target.
     #[allow(clippy::too_many_arguments)]
-    pub fn render_to_offscreen_fx(
+    pub fn render_to_offscreen_fx_ex(
         &mut self,
         gpu: &mut GfxDevice,
         width: u32,
@@ -762,6 +908,8 @@ impl Renderer {
         draws: &[DrawCall<'_>],
         shadows: &[([f32; 3], f32)],
         fx_rings: &[([f32; 3], f32, [f32; 4])],
+        fx_beams: &[FxBeam],
+        fx_orbs: &[FxOrb],
         cull: Option<CullSphere>,
     ) -> Result<(RenderTargetId, FrameStats), String> {
         let rt = self.ensure_offscreen(gpu, width, height)?;
@@ -936,8 +1084,118 @@ impl Renderer {
                 stats.triangles += 2;
             }
         }
+        if !fx_beams.is_empty() {
+            pass.set_pipeline(self.pipe_additive);
+            pass.set_uniform(0, frame);
+            pass.set_bindings(&Bindings {
+                vertex_buffers: &[self.beam_vbo],
+                vertex_offsets: &[],
+                index_buffer: Some((self.beam_ibo, IndexType::U16, 0)),
+                textures: &[self.beam_tex, self.white_tex],
+            });
+            for b in fx_beams {
+                if b.height <= 0.1 || b.radius <= 0.05 || b.color[3] <= 0.01 {
+                    continue;
+                }
+                let bmin = [b.pos[0] - b.radius, b.pos[1] - b.radius, b.pos[2]];
+                let bmax = [
+                    b.pos[0] + b.radius,
+                    b.pos[1] + b.radius,
+                    b.pos[2] + b.height,
+                ];
+                if !frustum.intersects_aabb(bmin, bmax) {
+                    continue;
+                }
+                let model = [
+                    [b.radius, 0.0, 0.0, 0.0],
+                    [0.0, b.radius, 0.0, 0.0],
+                    [0.0, 0.0, b.height, 0.0],
+                    [b.pos[0], b.pos[1], b.pos[2] + 0.1, 1.0],
+                ];
+                pass.set_uniform(
+                    1,
+                    &DrawParams {
+                        model,
+                        tint: b.color,
+                        flags: [0.0, 0.01, 0.0, 1.0],
+                    },
+                );
+                pass.draw_indexed(0, 12, 1);
+                stats.draws += 1;
+                stats.triangles += 4;
+            }
+        }
+        if !fx_orbs.is_empty() {
+            pass.set_pipeline(self.pipe_additive);
+            pass.set_uniform(0, frame);
+            pass.set_bindings(&Bindings {
+                vertex_buffers: &[self.beam_vbo],
+                vertex_offsets: &[],
+                index_buffer: Some((self.beam_ibo, IndexType::U16, 0)),
+                textures: &[self.glow_tex, self.white_tex],
+            });
+            for o in fx_orbs {
+                if o.radius <= 0.05 || o.color[3] <= 0.01 {
+                    continue;
+                }
+                let omin = [o.pos[0] - o.radius, o.pos[1] - o.radius, o.pos[2]];
+                let omax = [
+                    o.pos[0] + o.radius,
+                    o.pos[1] + o.radius,
+                    o.pos[2] + o.radius * 2.0,
+                ];
+                if !frustum.intersects_aabb(omin, omax) {
+                    continue;
+                }
+                let model = [
+                    [o.radius, 0.0, 0.0, 0.0],
+                    [0.0, o.radius, 0.0, 0.0],
+                    [0.0, 0.0, o.radius * 2.0, 0.0],
+                    [o.pos[0], o.pos[1], o.pos[2] - o.radius, 1.0],
+                ];
+                pass.set_uniform(
+                    1,
+                    &DrawParams {
+                        model,
+                        tint: o.color,
+                        flags: [0.0, 0.01, 0.0, 1.0],
+                    },
+                );
+                pass.draw_indexed(0, 12, 1);
+                stats.draws += 1;
+                stats.triangles += 4;
+            }
+        }
         pass.end();
         Ok((rt, stats))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_offscreen_fx(
+        &mut self,
+        gpu: &mut GfxDevice,
+        width: u32,
+        height: u32,
+        clear_rgba: [f32; 4],
+        frame: &FrameParams,
+        draws: &[DrawCall<'_>],
+        shadows: &[([f32; 3], f32)],
+        fx_rings: &[([f32; 3], f32, [f32; 4])],
+        cull: Option<CullSphere>,
+    ) -> Result<(RenderTargetId, FrameStats), String> {
+        self.render_to_offscreen_fx_ex(
+            gpu,
+            width,
+            height,
+            clear_rgba,
+            frame,
+            draws,
+            shadows,
+            fx_rings,
+            &[],
+            &[],
+            cull,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1033,8 +1291,12 @@ impl Renderer {
         gpu.destroy_texture(self.white_tex);
         gpu.destroy_texture(self.shadow_tex);
         gpu.destroy_texture(self.ring_tex);
+        gpu.destroy_texture(self.beam_tex);
+        gpu.destroy_texture(self.glow_tex);
         gpu.destroy_buffer(self.shadow_vbo);
         gpu.destroy_buffer(self.shadow_ibo);
+        gpu.destroy_buffer(self.beam_vbo);
+        gpu.destroy_buffer(self.beam_ibo);
         gpu.destroy_pipeline(self.pipe_opaque);
         gpu.destroy_pipeline(self.pipe_alphatest);
         gpu.destroy_pipeline(self.pipe_blend);

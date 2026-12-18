@@ -21,6 +21,8 @@ pub struct PackManifest {
     pub appearance_count: usize,
     pub clip_count: usize,
     pub monster_count: usize,
+    pub item_count: usize,
+    pub audio_count: usize,
     pub texture_count: usize,
     pub baked_floor_count: usize,
     pub tris_before: usize,
@@ -29,6 +31,8 @@ pub struct PackManifest {
     pub batches_after: usize,
     pub textures_bytes: u64,
     pub world_bytes: u64,
+    pub catalog_bytes: u64,
+    pub audio_bytes: u64,
     pub total_bytes: u64,
 }
 
@@ -65,6 +69,8 @@ impl PackManifest {
                \"appearance_count\": {},\n  \
                \"clip_count\": {},\n  \
                \"monster_count\": {},\n  \
+               \"item_count\": {},\n  \
+               \"audio_count\": {},\n  \
                \"texture_count\": {},\n  \
                \"baked_floor_count\": {},\n  \
                \"tris_before\": {},\n  \
@@ -73,6 +79,8 @@ impl PackManifest {
                \"batches_after\": {},\n  \
                \"textures_bytes\": {},\n  \
                \"world_bytes\": {},\n  \
+               \"catalog_bytes\": {},\n  \
+               \"audio_bytes\": {},\n  \
                \"total_bytes\": {}\n\
              }}\n",
             self.version,
@@ -89,6 +97,8 @@ impl PackManifest {
             self.appearance_count,
             self.clip_count,
             self.monster_count,
+            self.item_count,
+            self.audio_count,
             self.texture_count,
             self.baked_floor_count,
             self.tris_before,
@@ -97,6 +107,8 @@ impl PackManifest {
             self.batches_after,
             self.textures_bytes,
             self.world_bytes,
+            self.catalog_bytes,
+            self.audio_bytes,
             self.total_bytes,
         )
     }
@@ -132,6 +144,8 @@ impl PackManifest {
             appearance_count: parse_u64_field(text, "appearance_count").unwrap_or(0) as usize,
             clip_count: parse_u64_field(text, "clip_count").unwrap_or(0) as usize,
             monster_count: parse_u64_field(text, "monster_count").unwrap_or(0) as usize,
+            item_count: parse_u64_field(text, "item_count").unwrap_or(0) as usize,
+            audio_count: parse_u64_field(text, "audio_count").unwrap_or(0) as usize,
             texture_count: parse_u64_field(text, "texture_count").unwrap_or(0) as usize,
             baked_floor_count: parse_u64_field(text, "baked_floor_count").unwrap_or(0) as usize,
             tris_before: parse_u64_field(text, "tris_before").unwrap_or(0) as usize,
@@ -140,6 +154,8 @@ impl PackManifest {
             batches_after: parse_u64_field(text, "batches_after").unwrap_or(0) as usize,
             textures_bytes: parse_u64_field(text, "textures_bytes").unwrap_or(0),
             world_bytes: parse_u64_field(text, "world_bytes").unwrap_or(0),
+            catalog_bytes: parse_u64_field(text, "catalog_bytes").unwrap_or(0),
+            audio_bytes: parse_u64_field(text, "audio_bytes").unwrap_or(0),
             total_bytes: parse_u64_field(text, "total_bytes").unwrap_or(0),
         })
     }
@@ -267,6 +283,8 @@ mod tests {
             appearance_count: 42,
             clip_count: 24,
             monster_count: 4,
+            item_count: 80,
+            audio_count: 16,
             texture_count: 120,
             baked_floor_count: 16,
             tris_before: 500_000,
@@ -275,7 +293,9 @@ mod tests {
             batches_after: 300,
             textures_bytes: 12_345_678,
             world_bytes: 4_567_890,
-            total_bytes: 16_913_568,
+            catalog_bytes: 12_345,
+            audio_bytes: 2_345_678,
+            total_bytes: 19_271_591,
         };
         let got = PackManifest::from_json(&m.to_json()).unwrap();
         assert_eq!(got, m);

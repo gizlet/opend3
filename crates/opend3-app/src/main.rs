@@ -1,5 +1,7 @@
 //! `opend3` CLI and interactive client built on `gizlet/game-kit`.
 
+mod audio;
+mod ui;
 mod world;
 
 use std::env;
@@ -9,6 +11,7 @@ use std::time::{Duration, Instant};
 use game_kit_gfx::{BackendPreference, GfxDevice};
 use game_kit_host::sdl::{SdlEvent, WindowConfig};
 use opend3_formats::appearance::Appearance;
+use opend3_formats::audit::audit_archive;
 use opend3_formats::casc::CascArchive;
 use opend3_formats::scene::Scene;
 use opend3_formats::SnoGroup;
@@ -39,6 +42,7 @@ fn usage() -> ! {
          \n\
          Usage:\n\
            opend3 inspect --data <dir> [--locale zhCN] [--search <text>] [--group <name>] [--sno <id>]\n\
+           opend3 audit   --data <casc_dir> [--group <name>] [--limit <n>]\n\
            opend3 model   --data <dir> (--name <name> | --sno <id>) [view options]\n\
            opend3 scene   --data <dir> (--name <name> | --sno <id>) [view options]\n\
            opend3 world   --data <dir> [--area tristram|cain|cathedral|inn] [view options]\n\
@@ -62,7 +66,13 @@ fn usage() -> ! {
            --screenshot <ppm>    Render one frame offscreen, save PPM, and exit\n\
            --test-walk           Run headless NavMesh walk/collision smoke test and exit\n\
            --test-combat         Run headless combat/AI smoke test on a packed area and exit\n\
+           --test-loot           Run headless loot/equip/blacksmith/vendor/save smoke test and exit\n\
+           --test-audio          Decode every packed SFX/BGM clip and verify non-silent PCM\n\
+           --no-audio            Disable runtime audio playback\n\
+           --save-dir <dir>      Directory for save.json (defaults to $GIZLET_SAVE_DIR)\n\
            --sim-ticks <n>       Advance deterministic combat AI for N ticks before --screenshot\n\
+           --ui-panel <name>     Open modal panel before --screenshot (inv|blacksmith|merchant)\n\
+           --demo-loot           Spawn sample dropped gear near hero before --screenshot\n\
            --backend <mode>      auto | gl | vk (default: auto)\n\
            --locale <code>       Preferred locale package (e.g. zhCN, enUS)\n\
          \n\
@@ -98,6 +108,13 @@ pub(crate) struct Opts {
     pub(crate) no_lightmap: bool,
     pub(crate) test_walk: bool,
     pub(crate) test_combat: bool,
+    pub(crate) test_loot: bool,
+    pub(crate) test_audio: bool,
+    pub(crate) no_audio: bool,
+    pub(crate) demo_loot: bool,
+    pub(crate) save_dir: Option<String>,
+    pub(crate) ui_panel: Option<String>,
+    pub(crate) limit: Option<usize>,
     pub(crate) sim_ticks: u32,
     pub(crate) max_tex: Option<u32>,
     pub(crate) lightmap_tex: Option<u32>,
@@ -147,6 +164,13 @@ fn parse_opts(args: &[String]) -> Opts {
             "--no-lightmap" => o.no_lightmap = true,
             "--test-walk" => o.test_walk = true,
             "--test-combat" => o.test_combat = true,
+            "--test-loot" => o.test_loot = true,
+            "--test-audio" => o.test_audio = true,
+            "--no-audio" => o.no_audio = true,
+            "--demo-loot" => o.demo_loot = true,
+            "--save-dir" => o.save_dir = Some(next(&mut i).to_string()),
+            "--ui-panel" => o.ui_panel = Some(next(&mut i).to_string()),
+            "--limit" => o.limit = Some(next(&mut i).parse().unwrap_or_else(|_| usage())),
             "--sim-ticks" => o.sim_ticks = next(&mut i).parse().unwrap_or_else(|_| usage()),
             "--max-tex" => o.max_tex = Some(next(&mut i).parse().unwrap_or_else(|_| usage())),
             "--lightmap-tex" => {
@@ -215,6 +239,10 @@ fn main() {
 
     let res = match cmd {
         "pack" => run_pack(data, &opts),
+        "audit" => {
+            let arc = open_casc(data, opts.locale.as_deref());
+            run_audit(&arc, &opts)
+        }
         "world" => {
             let t0 = Instant::now();
             match PackRuntime::try_open(data) {
@@ -252,10 +280,12 @@ fn main() {
                 );
                 println!("  areas: {}", m.areas.join(", "));
                 println!(
-                    "  assets: appearances={} clips={} monsters={} textures={} (baked_floors={})",
+                    "  assets: appearances={} clips={} monsters={} items={} audio={} textures={} (baked_floors={})",
                     m.appearance_count,
                     m.clip_count,
                     m.monster_count,
+                    m.item_count,
+                    m.audio_count,
                     m.texture_count,
                     m.baked_floor_count
                 );
@@ -264,9 +294,11 @@ fn main() {
                     m.batches_before, m.batches_after, m.tris_before, m.tris_after
                 );
                 println!(
-                    "  size: textures={:.2} MiB world={:.2} MiB total={:.2} MiB",
+                    "  size: textures={:.2} MiB world={:.2} MiB catalog={:.1} KiB audio={:.2} MiB total={:.2} MiB",
                     m.textures_bytes as f64 / 1_048_576.0,
                     m.world_bytes as f64 / 1_048_576.0,
+                    m.catalog_bytes as f64 / 1024.0,
+                    m.audio_bytes as f64 / 1_048_576.0,
                     m.total_bytes as f64 / 1_048_576.0
                 );
                 Ok(())
@@ -330,13 +362,15 @@ fn run_pack(data: &str, opts: &Opts) -> Result<(), String> {
     let report = build_pack(data, out, &po)?;
     let m = &report.manifest;
     println!(
-        "PASS pack -> {out}/.opend3/ ({}/{}, {:.2}s) | apps={} clips={} monsters={} tex={} (floors={} skipped={}) | batches {} -> {} | tris {} -> {} | {:.2} MiB",
+        "PASS pack -> {out}/.opend3/ ({}/{}, {:.2}s) | apps={} clips={} monsters={} items={} audio={} tex={} (floors={} skipped={}) | batches {} -> {} | tris {} -> {} | {:.2} MiB",
         m.mode,
         m.profile,
         report.elapsed_secs,
         m.appearance_count,
         m.clip_count,
         m.monster_count,
+        m.item_count,
+        m.audio_count,
         m.texture_count,
         m.baked_floor_count,
         report.skipped_textures,
@@ -346,6 +380,50 @@ fn run_pack(data: &str, opts: &Opts) -> Result<(), String> {
         m.tris_after,
         m.total_bytes as f64 / 1_048_576.0
     );
+    Ok(())
+}
+
+fn run_audit(arc: &CascArchive, opts: &Opts) -> Result<(), String> {
+    let only_group = match opts.group.as_deref() {
+        Some(g) => Some(
+            g.parse::<i32>()
+                .ok()
+                .or_else(|| SnoGroup::id_from_name(g))
+                .ok_or_else(|| format!("unknown SNO group `{g}`"))?,
+        ),
+        None => None,
+    };
+    let t0 = Instant::now();
+    let results = audit_archive(arc, only_group, opts.limit);
+    let mut tot_ok = 0usize;
+    let mut tot_err = 0usize;
+    let mut tot_panic = 0usize;
+    let mut tot_miss = 0usize;
+    for r in &results {
+        tot_ok += r.ok;
+        tot_err += r.err;
+        tot_panic += r.panicked;
+        tot_miss += r.missing;
+        println!(
+            "  [{:2}] {:16} {:6}  checked={:5}/{:5}  ok={:5}  err={:4}  panic={:2}  miss={:4}",
+            r.group, r.name, r.mode, r.checked, r.total, r.ok, r.err, r.panicked, r.missing
+        );
+        for s in &r.sample_errors {
+            println!("       ! {s}");
+        }
+    }
+    println!(
+        "Audit done in {:.2}s: groups={} ok={} err={} panic={} miss={}",
+        t0.elapsed().as_secs_f32(),
+        results.len(),
+        tot_ok,
+        tot_err,
+        tot_panic,
+        tot_miss
+    );
+    if tot_panic > 0 {
+        return Err(format!("audit recorded {tot_panic} panics"));
+    }
     Ok(())
 }
 

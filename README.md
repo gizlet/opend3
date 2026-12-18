@@ -38,9 +38,14 @@ cargo run --release -p opend3-app -- pack --data "/path/to/install" --out "/path
 # Walkable New Tristram / Cain's House / Cathedral / Inn (auto-detects `.opend3/pack.json` or raw CASC)
 cargo run --release -p opend3-app -- world --data "/path/to/pack" --area tristram
 
-# Headless NavMesh walk & combat smoke tests
+# Audit all SNO records in a local installation (0-panic parser sweep)
+cargo run --release -p opend3-app -- audit --data "/path/to/install"
+
+# Headless NavMesh walk, combat, loot/save, and audio decode smoke tests
 cargo run --release -p opend3-app -- world --data "/path/to/pack" --area tristram --test-walk
 cargo run --release -p opend3-app -- world --data "/path/to/pack" --area cathedral --test-combat
+cargo run --release -p opend3-app -- world --data "/path/to/pack" --area cathedral --test-loot
+cargo run --release -p opend3-app -- world --data "/path/to/pack" --test-audio
 
 # Linux AArch64 (Gizlet OS Runtime 1, zero Linux SDL2 sysroot required)
 cargo zigbuild --target aarch64-unknown-linux-gnu.2.38 --release --workspace --features opend3-app/evdev

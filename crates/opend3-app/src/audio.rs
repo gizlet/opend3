@@ -1,0 +1,263 @@
+//! Audio playback & offline decode verification over `game-kit-host::audio::AudioMixer`.
+//!
+//! Decodes `FSB5` FADPCM SFX in pure Rust (`opend3_formats::soundbank`) and `OggS` Vorbis
+//! BGM/voice tracks via `game_kit_host::audio::decode_ogg_vorbis`, crossfading BGM on area switch.
+
+use std::sync::mpsc::{self, Receiver};
+
+use game_kit_host::audio::{
+    decode_ogg_vorbis, resample_stereo, AudioClip, AudioMixer, PcmSource, OUTPUT_SAMPLE_RATE,
+};
+use game_kit_host::sdl::SdlWindow;
+use opend3_formats::soundbank::decode_fsb5_to_pcm_i16;
+use opend3_pack::{AudioPack, AUDIO_CODEC_FSB5, AUDIO_CODEC_OGG};
+use opend3_sim::combat::SoundEvent;
+use opend3_sim::items::ItemRarity;
+
+struct LoopingClipSource {
+    samples: Vec<i16>,
+    cursor: usize,
+    label: String,
+    looping: bool,
+}
+
+impl PcmSource for LoopingClipSource {
+    fn read_stereo_i16(&mut self, out: &mut [i16]) -> usize {
+        if self.samples.is_empty() {
+            return 0;
+        }
+        let mut written = 0;
+        while written < out.len() {
+            if self.cursor >= self.samples.len() {
+                if self.looping {
+                    self.cursor = 0;
+                } else {
+                    break;
+                }
+            }
+            let avail = (self.samples.len() - self.cursor).min(out.len() - written);
+            out[written..written + avail]
+                .copy_from_slice(&self.samples[self.cursor..self.cursor + avail]);
+            self.cursor += avail;
+            written += avail;
+        }
+        written & !1
+    }
+
+    fn is_finished(&self) -> bool {
+        self.samples.is_empty() || (!self.looping && self.cursor >= self.samples.len())
+    }
+
+    fn current_label(&self) -> Option<String> {
+        Some(self.label.clone())
+    }
+
+    fn set_looping(&mut self, looping: bool) {
+        self.looping = looping;
+    }
+}
+
+pub fn decode_packed_audio_clip(codec: u8, bytes: &[u8]) -> Result<AudioClip, String> {
+    match codec {
+        AUDIO_CODEC_FSB5 => {
+            let pcm = decode_fsb5_to_pcm_i16(bytes).map_err(|e| e.to_string())?;
+            if pcm.samples.is_empty() {
+                return Err("FSB5 decoded to 0 samples".into());
+            }
+            let stereo: Vec<i16> = if pcm.channels <= 1 {
+                let mut v = Vec::with_capacity(pcm.samples.len() * 2);
+                for &s in &pcm.samples {
+                    v.push(s);
+                    v.push(s);
+                }
+                v
+            } else if pcm.channels == 2 {
+                pcm.samples
+            } else {
+                let ch = pcm.channels as usize;
+                let frames = pcm.samples.len() / ch;
+                let mut v = Vec::with_capacity(frames * 2);
+                for f in 0..frames {
+                    v.push(pcm.samples[f * ch]);
+                    v.push(pcm.samples[f * ch + 1]);
+                }
+                v
+            };
+            let resampled = if pcm.sample_rate == OUTPUT_SAMPLE_RATE {
+                stereo
+            } else {
+                resample_stereo(&stereo, pcm.sample_rate, OUTPUT_SAMPLE_RATE)
+            };
+            Ok(AudioClip { samples: resampled })
+        }
+        AUDIO_CODEC_OGG => decode_ogg_vorbis(bytes),
+        other => Err(format!("unsupported packed audio codec {other}")),
+    }
+}
+
+pub fn clip_rms(clip: &AudioClip) -> f32 {
+    if clip.samples.is_empty() {
+        return 0.0;
+    }
+    let sum: f64 = clip
+        .samples
+        .iter()
+        .map(|&s| {
+            let f = s as f64 / 32768.0;
+            f * f
+        })
+        .sum();
+    (sum / clip.samples.len() as f64).sqrt() as f32
+}
+
+/// Headless audio self-test: decode every SFX and BGM entry in `audio.od3aud` and verify
+/// non-empty, finite, non-silent PCM.
+pub fn verify_audio_pack(pack: &AudioPack) -> Result<usize, String> {
+    let keys = pack.keys();
+    if keys.is_empty() {
+        return Err("audio pack contains 0 entries".into());
+    }
+    for key in &keys {
+        let (codec, raw) = pack.read(key).map_err(|e| format!("{key}: {e}"))?;
+        let clip = decode_packed_audio_clip(codec, &raw)
+            .map_err(|e| format!("decode `{key}` failed: {e}"))?;
+        let rms = clip_rms(&clip);
+        if clip.samples.len() < 128 || !rms.is_finite() || rms <= 1e-5 {
+            return Err(format!(
+                "audio `{key}` produced invalid/silent PCM (samples={}, rms={rms:.6})",
+                clip.samples.len()
+            ));
+        }
+        println!(
+            "  audio `{key}` codec={codec} raw={}B dur={:.2}s rms={rms:.4}",
+            raw.len(),
+            clip.duration_secs()
+        );
+    }
+    Ok(keys.len())
+}
+
+pub struct GameAudio {
+    mixer: AudioMixer,
+    current_bgm: String,
+    pending_bgm: Option<Receiver<(String, AudioClip)>>,
+}
+
+impl GameAudio {
+    pub fn disabled() -> Self {
+        Self {
+            mixer: AudioMixer::disabled(),
+            current_bgm: String::new(),
+            pending_bgm: None,
+        }
+    }
+
+    pub fn open(win: &SdlWindow, muted: bool) -> Self {
+        let mut mixer = AudioMixer::try_open(win);
+        mixer.set_master_volume(0.82);
+        mixer.set_music_volume(0.42);
+        mixer.set_max_sfx_voices(10);
+        if muted && !mixer.is_muted() {
+            mixer.toggle_mute(win);
+        }
+        Self {
+            mixer,
+            current_bgm: String::new(),
+            pending_bgm: None,
+        }
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.mixer.is_muted()
+    }
+
+    pub fn toggle_mute(&mut self, win: &SdlWindow) -> bool {
+        self.mixer.toggle_mute(win);
+        self.mixer.is_muted()
+    }
+
+    pub fn set_area_bgm(&mut self, area_id: &str, pack: Option<&AudioPack>) {
+        if !self.mixer.is_active() {
+            return;
+        }
+        let key = match area_id {
+            "tristram" => "bgm_tristram",
+            _ => "bgm_cathedral",
+        };
+        if self.current_bgm == key {
+            return;
+        }
+        let Some(pack) = pack else { return };
+        let Ok((codec, raw)) = pack.read(key) else {
+            return;
+        };
+        self.current_bgm = key.to_string();
+        let label = key.to_string();
+        let (tx, rx) = mpsc::channel();
+        self.pending_bgm = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("opend3-bgm-decode".into())
+            .spawn(move || {
+                if let Ok(clip) = decode_packed_audio_clip(codec, &raw) {
+                    let _ = tx.send((label, clip));
+                }
+            });
+    }
+
+    pub fn play_events(&mut self, events: &[SoundEvent], pack: Option<&AudioPack>) {
+        if !self.mixer.is_active() || self.mixer.is_muted() || events.is_empty() {
+            return;
+        }
+        let Some(pack) = pack else { return };
+        for &ev in events.iter().take(6) {
+            let (key, gain) = match ev {
+                SoundEvent::Cleave => ("sfx_cleave", 0.72),
+                SoundEvent::Whirlwind => ("sfx_whirlwind", 0.65),
+                SoundEvent::Charge => ("sfx_charge", 0.80),
+                SoundEvent::HeroHit => ("sfx_hero_hit", 0.75),
+                SoundEvent::MonsterHit { is_skeleton: false } => ("sfx_zombie_hit", 0.55),
+                SoundEvent::MonsterHit { is_skeleton: true } => ("sfx_skeleton_hit", 0.45),
+                SoundEvent::MonsterDeath { is_skeleton: false } => ("sfx_zombie_death", 0.75),
+                SoundEvent::MonsterDeath { is_skeleton: true } => ("sfx_skeleton_death", 0.72),
+                SoundEvent::GoldPickup => ("sfx_gold", 0.68),
+                SoundEvent::GlobePickup => ("sfx_potion", 0.62),
+                SoundEvent::ItemDrop(r) if r >= ItemRarity::Rare => ("sfx_legendary_drop", 0.90),
+                SoundEvent::ItemDrop(_) => ("sfx_item_drop", 0.62),
+                SoundEvent::ItemPickup => ("sfx_item_drop", 0.60),
+                SoundEvent::ItemEquip => ("sfx_item_equip", 0.78),
+                SoundEvent::LevelUp => ("sfx_level_up", 0.92),
+                SoundEvent::Potion => ("sfx_potion", 0.80),
+                SoundEvent::UiOpen => ("sfx_ui_open", 0.65),
+                SoundEvent::UiClick => ("sfx_ui_click", 0.55),
+            };
+            self.mixer.play_cached_with(key, gain, || {
+                let (codec, raw) = pack.read(key).ok()?;
+                decode_packed_audio_clip(codec, &raw).ok()
+            });
+        }
+    }
+
+    pub fn pump(&mut self, win: &SdlWindow) {
+        if let Some(rx) = &self.pending_bgm {
+            match rx.try_recv() {
+                Ok((label, clip)) => {
+                    self.mixer.play_music_source(
+                        Box::new(LoopingClipSource {
+                            samples: clip.samples,
+                            cursor: 0,
+                            label,
+                            looping: true,
+                        }),
+                        0.42,
+                        1.2,
+                        None,
+                    );
+                    self.pending_bgm = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.pending_bgm = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        self.mixer.pump(win);
+    }
+}
