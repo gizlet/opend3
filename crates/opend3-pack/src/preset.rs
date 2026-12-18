@@ -4,18 +4,97 @@
 use std::collections::{HashMap, HashSet};
 
 use opend3_formats::actor::Actor;
+use opend3_formats::animset::{anim_tag, resolve_anim_tag, stance, AnimSet};
 use opend3_formats::casc::CascArchive;
 use opend3_formats::markerset::MarkerSet;
 use opend3_formats::scene::{parse_grid_coords, Scene};
 use opend3_formats::stringlist::StringList;
 use opend3_formats::SnoGroup;
 
+use crate::anim::{
+    ANIM_ATTACK1, ANIM_ATTACK2, ANIM_DASH, ANIM_DEATH, ANIM_HIT, ANIM_IDLE, ANIM_RUN,
+    ANIM_SLOT_COUNT, ANIM_WHIRLWIND,
+};
+
 pub const LEVEL_AREA_NAMES_SNO: i32 = 52014;
 pub const BARBARIAN_ACTOR_SNO: i32 = 3301;
 pub const BARBARIAN_APPEARANCE_FALLBACK_SNO: i32 = 12742;
+pub const HERO_WEAPON_APP_SNO: i32 = 12704; // Axe_norm_base_04
+pub const SKELETON_WEAPON_APP_SNO: i32 = 15464; // Sword_norm_base_01
 pub const TILE_WORLD_SIZE: f32 = 240.0;
 
 pub const ALL_SUBSET_AREAS: &[&str] = &["tristram", "cain", "cathedral", "inn"];
+
+/// Clean-room monster spawn archetype definitions referencing official actor names.
+#[derive(Clone, Copy, Debug)]
+pub struct MonsterDef {
+    pub id: &'static str,
+    pub actor_name: &'static str,
+    pub fallback_name: &'static str,
+    pub weapon_app_sno: i32,
+    pub max_hp: f32,
+    pub damage: f32,
+    pub move_speed: f32,
+    pub radius: f32,
+    pub aggro_range: f32,
+    pub attack_range: f32,
+    pub xp: u32,
+}
+
+pub const MONSTER_DEFS: &[MonsterDef] = &[
+    MonsterDef {
+        id: "zombie_a",
+        actor_name: "ZombieSkinny_A",
+        fallback_name: "Risen",
+        weapon_app_sno: -1,
+        max_hp: 95.0,
+        damage: 11.0,
+        move_speed: 11.5,
+        radius: 2.2,
+        aggro_range: 46.0,
+        attack_range: 7.2,
+        xp: 30,
+    },
+    MonsterDef {
+        id: "zombie_b",
+        actor_name: "ZombieSkinny_B",
+        fallback_name: "Ravenous Dead",
+        weapon_app_sno: -1,
+        max_hp: 120.0,
+        damage: 14.0,
+        move_speed: 12.5,
+        radius: 2.3,
+        aggro_range: 48.0,
+        attack_range: 7.4,
+        xp: 38,
+    },
+    MonsterDef {
+        id: "skeleton_a",
+        actor_name: "Skeleton_A",
+        fallback_name: "Skeleton",
+        weapon_app_sno: SKELETON_WEAPON_APP_SNO,
+        max_hp: 80.0,
+        damage: 15.0,
+        move_speed: 16.0,
+        radius: 2.0,
+        aggro_range: 52.0,
+        attack_range: 7.8,
+        xp: 40,
+    },
+    MonsterDef {
+        id: "skeleton_b",
+        actor_name: "Skeleton_B",
+        fallback_name: "Returned",
+        weapon_app_sno: SKELETON_WEAPON_APP_SNO,
+        max_hp: 110.0,
+        damage: 18.0,
+        move_speed: 17.0,
+        radius: 2.1,
+        aggro_range: 54.0,
+        attack_range: 8.0,
+        xp: 48,
+    },
+];
 
 #[derive(Clone, Copy, Debug)]
 pub struct WorldTileSpec {
@@ -44,6 +123,7 @@ pub struct PropPlacement {
     pub pos: [f32; 3],
     pub scale: f32,
     pub has_shadow: bool,
+    pub idle_anim_sno: i32,
 }
 
 pub fn load_area_preset(arc: &CascArchive, area: &str) -> Result<AreaPreset, String> {
@@ -166,6 +246,73 @@ pub fn resolve_hero_appearance_sno(arc: &CascArchive) -> i32 {
         .unwrap_or(BARBARIAN_APPEARANCE_FALLBACK_SNO)
 }
 
+/// Resolve the 8 canonical Barbarian 1H-slash animation SNOs (`-1` if absent).
+pub fn resolve_hero_anims(
+    arc: &CascArchive,
+    cache: &mut HashMap<i32, Option<AnimSet>>,
+) -> [i32; ANIM_SLOT_COUNT] {
+    let mut out = [-1i32; ANIM_SLOT_COUNT];
+    let aset = arc
+        .read_sno(BARBARIAN_ACTOR_SNO)
+        .ok()
+        .and_then(|b| Actor::parse(&b).ok())
+        .map(|a| a.anim_set_sno)
+        .unwrap_or(-1);
+    let st = stance::ONE_HAND_SLASH;
+    let pick = |tags: &[u32], c: &mut HashMap<i32, Option<AnimSet>>| {
+        resolve_anim_tag(arc, c, aset, st, tags).unwrap_or(-1)
+    };
+    out[ANIM_IDLE] = pick(&[anim_tag::IDLE, anim_tag::TOWN_IDLE], cache);
+    out[ANIM_RUN] = pick(&[anim_tag::RUN, anim_tag::WALK], cache);
+    out[ANIM_ATTACK1] = arc
+        .find_sno(SnoGroup::Anim as i32, "barbarian_male_1HS_Cleave_01")
+        .unwrap_or_else(|| pick(&[anim_tag::ATTACK1], cache));
+    out[ANIM_ATTACK2] = arc
+        .find_sno(SnoGroup::Anim as i32, "barbarian_male_1HS_Cleave_02")
+        .unwrap_or(out[ANIM_ATTACK1]);
+    out[ANIM_WHIRLWIND] = arc
+        .find_sno(SnoGroup::Anim as i32, "barbarian_male_1HS_Whirlwind")
+        .unwrap_or(out[ANIM_ATTACK1]);
+    out[ANIM_DASH] = arc
+        .find_sno(
+            SnoGroup::Anim as i32,
+            "barbarian_male_1HS_Furious_Charge_Loop",
+        )
+        .or_else(|| arc.find_sno(SnoGroup::Anim as i32, "barbarian_male_Leap_Attack_Air"))
+        .unwrap_or(out[ANIM_RUN]);
+    out[ANIM_HIT] = pick(&[anim_tag::HIT], cache);
+    out[ANIM_DEATH] = pick(&[anim_tag::DEATH, anim_tag::DEATH_ALT], cache);
+    out
+}
+
+pub fn resolve_actor_combat_anims(
+    arc: &CascArchive,
+    cache: &mut HashMap<i32, Option<AnimSet>>,
+    animset_sno: i32,
+) -> [i32; ANIM_SLOT_COUNT] {
+    let mut out = [-1i32; ANIM_SLOT_COUNT];
+    let pick = |tags: &[u32], c: &mut HashMap<i32, Option<AnimSet>>| {
+        resolve_anim_tag(arc, c, animset_sno, stance::DEFAULT, tags).unwrap_or(-1)
+    };
+    out[ANIM_IDLE] = pick(&[anim_tag::IDLE, anim_tag::TOWN_IDLE], cache);
+    out[ANIM_RUN] = pick(&[anim_tag::RUN, anim_tag::WALK], cache);
+    out[ANIM_ATTACK1] = pick(&[anim_tag::ATTACK1], cache);
+    out[ANIM_ATTACK2] = pick(&[anim_tag::ATTACK2, anim_tag::ATTACK1], cache);
+    out[ANIM_WHIRLWIND] = out[ANIM_ATTACK1];
+    out[ANIM_DASH] = out[ANIM_RUN];
+    out[ANIM_HIT] = pick(&[anim_tag::HIT], cache);
+    out[ANIM_DEATH] = pick(&[anim_tag::DEATH, anim_tag::DEATH_ALT], cache);
+    out
+}
+
+pub fn resolve_monster_names(arc: &CascArchive) -> HashMap<String, String> {
+    arc.find_sno(SnoGroup::StringList as i32, "Monsters")
+        .and_then(|sid| arc.read_sno(sid).ok())
+        .and_then(|b| StringList::parse(&b).ok())
+        .map(|sl| sl.to_map())
+        .unwrap_or_default()
+}
+
 pub fn should_load_markerset(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
     let skip = [
@@ -221,6 +368,7 @@ pub fn should_load_actor_name(name: &str) -> bool {
 
 pub fn collect_scene_props(arc: &CascArchive, scenes: &[(Scene, f32, f32)]) -> Vec<PropPlacement> {
     let mut actor_cache: HashMap<i32, Option<Actor>> = HashMap::new();
+    let mut aset_cache: HashMap<i32, Option<AnimSet>> = HashMap::new();
     let mut seen_ms = HashSet::new();
     let mut props = Vec::new();
     for (sc, ox, oy) in scenes {
@@ -264,12 +412,25 @@ pub fn collect_scene_props(arc: &CascArchive, scenes: &[(Scene, f32, f32)]) -> V
                     || al.contains("npc")
                     || al.contains("tyrael")
                     || al.contains("mayor");
+                let idle_anim_sno = if is_char && actor.anim_set_sno > 0 {
+                    resolve_anim_tag(
+                        arc,
+                        &mut aset_cache,
+                        actor.anim_set_sno,
+                        stance::DEFAULT,
+                        &[anim_tag::TOWN_IDLE, anim_tag::IDLE],
+                    )
+                    .unwrap_or(-1)
+                } else {
+                    -1
+                };
                 props.push(PropPlacement {
                     app_sno: actor.appearance_sno,
                     quat_xyzw: m.quat_xyzw,
                     pos: wpos,
                     scale: m.scale,
                     has_shadow: is_char,
+                    idle_anim_sno,
                 });
             }
         }

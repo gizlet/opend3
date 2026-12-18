@@ -1,0 +1,1900 @@
+//! Playable world loop: stitched areas, 30 Hz staggered CPU skinning (hero, town NPCs, monsters),
+//! weapon attachments, M2a combat/AI (`opend3-sim`), live area switching, and Diablo-style HUD.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use game_kit_gfx::{GfxDevice, RenderTargetId};
+use game_kit_host::input::{Button, InputHost};
+use game_kit_host::sdl::{SdlEvent, WindowConfig};
+use opend3_formats::appearance::Appearance;
+use opend3_formats::scene::Scene;
+use opend3_formats::NAV_CELL_SIZE;
+use opend3_pack::preset::{
+    collect_scene_props, load_area_preset, resolve_area_title, resolve_hero_appearance_sno,
+};
+use opend3_pack::{
+    PackRuntime, PackedAnimClip, PackedMonsterArchetype, ANIM_IDLE, ANIM_SLOT_COUNT,
+};
+use opend3_render::hud::MINIMAP_SIZE;
+use opend3_render::math::{
+    from_quat_pos_scale, mul_mat4, project_to_screen, rotation_z, translation, Mat4,
+};
+use opend3_render::skin::{SkinInstance, SkinTemplate};
+use opend3_render::{CullSphere, DrawCall, FrameStats, GpuAppearance, Renderer};
+use opend3_sim::combat::{
+    AnimState, CombatInput, CombatWorld, HeroSim, MonsterStats, PopupKind, HERO_CLEAVE_RANGE,
+    HERO_WW_MIN_FURY, HERO_WW_RANGE,
+};
+use opend3_sim::{NavTile, NavWorld};
+
+use crate::{
+    make_frame, Opts, SCANCODE_A, SCANCODE_D, SCANCODE_DOWN, SCANCODE_E, SCANCODE_EQUALS,
+    SCANCODE_ESCAPE, SCANCODE_H, SCANCODE_LEFT, SCANCODE_MINUS, SCANCODE_Q, SCANCODE_RIGHT,
+    SCANCODE_S, SCANCODE_UP, SCANCODE_W,
+};
+
+const SCANCODE_F: usize = 9;
+const SCANCODE_J: usize = 13;
+const SCANCODE_K: usize = 14;
+const SCANCODE_L: usize = 15;
+const SCANCODE_R: usize = 21;
+const SCANCODE_1: usize = 30;
+const SCANCODE_2: usize = 31;
+const SCANCODE_3: usize = 32;
+const SCANCODE_4: usize = 33;
+const SCANCODE_SPACE: usize = 44;
+
+const AREA_CYCLE: &[&str] = &["tristram", "cathedral", "cain", "inn"];
+const WAVE_MONSTER_COUNT: usize = 12;
+
+pub enum WorldSource {
+    Casc(Box<opend3_formats::casc::CascArchive>),
+    Pack(Box<PackRuntime>),
+}
+
+struct PropInstance {
+    app_sno: i32,
+    model: Mat4,
+    pos: [f32; 3],
+    has_shadow: bool,
+    idle_anim_sno: i32,
+    phase_offset: f32,
+}
+
+struct AreaMeta {
+    area_id: String,
+    area_title: String,
+    spawn_hint: Option<[f32; 2]>,
+    default_yaw: f32,
+    default_pitch: f32,
+    default_dist: f32,
+    clear_rgba: [f32; 4],
+    tile_apps_meta: Vec<(i32, f32, f32)>,
+    props: Vec<PropInstance>,
+    nav: NavWorld,
+}
+
+fn canonical_area(name: &str) -> &'static str {
+    match name {
+        "tristram" | "newtristram" => "tristram",
+        "cathedral" | "cath" => "cathedral",
+        "cain" | "cainshouse" => "cain",
+        "inn" => "inn",
+        _ => "tristram",
+    }
+}
+
+fn prepare_area(source: &WorldSource, area_name: &str, no_props: bool) -> Result<AreaMeta, String> {
+    match source {
+        WorldSource::Casc(arc) => {
+            let preset = load_area_preset(arc, area_name)?;
+            let area_title = resolve_area_title(arc, preset.display_key, preset.fallback_title);
+            let mut nav = NavWorld::default();
+            let mut scenes = Vec::new();
+            let mut tile_apps_meta = Vec::new();
+            for spec in &preset.tiles {
+                let raw = arc.read_sno(spec.scene_sno).map_err(|e| e.to_string())?;
+                let sc = Scene::parse(&raw).map_err(|e| e.to_string())?;
+                if sc.walkable_count() == 0 && preset.tiles.len() > 1 {
+                    continue;
+                }
+                nav.push_tile(NavTile::from_scene(&sc, spec.origin_x, spec.origin_y));
+                tile_apps_meta.push((sc.appearance_sno, spec.origin_x, spec.origin_y));
+                scenes.push((sc, spec.origin_x, spec.origin_y));
+            }
+            let props = if no_props {
+                Vec::new()
+            } else {
+                collect_scene_props(arc, &scenes)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, p)| PropInstance {
+                        app_sno: p.app_sno,
+                        model: from_quat_pos_scale(p.quat_xyzw, p.pos, p.scale),
+                        pos: p.pos,
+                        has_shadow: p.has_shadow,
+                        idle_anim_sno: -1, // raw CASC runs static; packed `.opend3/` has baked clips
+                        phase_offset: (i as f32) * 0.43,
+                    })
+                    .collect()
+            };
+            Ok(AreaMeta {
+                area_id: preset.id.to_string(),
+                area_title,
+                spawn_hint: preset.spawn_hint,
+                default_yaw: preset.default_yaw,
+                default_pitch: preset.default_pitch,
+                default_dist: preset.default_dist,
+                clear_rgba: preset.clear_rgba,
+                tile_apps_meta,
+                props,
+                nav,
+            })
+        }
+        WorldSource::Pack(pack) => {
+            let area = pack.world.area(area_name).ok_or_else(|| {
+                format!(
+                    "area `{area_name}` not in pack (available: {})",
+                    pack.manifest.areas.join(", ")
+                )
+            })?;
+            let mut nav = NavWorld::default();
+            let mut tile_apps_meta = Vec::with_capacity(area.tiles.len());
+            for t in &area.tiles {
+                nav.push_tile(NavTile {
+                    origin_x: t.origin_x,
+                    origin_y: t.origin_y,
+                    squares_x: t.squares_x as usize,
+                    squares_y: t.squares_y as usize,
+                    squares: t.squares.clone(),
+                });
+                tile_apps_meta.push((t.app_sno, t.origin_x, t.origin_y));
+            }
+            let props = if no_props {
+                Vec::new()
+            } else {
+                area.props
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| PropInstance {
+                        app_sno: p.app_sno,
+                        model: from_quat_pos_scale(p.quat_xyzw, p.pos, p.scale),
+                        pos: p.pos,
+                        has_shadow: p.has_shadow,
+                        idle_anim_sno: p.idle_anim_sno,
+                        phase_offset: (i as f32) * 0.43,
+                    })
+                    .collect()
+            };
+            Ok(AreaMeta {
+                area_id: area.id.clone(),
+                area_title: area.title.clone(),
+                spawn_hint: area.spawn_hint,
+                default_yaw: area.default_yaw,
+                default_pitch: area.default_pitch,
+                default_dist: area.default_dist,
+                clear_rgba: area.clear_rgba,
+                tile_apps_meta,
+                props,
+                nav,
+            })
+        }
+    }
+}
+
+fn upload_static_app(
+    source: &WorldSource,
+    renderer: &mut Renderer,
+    gpu: &mut GfxDevice,
+    app_sno: i32,
+    max_tex: u32,
+) -> Result<GpuAppearance, String> {
+    match source {
+        WorldSource::Casc(arc) => {
+            let raw = arc.read_sno(app_sno).map_err(|e| e.to_string())?;
+            let app = Appearance::parse(&raw).map_err(|e| e.to_string())?;
+            renderer.upload_appearance(gpu, arc, &app, 0, max_tex, false)
+        }
+        WorldSource::Pack(pack) => {
+            let pa = pack
+                .world
+                .read_appearance(app_sno)
+                .map_err(|e| e.to_string())?;
+            renderer.upload_packed_appearance(gpu, &pack.textures, &pa)
+        }
+    }
+}
+
+fn load_skin_template(
+    pack: &PackRuntime,
+    renderer: &mut Renderer,
+    gpu: &mut GfxDevice,
+    templates: &mut HashMap<i32, SkinTemplate>,
+    app_sno: i32,
+) -> bool {
+    if templates.contains_key(&app_sno) {
+        return true;
+    }
+    let Ok(pa) = pack.world.read_appearance(app_sno) else {
+        return false;
+    };
+    if pa.bones.is_empty() {
+        return false;
+    }
+    if let Ok(tmpl) = SkinTemplate::from_packed(renderer, gpu, &pack.textures, &pa) {
+        templates.insert(app_sno, tmpl);
+        true
+    } else {
+        false
+    }
+}
+
+fn load_clip(
+    pack: &PackRuntime,
+    clips: &mut HashMap<(i32, i32), PackedAnimClip>,
+    app_sno: i32,
+    anim_sno: i32,
+) {
+    if anim_sno <= 0 || clips.contains_key(&(app_sno, anim_sno)) {
+        return;
+    }
+    if let Ok(c) = pack.world.read_clip(app_sno, anim_sno) {
+        clips.insert((app_sno, anim_sno), c);
+    }
+}
+
+struct LoadedAreaGpu {
+    tile_apps: Vec<(GpuAppearance, Mat4)>,
+    prop_apps: HashMap<i32, GpuAppearance>,
+    props: Vec<PropInstance>,
+    /// `(prop_index, SkinInstance)` for animated town NPCs.
+    npc_skins: HashMap<usize, SkinInstance>,
+    monster_skins: HashMap<u32, SkinInstance>,
+    area_title: String,
+    clear_rgba: [f32; 4],
+    default_yaw: f32,
+    default_pitch: f32,
+    default_dist: f32,
+    spawn: [f32; 3],
+    waypoint_pos: Option<[f32; 3]>,
+}
+
+impl LoadedAreaGpu {
+    fn destroy(self, renderer: &Renderer, gpu: &mut GfxDevice) {
+        for (ga, _) in self.tile_apps {
+            renderer.destroy_appearance(gpu, ga);
+        }
+        for ga in self.prop_apps.into_values() {
+            renderer.destroy_appearance(gpu, ga);
+        }
+        for inst in self.npc_skins.into_values() {
+            inst.destroy(gpu);
+        }
+        for inst in self.monster_skins.into_values() {
+            inst.destroy(gpu);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_area_state(
+    source: &WorldSource,
+    renderer: &mut Renderer,
+    gpu: &mut GfxDevice,
+    opts: &Opts,
+    area_name: &str,
+    existing_hero: Option<HeroSim>,
+    skin_templates: &mut HashMap<i32, SkinTemplate>,
+    clips: &mut HashMap<(i32, i32), PackedAnimClip>,
+    monster_stats: &[MonsterStats],
+) -> Result<(CombatWorld, LoadedAreaGpu), String> {
+    let meta = prepare_area(source, area_name, opts.no_props)?;
+    let spawn = meta
+        .nav
+        .find_spawn(meta.spawn_hint)
+        .ok_or_else(|| "no walkable spawn square".to_string())?;
+    let mut world = CombatWorld::new(meta.nav, meta.area_id.clone(), spawn, existing_hero);
+    if !world.is_town && !monster_stats.is_empty() {
+        world.spawn_wave(monster_stats, WAVE_MONSTER_COUNT);
+    }
+
+    let view_max_tex = opts.max_tex.unwrap_or(512);
+    let mut tile_apps = Vec::with_capacity(meta.tile_apps_meta.len());
+    for &(app_sno, ox, oy) in &meta.tile_apps_meta {
+        let ga = upload_static_app(source, renderer, gpu, app_sno, view_max_tex)?;
+        tile_apps.push((ga, translation([ox, oy, 0.0])));
+    }
+
+    let mut prop_apps: HashMap<i32, GpuAppearance> = HashMap::new();
+    let mut npc_skins: HashMap<usize, SkinInstance> = HashMap::new();
+    for (pi, p) in meta.props.iter().enumerate() {
+        if let WorldSource::Pack(pack) = source {
+            if p.idle_anim_sno > 0
+                && load_skin_template(pack, renderer, gpu, skin_templates, p.app_sno)
+            {
+                load_clip(pack, clips, p.app_sno, p.idle_anim_sno);
+                if clips.contains_key(&(p.app_sno, p.idle_anim_sno)) {
+                    if let Ok(inst) = SkinInstance::new(gpu, &skin_templates[&p.app_sno], pi as u32)
+                    {
+                        npc_skins.insert(pi, inst);
+                        continue;
+                    }
+                }
+            }
+        }
+        if prop_apps.contains_key(&p.app_sno) {
+            continue;
+        }
+        if let Ok(ga) = upload_static_app(source, renderer, gpu, p.app_sno, view_max_tex.min(256)) {
+            prop_apps.insert(p.app_sno, ga);
+        }
+    }
+
+    let waypoint_pos = if meta.area_id == "tristram" {
+        Some([161.7, 75.0, 24.7])
+    } else {
+        None
+    };
+
+    let mut area_gpu = LoadedAreaGpu {
+        tile_apps,
+        prop_apps,
+        props: meta.props,
+        npc_skins,
+        monster_skins: HashMap::new(),
+        area_title: meta.area_title,
+        clear_rgba: meta.clear_rgba,
+        default_yaw: meta.default_yaw,
+        default_pitch: meta.default_pitch,
+        default_dist: meta.default_dist,
+        spawn,
+        waypoint_pos,
+    };
+
+    if let WorldSource::Pack(_) = source {
+        let archetypes = match source {
+            WorldSource::Pack(pack) => pack.world.monsters(),
+            _ => &[],
+        };
+        sync_monster_skins(
+            gpu,
+            &world,
+            archetypes,
+            skin_templates,
+            &mut area_gpu.monster_skins,
+        );
+    }
+
+    Ok((world, area_gpu))
+}
+
+fn sync_monster_skins(
+    gpu: &mut GfxDevice,
+    world: &CombatWorld,
+    archetypes: &[PackedMonsterArchetype],
+    skin_templates: &HashMap<i32, SkinTemplate>,
+    monster_skins: &mut HashMap<u32, SkinInstance>,
+) {
+    let alive_ids: HashSet<u32> = world.monsters.iter().map(|m| m.id).collect();
+    let dead_ids: Vec<u32> = monster_skins
+        .keys()
+        .copied()
+        .filter(|id| !alive_ids.contains(id))
+        .collect();
+    for id in dead_ids {
+        if let Some(inst) = monster_skins.remove(&id) {
+            inst.destroy(gpu);
+        }
+    }
+    for m in &world.monsters {
+        if monster_skins.contains_key(&m.id) {
+            continue;
+        }
+        let Some(arch) = archetypes.get(m.kind_idx) else {
+            continue;
+        };
+        if let Some(tmpl) = skin_templates.get(&arch.app_sno) {
+            if let Ok(inst) = SkinInstance::new(gpu, tmpl, m.id) {
+                monster_skins.insert(m.id, inst);
+            }
+        }
+    }
+}
+
+fn pick_clip<'a>(
+    clips: &'a HashMap<(i32, i32), PackedAnimClip>,
+    app_sno: i32,
+    anims: &[i32; ANIM_SLOT_COUNT],
+    state: AnimState,
+) -> Option<&'a PackedAnimClip> {
+    let primary = anims[state.as_index()];
+    if primary > 0 {
+        if let Some(c) = clips.get(&(app_sno, primary)) {
+            return Some(c);
+        }
+    }
+    let idle = anims[ANIM_IDLE];
+    if idle > 0 {
+        clips.get(&(app_sno, idle))
+    } else {
+        None
+    }
+}
+
+pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
+    let initial_meta = prepare_area(&source, &opts.area, opts.no_props)?;
+    let monster_stats: Vec<MonsterStats> = match &source {
+        WorldSource::Pack(pack) => pack
+            .world
+            .monsters()
+            .iter()
+            .map(|m| MonsterStats {
+                max_hp: m.max_hp,
+                damage: m.damage,
+                move_speed: m.move_speed,
+                radius: m.radius,
+                aggro_range: m.aggro_range,
+                attack_range: m.attack_range,
+                xp: m.xp,
+            })
+            .collect(),
+        WorldSource::Casc(_) => Vec::new(),
+    };
+
+    if opts.test_walk {
+        let (spawn, end, dist_moved, blocks) =
+            initial_meta.nav.run_walk_smoke(initial_meta.spawn_hint)?;
+        println!(
+            "PASS --test-walk area=`{}` ({}) | tiles={} walkable={} | spawn=({:.1},{:.1},{:.1}) end=({:.1},{:.1},{:.1}) moved={:.1} wall_blocks={}",
+            opts.area,
+            initial_meta.area_title,
+            initial_meta.nav.tiles.len(),
+            initial_meta.nav.walkable_count(),
+            spawn[0],
+            spawn[1],
+            spawn[2],
+            end[0],
+            end[1],
+            end[2],
+            dist_moved,
+            blocks
+        );
+        return Ok(());
+    }
+
+    if opts.test_combat {
+        if monster_stats.is_empty() {
+            return Err(
+                "--test-combat requires a packed `.opend3/` dataset with monster archetypes".into(),
+            );
+        }
+        let spawn = initial_meta
+            .nav
+            .find_spawn(initial_meta.spawn_hint)
+            .ok_or_else(|| "no walkable spawn square".to_string())?;
+        let mut world = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
+        let (spawned, kills, dmg) = world.run_combat_smoke(&monster_stats)?;
+        println!(
+            "PASS --test-combat area=`{}` ({}) | spawned={} kills={} max_dmg={:.0} hero_lv={} xp={} hp={:.0}/{:.0}",
+            opts.area,
+            initial_meta.area_title,
+            spawned,
+            kills,
+            dmg,
+            world.hero.level,
+            world.hero.xp,
+            world.hero.hp,
+            world.hero.max_hp
+        );
+        return Ok(());
+    }
+
+    let rw = if opts.render_width > 0 {
+        opts.render_width
+    } else {
+        opts.width
+    };
+    let rh = if opts.render_height > 0 {
+        opts.render_height
+    } else {
+        opts.height
+    };
+    let hidden = opts.screenshot.is_some();
+
+    let title = format!("opend3 — {}", initial_meta.area_title);
+    let mut cfg = WindowConfig::new(&title, opts.width as i32, opts.height as i32);
+    cfg.hidden = hidden;
+    let (win, mut gpu) = GfxDevice::create_window_and_device(&cfg, opts.backend)?;
+    let mut renderer = Renderer::new(&mut gpu)?;
+    drop(initial_meta);
+
+    let view_max_tex = opts.max_tex.unwrap_or(512);
+    let mut skin_templates: HashMap<i32, SkinTemplate> = HashMap::new();
+    let mut clips: HashMap<(i32, i32), PackedAnimClip> = HashMap::new();
+    let mut weapon_apps: HashMap<i32, GpuAppearance> = HashMap::new();
+
+    let (hero_app_sno, hero_weapon_sno, hero_anims) = match &source {
+        WorldSource::Pack(pack) => (
+            pack.world.hero_app_sno(),
+            pack.world.hero_weapon_app_sno(),
+            pack.world.hero_anims(),
+        ),
+        WorldSource::Casc(arc) => (resolve_hero_appearance_sno(arc), -1, [-1; ANIM_SLOT_COUNT]),
+    };
+
+    let mut hero_skin: Option<SkinInstance> = None;
+    let mut hero_static: Option<GpuAppearance> = None;
+    if let WorldSource::Pack(pack) = &source {
+        if load_skin_template(
+            pack,
+            &mut renderer,
+            &mut gpu,
+            &mut skin_templates,
+            hero_app_sno,
+        ) {
+            for a in hero_anims {
+                load_clip(pack, &mut clips, hero_app_sno, a);
+            }
+            if let Ok(inst) = SkinInstance::new(&mut gpu, &skin_templates[&hero_app_sno], 0) {
+                hero_skin = Some(inst);
+            }
+        }
+        if hero_weapon_sno > 0 {
+            if let Ok(ga) = upload_static_app(
+                &source,
+                &mut renderer,
+                &mut gpu,
+                hero_weapon_sno,
+                view_max_tex,
+            ) {
+                weapon_apps.insert(hero_weapon_sno, ga);
+            }
+        }
+        for arch in pack.world.monsters() {
+            if load_skin_template(
+                pack,
+                &mut renderer,
+                &mut gpu,
+                &mut skin_templates,
+                arch.app_sno,
+            ) {
+                for a in arch.anims {
+                    load_clip(pack, &mut clips, arch.app_sno, a);
+                }
+            }
+            if arch.weapon_app_sno > 0 && !weapon_apps.contains_key(&arch.weapon_app_sno) {
+                if let Ok(ga) = upload_static_app(
+                    &source,
+                    &mut renderer,
+                    &mut gpu,
+                    arch.weapon_app_sno,
+                    view_max_tex.min(256),
+                ) {
+                    weapon_apps.insert(arch.weapon_app_sno, ga);
+                }
+            }
+        }
+    }
+    if hero_skin.is_none() {
+        hero_static = Some(upload_static_app(
+            &source,
+            &mut renderer,
+            &mut gpu,
+            hero_app_sno,
+            view_max_tex,
+        )?);
+    }
+
+    let (mut world, mut area_gpu) = load_area_state(
+        &source,
+        &mut renderer,
+        &mut gpu,
+        opts,
+        &opts.area,
+        None,
+        &mut skin_templates,
+        &mut clips,
+        &monster_stats,
+    )?;
+
+    eprintln!(
+        "World `{}`: {} tiles, {} walkable squares, {} props ({} animated), {} monsters, clips={}, font=`{}`, etc2_hw={}",
+        area_gpu.area_title,
+        world.nav.tiles.len(),
+        world.nav.walkable_count(),
+        area_gpu.props.len(),
+        area_gpu.npc_skins.len(),
+        world.monsters.len(),
+        clips.len(),
+        renderer.hud.font_name(),
+        gpu.caps().supports_etc2
+    );
+
+    let mut yaw = opts.yaw.unwrap_or(area_gpu.default_yaw);
+    let mut pitch = opts.pitch.unwrap_or(area_gpu.default_pitch);
+    let mut dist = if opts.dist > 0.0 {
+        opts.dist
+    } else {
+        area_gpu.default_dist
+    };
+    let mut show_telemetry = !opts.no_hud;
+    let mut win_w = opts.width;
+    let mut win_h = opts.height;
+
+    let mut mm_rgba = vec![0u8; MINIMAP_SIZE * MINIMAP_SIZE * 4];
+    let mut last_mm_tick: u32 = u32::MAX;
+    let archetypes: Vec<PackedMonsterArchetype> = match &source {
+        WorldSource::Pack(pack) => pack.world.monsters().to_vec(),
+        WorldSource::Casc(_) => Vec::new(),
+    };
+
+    // Optional deterministic combat bot steps before taking an action screenshot.
+    if opts.sim_ticks > 0 {
+        for tick in 0..opts.sim_ticks {
+            let inp = if let Some(ti) = world.nearest_alive_monster(world.hero.pos, 300.0) {
+                let mp = world.monsters[ti].pos;
+                let dx = mp[0] - world.hero.pos[0];
+                let dy = mp[1] - world.hero.pos[1];
+                let d = (dx * dx + dy * dy).sqrt();
+                CombatInput {
+                    move_x: dx,
+                    move_y: dy,
+                    cleave_pressed: d <= HERO_CLEAVE_RANGE && tick % 4 == 0,
+                    cleave_held: d <= HERO_CLEAVE_RANGE,
+                    whirlwind_held: d <= HERO_WW_RANGE
+                        && tick > opts.sim_ticks.saturating_sub(18)
+                        && world.hero.fury >= HERO_WW_MIN_FURY,
+                    dash_pressed: tick == 4 && d > 18.0,
+                    potion_pressed: world.hero.hp < world.hero.max_hp * 0.6,
+                    dt: 1.0 / 30.0,
+                }
+            } else {
+                CombatInput {
+                    dt: 1.0 / 30.0,
+                    ..Default::default()
+                }
+            };
+            world.step(inp);
+        }
+        sync_monster_skins(
+            &mut gpu,
+            &world,
+            &archetypes,
+            &skin_templates,
+            &mut area_gpu.monster_skins,
+        );
+    }
+
+    let is_packed = matches!(source, WorldSource::Pack(_));
+
+    if let Some(out_ppm) = &opts.screenshot {
+        let crt = renderer.ensure_compose_rt(&mut gpu, opts.width, opts.height)?;
+        let stats = render_frame(
+            &mut renderer,
+            &mut gpu,
+            &world,
+            &mut area_gpu,
+            &archetypes,
+            &skin_templates,
+            &clips,
+            &weapon_apps,
+            hero_app_sno,
+            hero_weapon_sno,
+            &hero_anims,
+            hero_skin.as_mut(),
+            hero_static.as_ref(),
+            &mut mm_rgba,
+            &mut last_mm_tick,
+            yaw,
+            pitch,
+            dist,
+            rw,
+            rh,
+            opts.width,
+            opts.height,
+            60.0,
+            show_telemetry,
+            !opts.no_lightmap,
+            is_packed,
+            0.25,
+            0,
+            true,
+            Some(crt),
+        )?;
+        renderer.save_screenshot(&mut gpu, crt, opts.width, opts.height, out_ppm)?;
+        gpu.commit();
+        let etc2_note = if stats.etc2_vram_bytes > 0 && !stats.native_etc2 {
+            format!(
+                " (etc2={:.1} MiB)",
+                stats.etc2_vram_bytes as f64 / 1_048_576.0
+            )
+        } else {
+            String::new()
+        };
+        println!(
+            "Saved {out_ppm} ({}x{}, 3D {}x{}) | draws={} culled={} tris={} hud_verts={} textures={} vram={:.1} MiB{etc2_note} | monsters={} kills={} hp={:.0}/{:.0} pos=({:.1},{:.1},{:.1})",
+            opts.width,
+            opts.height,
+            rw,
+            rh,
+            stats.draws,
+            stats.culled,
+            stats.triangles,
+            renderer.hud.vertex_count(),
+            stats.textures_cached,
+            stats.vram_tex_bytes as f64 / 1_048_576.0,
+            world.alive_monsters(),
+            world.hero.kills,
+            world.hero.hp,
+            world.hero.max_hp,
+            world.hero.pos[0],
+            world.hero.pos[1],
+            world.hero.pos[2]
+        );
+        cleanup_gpu(
+            renderer,
+            &mut gpu,
+            area_gpu,
+            hero_skin,
+            hero_static,
+            skin_templates,
+            weapon_apps,
+        );
+        drop(gpu);
+        drop(win);
+        return Ok(());
+    }
+
+    let mut input = InputHost::new();
+    let start_time = Instant::now();
+    let mut last = start_time;
+    let mut fps_smooth = 60.0f32;
+    let mut keys = [false; 256];
+    let mut mouse_left = false;
+    let mut mouse_right = false;
+    let mut prev_select = false;
+    let mut prev_start = false;
+    let mut prev_a = false;
+    let mut prev_b = false;
+    let mut prev_y = false;
+    let mut frame_idx: u32 = 0;
+
+    'main_loop: loop {
+        let mut cleave_pressed = false;
+        let mut dash_pressed = false;
+        let mut potion_pressed = false;
+        let mut respawn_pressed = false;
+        let mut switch_area: Option<&str> = None;
+
+        while let Some(ev) = win.poll_event() {
+            match ev {
+                SdlEvent::Quit => break 'main_loop,
+                SdlEvent::WindowResized(w, h) => {
+                    if w > 0 && h > 0 {
+                        win_w = w as u32;
+                        win_h = h as u32;
+                        gpu.resize(win_w, win_h);
+                    }
+                }
+                SdlEvent::KeyDown { scancode, repeat } => {
+                    if scancode == SCANCODE_ESCAPE {
+                        break 'main_loop;
+                    }
+                    if !repeat {
+                        match scancode {
+                            SCANCODE_H => show_telemetry = !show_telemetry,
+                            SCANCODE_J => cleave_pressed = true,
+                            SCANCODE_SPACE | SCANCODE_L => dash_pressed = true,
+                            SCANCODE_F => potion_pressed = true,
+                            SCANCODE_R => respawn_pressed = true,
+                            SCANCODE_1 => switch_area = Some("tristram"),
+                            SCANCODE_2 => switch_area = Some("cathedral"),
+                            SCANCODE_3 => switch_area = Some("cain"),
+                            SCANCODE_4 => switch_area = Some("inn"),
+                            _ => {}
+                        }
+                    }
+                    if scancode < keys.len() {
+                        keys[scancode] = true;
+                    }
+                }
+                SdlEvent::KeyUp { scancode } => {
+                    if scancode < keys.len() {
+                        keys[scancode] = false;
+                    }
+                }
+                SdlEvent::MouseButtonDown { button, .. } => {
+                    if button == 1 {
+                        mouse_left = true;
+                        cleave_pressed = true;
+                    } else if button == 3 {
+                        mouse_right = true;
+                    }
+                }
+                SdlEvent::MouseButtonUp { button, .. } => {
+                    if button == 1 {
+                        mouse_left = false;
+                    } else if button == 3 {
+                        mouse_right = false;
+                    }
+                }
+                SdlEvent::MouseWheel { y, .. } => {
+                    dist = (dist * if y > 0 { 0.88 } else { 1.12 }).clamp(22.0, 180.0);
+                }
+                _ => {}
+            }
+        }
+
+        let now = Instant::now();
+        let now_sec = (now - start_time).as_secs_f64();
+        let dt = (now - last).as_secs_f32().clamp(0.001, 0.08);
+        last = now;
+        fps_smooth = fps_smooth * 0.9 + (1.0 / dt) * 0.1;
+
+        let inp = input.read(&win, now_sec);
+        let sel = inp.mapped.down(Button::Select);
+        let start_btn = inp.mapped.down(Button::Start);
+        if sel && start_btn {
+            break 'main_loop;
+        }
+        if sel && !prev_select {
+            show_telemetry = !show_telemetry;
+        }
+        if start_btn && !prev_start {
+            if !world.hero.is_alive()
+                || (!world.is_town && world.alive_monsters() == 0 && !monster_stats.is_empty())
+            {
+                respawn_pressed = true;
+            } else {
+                let cur = canonical_area(&world.area_id);
+                let idx = AREA_CYCLE.iter().position(|&a| a == cur).unwrap_or(0);
+                switch_area = Some(AREA_CYCLE[(idx + 1) % AREA_CYCLE.len()]);
+            }
+        }
+        let btn_a = inp.mapped.down(Button::A);
+        let btn_b = inp.mapped.down(Button::B);
+        let btn_x = inp.mapped.down(Button::X);
+        let btn_y = inp.mapped.down(Button::Y);
+        if btn_a && !prev_a {
+            cleave_pressed = true;
+        }
+        if btn_b && !prev_b {
+            dash_pressed = true;
+        }
+        if btn_y && !prev_y {
+            potion_pressed = true;
+        }
+        prev_select = sel;
+        prev_start = start_btn;
+        prev_a = btn_a;
+        prev_b = btn_b;
+        prev_y = btn_y;
+
+        if let Some(next_area) = switch_area {
+            if canonical_area(next_area) != canonical_area(&world.area_id) {
+                let keep_hero = world.hero.clone();
+                match load_area_state(
+                    &source,
+                    &mut renderer,
+                    &mut gpu,
+                    opts,
+                    next_area,
+                    Some(keep_hero),
+                    &mut skin_templates,
+                    &mut clips,
+                    &monster_stats,
+                ) {
+                    Ok((new_world, new_gpu)) => {
+                        area_gpu.destroy(&renderer, &mut gpu);
+                        world = new_world;
+                        area_gpu = new_gpu;
+                        yaw = opts.yaw.unwrap_or(area_gpu.default_yaw);
+                        pitch = opts.pitch.unwrap_or(area_gpu.default_pitch);
+                        dist = if opts.dist > 0.0 {
+                            opts.dist
+                        } else {
+                            area_gpu.default_dist
+                        };
+                        last_mm_tick = u32::MAX;
+                    }
+                    Err(e) => eprintln!("Area switch failed: {e}"),
+                }
+            }
+        }
+
+        if respawn_pressed {
+            if !world.hero.is_alive() {
+                world.hero.respawn(area_gpu.spawn);
+                if !world.is_town && !monster_stats.is_empty() && world.alive_monsters() == 0 {
+                    world.spawn_wave(&monster_stats, WAVE_MONSTER_COUNT);
+                }
+            } else if !world.is_town && !monster_stats.is_empty() {
+                world.spawn_wave(&monster_stats, WAVE_MONSTER_COUNT);
+            }
+        }
+
+        let mut sx = inp.mapped.sticks[0].0;
+        let mut sy = -inp.mapped.sticks[0].1;
+        if inp.mapped.down(Button::Left) || keys[SCANCODE_A] || keys[SCANCODE_LEFT] {
+            sx -= 1.0;
+        }
+        if inp.mapped.down(Button::Right) || keys[SCANCODE_D] || keys[SCANCODE_RIGHT] {
+            sx += 1.0;
+        }
+        if inp.mapped.down(Button::Up) || keys[SCANCODE_W] || keys[SCANCODE_UP] {
+            sy += 1.0;
+        }
+        if inp.mapped.down(Button::Down) || keys[SCANCODE_S] || keys[SCANCODE_DOWN] {
+            sy -= 1.0;
+        }
+
+        if inp.mapped.down(Button::L1) || keys[SCANCODE_Q] {
+            yaw -= 75.0 * dt;
+        }
+        if inp.mapped.down(Button::R1) || keys[SCANCODE_E] {
+            yaw += 75.0 * dt;
+        }
+        if inp.mapped.down(Button::R2) || keys[SCANCODE_EQUALS] {
+            dist = (dist * (1.0 - 0.9 * dt)).max(22.0);
+        }
+        if inp.mapped.down(Button::L2) || keys[SCANCODE_MINUS] {
+            dist = (dist * (1.0 + 0.9 * dt)).min(180.0);
+        }
+
+        let yr = yaw.to_radians();
+        let fwd = (-yr.cos(), -yr.sin());
+        let right = (-yr.sin(), yr.cos());
+        let wx = right.0 * sx + fwd.0 * sy;
+        let wy = right.1 * sx + fwd.1 * sy;
+
+        world.step(CombatInput {
+            move_x: wx,
+            move_y: wy,
+            cleave_pressed,
+            cleave_held: btn_a || keys[SCANCODE_J] || mouse_left,
+            whirlwind_held: btn_x || keys[SCANCODE_K] || mouse_right,
+            dash_pressed,
+            potion_pressed,
+            dt,
+        });
+
+        if is_packed {
+            sync_monster_skins(
+                &mut gpu,
+                &world,
+                &archetypes,
+                &skin_templates,
+                &mut area_gpu.monster_skins,
+            );
+        }
+
+        render_frame(
+            &mut renderer,
+            &mut gpu,
+            &world,
+            &mut area_gpu,
+            &archetypes,
+            &skin_templates,
+            &clips,
+            &weapon_apps,
+            hero_app_sno,
+            hero_weapon_sno,
+            &hero_anims,
+            hero_skin.as_mut(),
+            hero_static.as_ref(),
+            &mut mm_rgba,
+            &mut last_mm_tick,
+            yaw,
+            pitch,
+            dist,
+            rw,
+            rh,
+            win_w,
+            win_h,
+            fps_smooth,
+            show_telemetry,
+            !opts.no_lightmap,
+            is_packed,
+            now_sec,
+            frame_idx,
+            frame_idx == 0,
+            None,
+        )?;
+        gpu.commit();
+        win.swap();
+        frame_idx = frame_idx.wrapping_add(1);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    cleanup_gpu(
+        renderer,
+        &mut gpu,
+        area_gpu,
+        hero_skin,
+        hero_static,
+        skin_templates,
+        weapon_apps,
+    );
+    Ok(())
+}
+
+fn cleanup_gpu(
+    renderer: Renderer,
+    gpu: &mut GfxDevice,
+    area_gpu: LoadedAreaGpu,
+    hero_skin: Option<SkinInstance>,
+    hero_static: Option<GpuAppearance>,
+    skin_templates: HashMap<i32, SkinTemplate>,
+    weapon_apps: HashMap<i32, GpuAppearance>,
+) {
+    area_gpu.destroy(&renderer, gpu);
+    if let Some(inst) = hero_skin {
+        inst.destroy(gpu);
+    }
+    if let Some(ga) = hero_static {
+        renderer.destroy_appearance(gpu, ga);
+    }
+    for tmpl in skin_templates.into_values() {
+        tmpl.destroy(gpu);
+    }
+    for ga in weapon_apps.into_values() {
+        renderer.destroy_appearance(gpu, ga);
+    }
+    renderer.destroy(gpu);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_frame(
+    renderer: &mut Renderer,
+    gpu: &mut GfxDevice,
+    world: &CombatWorld,
+    area_gpu: &mut LoadedAreaGpu,
+    archetypes: &[PackedMonsterArchetype],
+    skin_templates: &HashMap<i32, SkinTemplate>,
+    clips: &HashMap<(i32, i32), PackedAnimClip>,
+    weapon_apps: &HashMap<i32, GpuAppearance>,
+    hero_app_sno: i32,
+    hero_weapon_sno: i32,
+    hero_anims: &[i32; ANIM_SLOT_COUNT],
+    mut hero_skin: Option<&mut SkinInstance>,
+    hero_static: Option<&GpuAppearance>,
+    mm_rgba: &mut [u8],
+    last_mm_tick: &mut u32,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    dist: f32,
+    rw: u32,
+    rh: u32,
+    sw: u32,
+    sh: u32,
+    fps: f32,
+    show_telemetry: bool,
+    use_lightmap: bool,
+    is_packed: bool,
+    now_sec: f64,
+    frame_idx: u32,
+    force_skin: bool,
+    compose_target: Option<RenderTargetId>,
+) -> Result<FrameStats, String> {
+    let target = [
+        world.hero.pos[0],
+        world.hero.pos[1],
+        world.hero.pos[2] + 3.2,
+    ];
+    let frame = make_frame(
+        target,
+        yaw_deg,
+        pitch_deg,
+        dist,
+        rw as f32 / rh as f32,
+        true,
+        320.0,
+    );
+    let cull_r = dist * 1.45 + 20.0;
+    let cull = CullSphere {
+        center: target,
+        radius: cull_r,
+    };
+
+    // Evaluate CPU skinning (hero updates every frame / 30 Hz; NPCs & monsters staggered at 30 Hz).
+    if let (Some(hs), Some(tmpl)) = (hero_skin.as_deref_mut(), skin_templates.get(&hero_app_sno)) {
+        if let Some(clip) = pick_clip(clips, hero_app_sno, hero_anims, world.hero.state) {
+            let ct = world.hero.state_time * world.hero.state.playback_speed()
+                + if world.hero.state == AnimState::Idle {
+                    0.35
+                } else {
+                    0.0
+                };
+            hs.update_staggered(
+                gpu,
+                tmpl,
+                clip,
+                ct,
+                world.hero.state.is_looping(),
+                now_sec,
+                frame_idx,
+                force_skin || world.hero.state != AnimState::Idle,
+            );
+        }
+    }
+
+    let c2 = cull_r * cull_r;
+    for (pi, inst) in area_gpu.npc_skins.iter_mut() {
+        let p = &area_gpu.props[*pi];
+        let dx = p.pos[0] - target[0];
+        let dy = p.pos[1] - target[1];
+        if !force_skin && dx * dx + dy * dy > c2 {
+            continue;
+        }
+        if let (Some(tmpl), Some(clip)) = (
+            skin_templates.get(&p.app_sno),
+            clips.get(&(p.app_sno, p.idle_anim_sno)),
+        ) {
+            inst.update_staggered(
+                gpu,
+                tmpl,
+                clip,
+                now_sec as f32 + p.phase_offset,
+                true,
+                now_sec,
+                frame_idx,
+                force_skin,
+            );
+        }
+    }
+
+    for m in &world.monsters {
+        let dx = m.pos[0] - target[0];
+        let dy = m.pos[1] - target[1];
+        if !force_skin && dx * dx + dy * dy > c2 {
+            continue;
+        }
+        let Some(arch) = archetypes.get(m.kind_idx) else {
+            continue;
+        };
+        if let (Some(inst), Some(tmpl)) = (
+            area_gpu.monster_skins.get_mut(&m.id),
+            skin_templates.get(&arch.app_sno),
+        ) {
+            if let Some(clip) = pick_clip(clips, arch.app_sno, &arch.anims, m.state) {
+                let speed = if m.state == AnimState::Attack1 || m.state == AnimState::Attack2 {
+                    1.15
+                } else {
+                    1.0
+                };
+                inst.update_staggered(
+                    gpu,
+                    tmpl,
+                    clip,
+                    m.state_time * speed,
+                    m.state.is_looping(),
+                    now_sec,
+                    frame_idx,
+                    force_skin,
+                );
+            }
+        }
+    }
+
+    // Build draw calls
+    let mut draws = Vec::with_capacity(
+        area_gpu.tile_apps.len() + area_gpu.props.len() + world.monsters.len() * 2 + 2,
+    );
+    let mut shadows = Vec::with_capacity(area_gpu.props.len() / 2 + world.monsters.len() + 1);
+    let mut fx_rings: Vec<([f32; 3], f32, [f32; 4])> = Vec::with_capacity(world.rings.len() + 4);
+
+    if let Some(wp) = area_gpu.waypoint_pos {
+        let pulse = (now_sec as f32 * 2.2).sin() * 0.5 + 0.5;
+        fx_rings.push((
+            wp,
+            5.2 + pulse * 0.7,
+            [0.30, 0.78, 1.0, 0.42 + pulse * 0.22],
+        ));
+    }
+
+    for (ga, mat) in &area_gpu.tile_apps {
+        draws.push(DrawCall {
+            appearance: ga,
+            model: *mat,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            use_lightmap,
+            lm_gain: 1.2,
+        });
+    }
+
+    for (pi, p) in area_gpu.props.iter().enumerate() {
+        if let Some(inst) = area_gpu.npc_skins.get(&pi) {
+            draws.push(DrawCall {
+                appearance: &inst.appearance,
+                model: p.model,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                use_lightmap: false,
+                lm_gain: 1.0,
+            });
+            if p.has_shadow {
+                shadows.push((p.pos, 2.2));
+            }
+        } else if let Some(ga) = area_gpu.prop_apps.get(&p.app_sno) {
+            draws.push(DrawCall {
+                appearance: ga,
+                model: p.model,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                use_lightmap: false,
+                lm_gain: 1.0,
+            });
+            if p.has_shadow {
+                shadows.push((p.pos, 2.2));
+            }
+        }
+    }
+
+    for m in &world.monsters {
+        let Some(arch) = archetypes.get(m.kind_idx) else {
+            continue;
+        };
+        let model = from_quat_pos_scale(rotation_z(m.yaw), m.pos, m.scale());
+        let tint = if m.hit_flash > 0.0 {
+            [2.6, 2.2, 2.0, 1.0]
+        } else if !m.is_alive() {
+            [0.62, 0.62, 0.68, 1.0]
+        } else if m.is_elite {
+            [1.30, 1.12, 0.62, 1.0]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
+        if let Some(inst) = area_gpu.monster_skins.get(&m.id) {
+            draws.push(DrawCall {
+                appearance: &inst.appearance,
+                model,
+                tint,
+                use_lightmap: false,
+                lm_gain: 1.0,
+            });
+            if arch.weapon_app_sno > 0 {
+                if let (Some(wlocal), Some(wgpu)) = (
+                    inst.right_weapon_local,
+                    weapon_apps.get(&arch.weapon_app_sno),
+                ) {
+                    draws.push(DrawCall {
+                        appearance: wgpu,
+                        model: mul_mat4(model, wlocal),
+                        tint,
+                        use_lightmap: false,
+                        lm_gain: 1.0,
+                    });
+                }
+            }
+            if m.is_alive() {
+                shadows.push((m.pos, 2.1 * m.scale()));
+                if m.is_elite {
+                    let pulse = (now_sec as f32 * 3.0).sin() * 0.5 + 0.5;
+                    fx_rings.push((
+                        m.pos,
+                        3.6 + pulse * 0.4,
+                        [1.0, 0.78, 0.22, 0.45 + pulse * 0.18],
+                    ));
+                }
+            }
+        }
+    }
+
+    let hero_model = from_quat_pos_scale(rotation_z(world.hero.yaw), world.hero.pos, 1.0);
+    let hero_tint = if world.hero.hit_flash > 0.0 {
+        [2.6, 1.1, 1.0, 1.0]
+    } else if !world.hero.is_alive() {
+        [0.6, 0.55, 0.55, 1.0]
+    } else {
+        [1.0, 1.0, 1.0, 1.0]
+    };
+    if let Some(hs) = hero_skin.as_deref() {
+        draws.push(DrawCall {
+            appearance: &hs.appearance,
+            model: hero_model,
+            tint: hero_tint,
+            use_lightmap: false,
+            lm_gain: 1.0,
+        });
+        if hero_weapon_sno > 0 {
+            if let (Some(wlocal), Some(wgpu)) =
+                (hs.right_weapon_local, weapon_apps.get(&hero_weapon_sno))
+            {
+                draws.push(DrawCall {
+                    appearance: wgpu,
+                    model: mul_mat4(hero_model, wlocal),
+                    tint: hero_tint,
+                    use_lightmap: false,
+                    lm_gain: 1.0,
+                });
+            }
+        }
+    } else if let Some(hstat) = hero_static {
+        draws.push(DrawCall {
+            appearance: hstat,
+            model: hero_model,
+            tint: hero_tint,
+            use_lightmap: false,
+            lm_gain: 1.0,
+        });
+    }
+    shadows.push((world.hero.pos, 2.4));
+
+    for r in &world.rings {
+        let t = (r.age / r.max_age.max(1e-4)).clamp(0.0, 1.0);
+        let rad = r.start_r + (r.end_r - r.start_r) * t;
+        let alpha = r.color[3] * (1.0 - t);
+        fx_rings.push((r.pos, rad, [r.color[0], r.color[1], r.color[2], alpha]));
+    }
+
+    let (rt, stats) = renderer.render_to_offscreen_fx(
+        gpu,
+        rw,
+        rh,
+        area_gpu.clear_rgba,
+        &frame,
+        &draws,
+        &shadows,
+        &fx_rings,
+        Some(cull),
+    )?;
+
+    // Update minimap at ~10 Hz (so moving red monster dots stay crisp without per-frame upload).
+    let mm_tick = (now_sec * 10.0) as u32;
+    if force_skin || *last_mm_tick != mm_tick {
+        *last_mm_tick = mm_tick;
+        update_minimap(renderer, gpu, world, area_gpu, yaw_deg, mm_rgba);
+    }
+
+    build_hud(
+        renderer,
+        world,
+        &area_gpu.area_title,
+        archetypes,
+        &frame.view_proj,
+        sw,
+        sh,
+        fps,
+        stats,
+        show_telemetry,
+        is_packed,
+    );
+    renderer.compose(gpu, rt, compose_target, sw, sh, true);
+    Ok(stats)
+}
+
+fn update_minimap(
+    renderer: &mut Renderer,
+    gpu: &mut GfxDevice,
+    world: &CombatWorld,
+    area_gpu: &LoadedAreaGpu,
+    yaw_deg: f32,
+    buf: &mut [u8],
+) {
+    let yr = yaw_deg.to_radians();
+    let fwd = (-yr.cos(), -yr.sin());
+    let right = (-yr.sin(), yr.cos());
+    let half = (MINIMAP_SIZE / 2) as f32;
+    let step = NAV_CELL_SIZE * 1.45;
+    let hpos = world.hero.pos;
+
+    for py in 0..MINIMAP_SIZE {
+        let dy = (half - py as f32) * step;
+        for px in 0..MINIMAP_SIZE {
+            let dx = (px as f32 - half) * step;
+            let wx = hpos[0] + right.0 * dx + fwd.0 * dy;
+            let wy = hpos[1] + right.1 * dx + fwd.1 * dy;
+            let i = (py * MINIMAP_SIZE + px) * 4;
+            if let Some(sq) = world.nav.sample(wx, wy) {
+                if sq.is_walkable() {
+                    buf[i..i + 4].copy_from_slice(&[126, 110, 86, 185]);
+                } else {
+                    buf[i..i + 4].copy_from_slice(&[24, 26, 32, 150]);
+                }
+            } else {
+                buf[i..i + 4].copy_from_slice(&[10, 12, 16, 110]);
+            }
+        }
+    }
+
+    let mut plot = |wx: f32, wy: f32, r: i32, col: [u8; 4]| {
+        let rx = wx - hpos[0];
+        let ry = wy - hpos[1];
+        let px = (half + (rx * right.0 + ry * right.1) / step).round() as i32;
+        let py = (half - (rx * fwd.0 + ry * fwd.1) / step).round() as i32;
+        for oy in -r..=r {
+            for ox in -r..=r {
+                let x = px + ox;
+                let y = py + oy;
+                if x >= 0 && y >= 0 && (x as usize) < MINIMAP_SIZE && (y as usize) < MINIMAP_SIZE {
+                    let i = (y as usize * MINIMAP_SIZE + x as usize) * 4;
+                    buf[i..i + 4].copy_from_slice(&col);
+                }
+            }
+        }
+    };
+
+    for &pi in area_gpu.npc_skins.keys() {
+        let p = area_gpu.props[pi].pos;
+        plot(p[0], p[1], 1, [90, 210, 240, 235]);
+    }
+    for m in &world.monsters {
+        if !m.is_alive() {
+            continue;
+        }
+        if m.is_elite {
+            plot(m.pos[0], m.pos[1], 1, [255, 200, 52, 255]);
+        } else {
+            plot(m.pos[0], m.pos[1], 1, [235, 58, 52, 255]);
+        }
+    }
+    plot(hpos[0], hpos[1], 1, [255, 238, 120, 255]);
+    renderer.hud.update_minimap(gpu, buf);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_hud(
+    renderer: &mut Renderer,
+    world: &CombatWorld,
+    area_title: &str,
+    archetypes: &[PackedMonsterArchetype],
+    vp: &Mat4,
+    sw: u32,
+    sh: u32,
+    fps: f32,
+    stats: FrameStats,
+    show_telemetry: bool,
+    is_packed: bool,
+) {
+    let hud = &mut renderer.hud;
+    hud.begin();
+    let scale: f32 = if sh <= 480 { 0.95 } else { 1.25 };
+    let pad = (9.0 * scale).round();
+    let lh = hud.text_height(scale);
+    let swf = sw as f32;
+    let shf = sh as f32;
+
+    // 1. World-space mini monster HP bars (damaged monsters & elites)
+    let top_bar_guard = pad + 42.0 * scale;
+    for m in &world.monsters {
+        if !m.is_alive() {
+            continue;
+        }
+        if world.target_monster_id == Some(m.id) && !m.is_elite {
+            continue;
+        }
+        if !m.is_elite && m.hp >= m.max_hp - 0.5 {
+            continue;
+        }
+        let head = [m.pos[0], m.pos[1], m.pos[2] + 9.2 * m.scale()];
+        if let Some([sx, sy]) = project_to_screen(vp, head, sw, sh) {
+            if sx < -40.0 || sx > swf + 40.0 || sy < top_bar_guard || sy > shf - 70.0 * scale {
+                continue;
+            }
+            let bw = (if m.is_elite { 48.0 } else { 36.0 }) * scale;
+            let bh = (5.0 * scale).round().max(4.0);
+            let bx = sx - bw * 0.5;
+            let by = sy - bh;
+            let frac = (m.hp / m.max_hp.max(1.0)).clamp(0.0, 1.0);
+            hud.rect(bx - 1.0, by - 1.0, bw + 2.0, bh + 2.0, [10, 10, 12, 200]);
+            let col = if m.is_elite {
+                [235, 165, 36, 240]
+            } else {
+                [205, 38, 38, 240]
+            };
+            hud.rect(bx, by, bw * frac, bh, col);
+        }
+    }
+
+    // 2. Floating damage / heal / level-up numbers
+    for p in &world.popups {
+        if let Some([sx, sy]) = project_to_screen(vp, p.pos, sw, sh) {
+            let t = (p.age / p.max_age.max(1e-4)).clamp(0.0, 1.0);
+            let alpha = ((1.0 - t * t) * 255.0).clamp(0.0, 255.0) as u8;
+            let (text, pscale, col) = match p.kind {
+                PopupKind::Normal => (format!("{}", p.value), scale * 1.0, [248, 242, 224, alpha]),
+                PopupKind::Crit => (format!("{}!", p.value), scale * 1.32, [255, 208, 48, alpha]),
+                PopupKind::HeroHit => (format!("-{}", p.value), scale * 1.05, [255, 72, 68, alpha]),
+                PopupKind::Heal => (format!("+{}", p.value), scale * 1.15, [86, 238, 118, alpha]),
+                PopupKind::LevelUp => (
+                    format!("升级 Lv.{}!", p.value),
+                    scale * 1.45,
+                    [255, 232, 92, alpha],
+                ),
+            };
+            let tw = hud.measure_text(&text, pscale);
+            hud.text(
+                sx - tw * 0.5 + 1.0,
+                sy + 1.0,
+                pscale,
+                &text,
+                [8, 8, 10, alpha],
+            );
+            hud.text(sx - tw * 0.5, sy, pscale, &text, col);
+        }
+    }
+
+    // 3. Top-left telemetry & hero progress pill
+    if show_telemetry {
+        let line1 = if world.is_town {
+            format!("Lv.{} | 击杀 {}", world.hero.level, world.hero.kills)
+        } else {
+            format!(
+                "Lv.{} | 第{}波 | 剩余 {} | 击杀 {}",
+                world.hero.level,
+                world.wave,
+                world.alive_monsters(),
+                world.hero.kills
+            )
+        };
+        let vram_mb = stats.vram_tex_bytes as f64 / 1_048_576.0;
+        let line2 = if stats.etc2_vram_bytes > 0 && !stats.native_etc2 {
+            format!(
+                "FPS {:3.0} | D {} | {}k | ETC2 {:.0}M",
+                fps,
+                stats.draws,
+                stats.triangles / 1000,
+                stats.etc2_vram_bytes as f64 / 1_048_576.0
+            )
+        } else {
+            format!(
+                "FPS {:3.0} | D {} | {}k | {:.0}M",
+                fps,
+                stats.draws,
+                stats.triangles / 1000,
+                vram_mb
+            )
+        };
+        let lw = hud
+            .measure_text(&line1, scale * 0.92)
+            .max(hud.measure_text(&line2, scale * 0.84))
+            + pad * 1.8;
+        let bh = lh * 1.9 + pad * 1.1;
+        hud.rect(pad, pad, lw, bh, [12, 14, 18, 175]);
+        hud.rect_outline(pad, pad, lw, bh, 1.0, [145, 118, 72, 195]);
+        hud.text(
+            pad * 1.7,
+            pad * 1.4,
+            scale * 0.92,
+            &line1,
+            [242, 224, 176, 255],
+        );
+        hud.text(
+            pad * 1.7,
+            pad * 1.4 + lh * 0.95,
+            scale * 0.84,
+            &line2,
+            [185, 180, 166, 235],
+        );
+    }
+
+    // 4. Top-center target HP bar OR area banner
+    let target_m = world
+        .target_monster_id
+        .and_then(|id| world.monsters.iter().find(|m| m.id == id && m.is_alive()));
+    if !world.hero.is_alive() {
+        draw_banner(
+            hud,
+            swf,
+            pad,
+            scale,
+            "你已阵亡 — 按 R / Start 复活",
+            [255, 110, 100, 255],
+            [185, 42, 42, 225],
+        );
+    } else if let Some(m) = target_m {
+        let base_name = archetypes
+            .get(m.kind_idx)
+            .map(|a| a.name.as_str())
+            .unwrap_or("敌人");
+        let title = if m.is_elite {
+            format!("精英 · {base_name}")
+        } else {
+            base_name.to_string()
+        };
+        let bw = (190.0 * scale).min(swf * 0.36);
+        let bh = (11.0 * scale).round();
+        let bx = (swf - bw) * 0.5;
+        let by = pad + lh * 0.95 + 3.0;
+        let tw = hud.measure_text(&title, scale * 0.92);
+        hud.rect(
+            bx - 6.0,
+            pad,
+            bw + 12.0,
+            lh * 0.95 + bh + 9.0,
+            [12, 12, 16, 185],
+        );
+        hud.rect_outline(
+            bx - 6.0,
+            pad,
+            bw + 12.0,
+            lh * 0.95 + bh + 9.0,
+            1.0,
+            if m.is_elite {
+                [235, 185, 64, 230]
+            } else {
+                [145, 118, 72, 200]
+            },
+        );
+        hud.text(
+            (swf - tw) * 0.5,
+            pad + 2.0,
+            scale * 0.92,
+            &title,
+            if m.is_elite {
+                [255, 218, 96, 255]
+            } else {
+                [242, 228, 210, 255]
+            },
+        );
+        hud.rect(bx, by, bw, bh, [32, 14, 16, 220]);
+        let frac = (m.hp / m.max_hp.max(1.0)).clamp(0.0, 1.0);
+        hud.rect(
+            bx,
+            by,
+            bw * frac,
+            bh,
+            if m.is_elite {
+                [224, 148, 28, 245]
+            } else {
+                [196, 32, 34, 245]
+            },
+        );
+        let hp_txt = format!("{:.0}/{:.0}", m.hp, m.max_hp);
+        let hw = hud.measure_text(&hp_txt, scale * 0.72);
+        hud.text(
+            (swf - hw) * 0.5,
+            by,
+            scale * 0.72,
+            &hp_txt,
+            [252, 246, 240, 245],
+        );
+    } else if !world.is_town && world.alive_monsters() == 0 && !archetypes.is_empty() {
+        let msg = format!("第 {} 波已清空！按 R / Start 下一波 · 1 回城", world.wave);
+        draw_banner(
+            hud,
+            swf,
+            pad,
+            scale,
+            &msg,
+            [255, 224, 118, 255],
+            [198, 158, 68, 225],
+        );
+    } else if world.area_id == "tristram" && is_packed {
+        draw_banner(
+            hud,
+            swf,
+            pad,
+            scale,
+            "按 2 / Start 前往李奥瑞克的密道战斗",
+            [185, 228, 252, 245],
+            [92, 148, 185, 195],
+        );
+    }
+
+    // 5. Top-right area title + minimap
+    let mm_px = (90.0 * scale).round();
+    let tw = hud.measure_text(area_title, scale * 1.05);
+    let rw_box = (mm_px + pad).max(tw + pad * 1.5);
+    let rx = swf - pad - rw_box;
+    let title_h = lh * 1.2 + pad * 0.65;
+    let mm_x = rx + (rw_box - mm_px) * 0.5;
+    let mm_y = pad + title_h;
+    hud.rect(
+        rx,
+        pad,
+        rw_box,
+        title_h + mm_px + pad * 0.55,
+        [12, 14, 18, 180],
+    );
+    hud.rect_outline(
+        rx,
+        pad,
+        rw_box,
+        title_h + mm_px + pad * 0.55,
+        1.0,
+        [145, 118, 72, 200],
+    );
+    hud.rect_outline(
+        mm_x - 1.0,
+        mm_y - 1.0,
+        mm_px + 2.0,
+        mm_px + 2.0,
+        1.0,
+        [92, 78, 52, 175],
+    );
+    hud.text(
+        rx + (rw_box - tw) * 0.5,
+        pad + pad * 0.35,
+        scale * 1.05,
+        area_title,
+        [244, 208, 128, 255],
+    );
+    hud.place_minimap(mm_x, mm_y, mm_px, mm_px);
+
+    // 6. Bottom-center Diablo-style HP globe + 4-skill bar + Fury globe
+    let globe_r = (30.0 * scale).round();
+    let slot_w = (46.0 * scale).round();
+    let slot_h = (38.0 * scale).round();
+    let slot_gap = (6.0 * scale).round();
+    let bar_w = slot_w * 4.0 + slot_gap * 3.0 + pad * 1.4;
+    let bar_h = slot_h + (14.0 * scale).round();
+    let bottom_margin = if show_telemetry {
+        pad + lh * 0.85 + 6.0
+    } else {
+        pad
+    };
+    let bar_x = (swf - bar_w) * 0.5;
+    let bar_y = shf - bottom_margin - bar_h;
+    let globe_cy = bar_y + bar_h - globe_r + 2.0;
+
+    // Center skill panel & XP strip
+    hud.rect(bar_x, bar_y, bar_w, bar_h, [14, 13, 16, 205]);
+    hud.rect_outline(bar_x, bar_y, bar_w, bar_h, 1.0, [152, 122, 72, 215]);
+    let xp_y = bar_y + bar_h - (6.0 * scale).round();
+    let xp_h = (4.0 * scale).round().max(3.0);
+    let xp_w = bar_w - pad;
+    let xp_frac = (world.hero.xp as f32 / world.hero.xp_next.max(1) as f32).clamp(0.0, 1.0);
+    hud.rect(bar_x + pad * 0.5, xp_y, xp_w, xp_h, [28, 24, 34, 220]);
+    hud.rect(
+        bar_x + pad * 0.5,
+        xp_y,
+        xp_w * xp_frac,
+        xp_h,
+        [198, 152, 58, 240],
+    );
+
+    let skills: [(&str, &str, bool, f32, [u8; 4]); 4] = [
+        ("A/J", "顺劈", true, 0.0, [168, 72, 34, 210]),
+        (
+            "X/K",
+            "旋风",
+            world.hero.fury >= HERO_WW_MIN_FURY || world.hero.state == AnimState::Whirlwind,
+            0.0,
+            [188, 108, 24, 215],
+        ),
+        (
+            "B/Spc",
+            "冲锋",
+            world.hero.dash_cd <= 0.0,
+            world.hero.dash_cd,
+            [156, 132, 42, 210],
+        ),
+        (
+            "Y/F",
+            "血瓶",
+            world.hero.potion_cd <= 0.0,
+            world.hero.potion_cd,
+            [168, 30, 38, 215],
+        ),
+    ];
+    let sx0 = bar_x + pad * 0.7;
+    let sy0 = bar_y + (5.0 * scale).round();
+    for (i, (bind, label, ready, cd, tint)) in skills.iter().enumerate() {
+        let x = sx0 + i as f32 * (slot_w + slot_gap);
+        let bg = if *ready { *tint } else { [36, 36, 40, 200] };
+        hud.rect(x, sy0, slot_w, slot_h, bg);
+        hud.rect_outline(
+            x,
+            sy0,
+            slot_w,
+            slot_h,
+            1.0,
+            if *ready {
+                [215, 178, 102, 230]
+            } else {
+                [88, 84, 78, 190]
+            },
+        );
+        let bw = hud.measure_text(bind, scale * 0.62);
+        hud.text(
+            x + (slot_w - bw) * 0.5,
+            sy0 + 2.0,
+            scale * 0.62,
+            bind,
+            [236, 224, 196, 225],
+        );
+        let sub = if *cd > 0.05 {
+            format!("{:.1}s", cd)
+        } else {
+            (*label).to_string()
+        };
+        let lw_s = hud.measure_text(&sub, scale * 0.85);
+        hud.text(
+            x + (slot_w - lw_s) * 0.5,
+            sy0 + slot_h * 0.44,
+            scale * 0.85,
+            &sub,
+            if *ready {
+                [255, 246, 228, 255]
+            } else {
+                [168, 168, 172, 220]
+            },
+        );
+    }
+
+    // Left red HP globe
+    let hp_cx = bar_x - globe_r - pad * 0.6;
+    let hp_frac = (world.hero.hp / world.hero.max_hp.max(1.0)).clamp(0.0, 1.0);
+    hud.globe(
+        hp_cx,
+        globe_cy,
+        globe_r,
+        hp_frac,
+        [24, 10, 12, 230],
+        [128, 14, 18, 245],
+        [228, 42, 46, 245],
+        [168, 134, 78, 235],
+    );
+    let hp_str = format!("{:.0}", world.hero.hp);
+    let htw = hud.measure_text(&hp_str, scale * 0.88);
+    hud.text(
+        hp_cx - htw * 0.5,
+        globe_cy - lh * 0.45,
+        scale * 0.88,
+        &hp_str,
+        [255, 244, 240, 250],
+    );
+
+    // Right amber Fury globe
+    let fury_cx = bar_x + bar_w + globe_r + pad * 0.6;
+    let fury_frac = (world.hero.fury / world.hero.max_fury.max(1.0)).clamp(0.0, 1.0);
+    hud.globe(
+        fury_cx,
+        globe_cy,
+        globe_r,
+        fury_frac,
+        [24, 16, 10, 230],
+        [152, 62, 10, 245],
+        [248, 162, 34, 245],
+        [168, 134, 78, 235],
+    );
+    let f_str = format!("{:.0}", world.hero.fury);
+    let ftw = hud.measure_text(&f_str, scale * 0.88);
+    hud.text(
+        fury_cx - ftw * 0.5,
+        globe_cy - lh * 0.45,
+        scale * 0.88,
+        &f_str,
+        [255, 248, 232, 250],
+    );
+
+    // 7. Compact bottom hint strip
+    if show_telemetry {
+        let hint = if sw <= 660 {
+            "WASD/摇杆 移动  A/J顺劈 X/K旋风 B/Spc冲锋 Y/F血瓶  1-4/Start切图  R刷怪"
+        } else {
+            "WASD/摇杆 移动  A/J/左键 顺劈  X/K/右键 旋风斩  B/Space 冲锋  Y/F 血瓶  1-4/Start 切图  R 刷怪/复活  Q/E 转角"
+        };
+        let hw = hud.measure_text(hint, scale * 0.72) + pad * 1.4;
+        let hh = lh * 0.78 + 4.0;
+        let hx = ((swf - hw) * 0.5).max(4.0);
+        let hy = shf - hh - 3.0;
+        hud.rect(hx, hy, hw.min(swf - 8.0), hh, [10, 12, 16, 150]);
+        hud.text(
+            hx + pad * 0.7,
+            hy + 1.0,
+            scale * 0.72,
+            hint,
+            [196, 190, 174, 225],
+        );
+    }
+}
+
+fn draw_banner(
+    hud: &mut opend3_render::hud::HudRenderer,
+    swf: f32,
+    pad: f32,
+    scale: f32,
+    text: &str,
+    fg: [u8; 4],
+    border: [u8; 4],
+) {
+    let ts = scale * 0.90;
+    let tw = hud.measure_text(text, ts);
+    let th = hud.text_height(ts);
+    let bw = (tw + pad * 1.8).min(swf * 0.52);
+    let bx = (swf - bw) * 0.5;
+    hud.rect(bx, pad, bw, th + 8.0, [14, 14, 18, 195]);
+    hud.rect_outline(bx, pad, bw, th + 8.0, 1.0, border);
+    hud.text((swf - tw) * 0.5, pad + 3.0, ts, text, fg);
+}

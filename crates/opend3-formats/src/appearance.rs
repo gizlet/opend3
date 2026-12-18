@@ -42,10 +42,31 @@ pub struct MatTexSlot {
     pub uv_scale: [f32; 2],
 }
 
+/// Position-rotation-scale transform (`PRSTransform`, 32 bytes): quaternion `xyzw`, translation, uniform scale.
+#[derive(Clone, Copy, Debug)]
+pub struct PrsTransform {
+    pub q: [f32; 4],
+    pub p: [f32; 3],
+    pub s: f32,
+}
+
+impl Default for PrsTransform {
+    fn default() -> Self {
+        Self {
+            q: [0.0, 0.0, 0.0, 1.0],
+            p: [0.0, 0.0, 0.0],
+            s: 1.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Bone {
     pub name: String,
     pub parent: i32,
+    pub world_bind: PrsTransform,
+    pub inv_bind: PrsTransform,
+    pub local_bind: PrsTransform,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -180,11 +201,35 @@ impl Appearance {
         let bones_bytes = ser_bones.slice(buf)?;
         let mut bones = Vec::with_capacity(n_bones);
         if n_bones > 0 && bones_bytes.len() >= n_bones * BONE_STRIDE {
+            let read_prs = |off: usize| -> Result<PrsTransform> {
+                let s = read_f32(bones_bytes, off + 28)?;
+                Ok(PrsTransform {
+                    q: [
+                        read_f32(bones_bytes, off)?,
+                        read_f32(bones_bytes, off + 4)?,
+                        read_f32(bones_bytes, off + 8)?,
+                        read_f32(bones_bytes, off + 12)?,
+                    ],
+                    p: [
+                        read_f32(bones_bytes, off + 16)?,
+                        read_f32(bones_bytes, off + 20)?,
+                        read_f32(bones_bytes, off + 24)?,
+                    ],
+                    s: if s.is_finite() && s.abs() > 1e-6 {
+                        s
+                    } else {
+                        1.0
+                    },
+                })
+            };
             for i in 0..n_bones {
                 let p = i * BONE_STRIDE;
                 bones.push(Bone {
                     name: read_fixed_str(bones_bytes, p, 64)?,
                     parent: read_i32(bones_bytes, p + 64)?,
+                    world_bind: read_prs(p + 0x6C)?,
+                    inv_bind: read_prs(p + 0x8C)?,
+                    local_bind: read_prs(p + 0xAC)?,
                 });
             }
         }
@@ -393,12 +438,17 @@ impl Appearance {
         let ml = sub.mat_name.to_ascii_lowercase();
         if l.contains("decap")
             || l.contains("dismember")
+            || l.contains("splitshape")
             || l.contains("wrath_")
             || l.contains("collision")
             || l.contains("shadowproxy")
             || l.contains("onebatch_geoshape")
             || l.contains("skeleton_geoshape")
             || l.contains("skeletonshape_")
+            || l.contains("skeleton_mat")
+            || l.contains("naked_geoshape")
+            || l.contains("fx_emitter")
+            || l.contains("glow_emitter")
             || ml.contains("invis")
         {
             return false;

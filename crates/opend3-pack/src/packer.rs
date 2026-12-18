@@ -1,7 +1,7 @@
 //! End-to-end offline packing pipeline (`CASC` -> `.opend3/{pack.json,textures.od3tex,world.od3pak}`)
 //! and runtime pack handle (`PackRuntime`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,22 +10,27 @@ use std::time::Instant;
 use game_kit_pack::dds::DecodedTexture;
 use game_kit_pack::etc2::{encode_etc2_mipchain, EncodedEtc2Texture};
 use game_kit_pack::texpack::{write_texture_pack_with_spec, TexturePack};
+use opend3_formats::actor::Actor;
+use opend3_formats::anim::Anim;
 use opend3_formats::appearance::Appearance;
 use opend3_formats::casc::CascArchive;
 use opend3_formats::scene::Scene;
 use opend3_formats::texture::decode_texture_sno;
 use opend3_formats::SnoGroup;
 
+use crate::anim::bake_anim_clip;
 use crate::archive::{
-    write_world_pack, PackedArea, PackedProp, PackedTile, WorldPack, OD3TEX_SPEC, PACK_DIR_NAME,
-    PACK_FORMAT_VERSION, PACK_MANIFEST_FILE, PACK_TEXTURES_FILE, PACK_WORLD_FILE,
+    write_world_pack, PackedArea, PackedMonsterArchetype, PackedProp, PackedTile, WorldPack,
+    WorldPackInput, OD3TEX_SPEC, PACK_DIR_NAME, PACK_FORMAT_VERSION, PACK_MANIFEST_FILE,
+    PACK_TEXTURES_FILE, PACK_WORLD_FILE,
 };
 use crate::floor::bake_five_layer_floor;
 use crate::manifest::{find_pack_dir, PackManifest};
 use crate::mesh::{optimize_appearance, MeshOptParams, MeshOptStats, TextureQueue, TextureSource};
 use crate::preset::{
-    collect_scene_props, load_area_preset, resolve_area_title, resolve_hero_appearance_sno,
-    ALL_SUBSET_AREAS,
+    collect_scene_props, load_area_preset, resolve_actor_combat_anims, resolve_area_title,
+    resolve_hero_anims, resolve_hero_appearance_sno, resolve_monster_names, ALL_SUBSET_AREAS,
+    HERO_WEAPON_APP_SNO, MONSTER_DEFS,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,6 +210,7 @@ pub fn build_pack<P: AsRef<Path>>(
 
     // Map `app_sno -> (is_scene, single_tile)` so each appearance uses the right QEM & chunk preset.
     let mut needed_apps: BTreeMap<i32, (bool, bool)> = BTreeMap::new();
+    let mut needed_clips: BTreeSet<(i32, i32)> = BTreeSet::new();
     let mut areas = Vec::with_capacity(ALL_SUBSET_AREAS.len());
 
     for &area_id in ALL_SUBSET_AREAS {
@@ -236,12 +242,16 @@ pub fn build_pack<P: AsRef<Path>>(
         let mut props = Vec::with_capacity(placements.len());
         for p in placements {
             needed_apps.entry(p.app_sno).or_insert((false, false));
+            if p.idle_anim_sno > 0 {
+                needed_clips.insert((p.app_sno, p.idle_anim_sno));
+            }
             props.push(PackedProp {
                 app_sno: p.app_sno,
                 quat_xyzw: p.quat_xyzw,
                 pos: p.pos,
                 scale: p.scale,
                 has_shadow: p.has_shadow,
+                idle_anim_sno: p.idle_anim_sno,
             });
         }
         areas.push(PackedArea {
@@ -257,8 +267,75 @@ pub fn build_pack<P: AsRef<Path>>(
         });
     }
 
+    let mut aset_cache = HashMap::new();
     let hero_app_sno = resolve_hero_appearance_sno(&arc);
     needed_apps.entry(hero_app_sno).or_insert((false, false));
+    let hero_weapon_app_sno = if arc.read_sno(HERO_WEAPON_APP_SNO).is_ok() {
+        needed_apps
+            .entry(HERO_WEAPON_APP_SNO)
+            .or_insert((false, false));
+        HERO_WEAPON_APP_SNO
+    } else {
+        -1
+    };
+    let hero_anims = resolve_hero_anims(&arc, &mut aset_cache);
+    for a in hero_anims {
+        if a > 0 {
+            needed_clips.insert((hero_app_sno, a));
+        }
+    }
+
+    let monster_names = resolve_monster_names(&arc);
+    let mut monsters = Vec::new();
+    for def in MONSTER_DEFS {
+        let Some(actor_sno) = arc.find_sno(SnoGroup::Actor as i32, def.actor_name) else {
+            continue;
+        };
+        let Ok(raw_actor) = arc.read_sno(actor_sno) else {
+            continue;
+        };
+        let Ok(actor) = Actor::parse(&raw_actor) else {
+            continue;
+        };
+        if actor.appearance_sno <= 0 {
+            continue;
+        }
+        needed_apps
+            .entry(actor.appearance_sno)
+            .or_insert((false, false));
+        let weapon_app_sno = if def.weapon_app_sno > 0 && arc.read_sno(def.weapon_app_sno).is_ok() {
+            needed_apps
+                .entry(def.weapon_app_sno)
+                .or_insert((false, false));
+            def.weapon_app_sno
+        } else {
+            -1
+        };
+        let anims = resolve_actor_combat_anims(&arc, &mut aset_cache, actor.anim_set_sno);
+        for a in anims {
+            if a > 0 {
+                needed_clips.insert((actor.appearance_sno, a));
+            }
+        }
+        let display_name = monster_names
+            .get(&def.actor_name.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_else(|| def.fallback_name.to_string());
+        monsters.push(PackedMonsterArchetype {
+            id: def.id.to_string(),
+            name: display_name,
+            app_sno: actor.appearance_sno,
+            weapon_app_sno,
+            anims,
+            max_hp: def.max_hp,
+            damage: def.damage,
+            move_speed: def.move_speed,
+            radius: def.radius,
+            aggro_range: def.aggro_range,
+            attack_range: def.attack_range,
+            xp: def.xp,
+        });
+    }
 
     if opts.mode == PackMode::Full {
         let mut extra = 0usize;
@@ -300,6 +377,8 @@ pub fn build_pack<P: AsRef<Path>>(
     let mut tex_queue = TextureQueue::default();
     let mut mesh_stats = MeshOptStats::default();
     let mut packed_apps = Vec::with_capacity(needed_apps.len());
+    let animated_app_ids: BTreeSet<i32> = needed_clips.iter().map(|&(a, _)| a).collect();
+    let mut parsed_skel_apps: HashMap<i32, Appearance> = HashMap::new();
     for (idx, (&app_sno, &(is_scene, single_tile))) in needed_apps.iter().enumerate() {
         let Ok(raw) = arc.read_sno(app_sno) else {
             continue;
@@ -330,6 +409,9 @@ pub fn build_pack<P: AsRef<Path>>(
             &mut tex_queue,
             &mut mesh_stats,
         ));
+        if animated_app_ids.contains(&app_sno) {
+            parsed_skel_apps.insert(app_sno, app);
+        }
         if (idx + 1).is_multiple_of(200) {
             eprintln!(
                 "Pack: optimized {}/{} appearances...",
@@ -338,6 +420,33 @@ pub fn build_pack<P: AsRef<Path>>(
             );
         }
     }
+
+    let t_anim = Instant::now();
+    let mut anim_cache: HashMap<i32, Option<Anim>> = HashMap::new();
+    let mut packed_clips = Vec::with_capacity(needed_clips.len());
+    for (app_sno, anim_sno) in needed_clips {
+        let Some(app) = parsed_skel_apps.get(&app_sno) else {
+            continue;
+        };
+        let anim = anim_cache.entry(anim_sno).or_insert_with(|| {
+            arc.read_sno(anim_sno)
+                .ok()
+                .and_then(|b| Anim::parse(&b).ok())
+        });
+        if let Some(anim) = anim.as_ref() {
+            if let Some(clip) = bake_anim_clip(app, anim) {
+                packed_clips.push(clip);
+            }
+        }
+    }
+    drop(parsed_skel_apps);
+    drop(anim_cache);
+    eprintln!(
+        "Pack: baked {} animation clips ({} monster archetypes) in {:.2}s",
+        packed_clips.len(),
+        monsters.len(),
+        t_anim.elapsed().as_secs_f32()
+    );
     eprintln!(
         "Pack: optimized {} appearances in {:.2}s | batches {} -> {} | tris {} -> {} | {} textures queued",
         packed_apps.len(),
@@ -460,9 +569,15 @@ pub fn build_pack<P: AsRef<Path>>(
 
     let world_bytes = write_world_pack(
         pack_dir.join(PACK_WORLD_FILE),
-        &areas,
-        hero_app_sno,
-        &packed_apps,
+        &WorldPackInput {
+            areas: &areas,
+            hero_app_sno,
+            hero_weapon_app_sno,
+            hero_anims,
+            monsters: &monsters,
+            appearances: &packed_apps,
+            clips: &packed_clips,
+        },
     )
     .map_err(|e| format!("failed to write {PACK_WORLD_FILE}: {e}"))?;
 
@@ -480,6 +595,8 @@ pub fn build_pack<P: AsRef<Path>>(
         qem_ratio: opts.scene_qem_ratio,
         areas: areas.iter().map(|a| a.id.clone()).collect(),
         appearance_count: packed_apps.len(),
+        clip_count: packed_clips.len(),
+        monster_count: monsters.len(),
         texture_count: tex_count,
         baked_floor_count,
         tris_before: mesh_stats.tris_before,

@@ -1,5 +1,7 @@
 //! Headless, graphics-free authoritative simulation shared by offline solo play and `opend3-server`.
 
+pub mod combat;
+
 use opend3_formats::scene::{NavGridSquare, Scene};
 use opend3_formats::NAV_CELL_SIZE;
 

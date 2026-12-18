@@ -194,6 +194,58 @@ impl HudRenderer {
         self.rect(x + w - t, y + t, t, (h - 2.0 * t).max(0.0), color);
     }
 
+    /// Circular HP/Fury glass globe composed of horizontal quad slices (18 slices = ~37 quads).
+    #[allow(clippy::too_many_arguments)]
+    pub fn globe(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        fill: f32,
+        bg: [u8; 4],
+        fill_lo: [u8; 4],
+        fill_hi: [u8; 4],
+        rim: [u8; 4],
+    ) {
+        const SLICES: usize = 28;
+        let fill = fill.clamp(0.0, 1.0);
+        let r_out = radius + 2.0;
+        let step = (r_out * 2.0) / SLICES as f32;
+        let fill_y = cy + radius - fill * (radius * 2.0);
+        for i in 0..SLICES {
+            let y0 = cy - r_out + i as f32 * step;
+            let ym = y0 + step * 0.5 - cy;
+            let hw_out = (r_out * r_out - ym * ym).max(0.0).sqrt();
+            if hw_out > 0.5 {
+                self.rect(cx - hw_out, y0, hw_out * 2.0, step + 0.5, rim);
+            }
+            let hw_in = (radius * radius - ym * ym).max(0.0).sqrt();
+            if hw_in > 0.5 {
+                let col = if y0 + step * 0.5 >= fill_y && fill > 0.001 {
+                    let g = ((cy + radius - (y0 + step * 0.5)) / (radius * 2.0)).clamp(0.0, 1.0);
+                    [
+                        (fill_lo[0] as f32 + (fill_hi[0] as f32 - fill_lo[0] as f32) * g) as u8,
+                        (fill_lo[1] as f32 + (fill_hi[1] as f32 - fill_lo[1] as f32) * g) as u8,
+                        (fill_lo[2] as f32 + (fill_hi[2] as f32 - fill_lo[2] as f32) * g) as u8,
+                        245,
+                    ]
+                } else {
+                    bg
+                };
+                self.rect(cx - hw_in, y0, hw_in * 2.0, step + 0.5, col);
+            }
+        }
+        // Subtle specular sheen in upper-left quadrant
+        let sr = (radius * 0.24).max(3.0);
+        self.rect(
+            cx - radius * 0.42,
+            cy - radius * 0.48,
+            sr,
+            sr * 0.65,
+            [255, 255, 255, 68],
+        );
+    }
+
     pub fn text(&mut self, x: f32, y: f32, scale: f32, text: &str, color: [u8; 4]) {
         let mut pending = Vec::new();
         self.atlas
