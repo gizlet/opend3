@@ -25,6 +25,21 @@ pub mod tex_stage {
     pub const LIGHTMAP: i32 = 2;
     pub const ENV_MAP: i32 = 4;
     pub const SPECULAR: i32 = 5;
+    /// 5-layer terrain splat channels driven by `WORLD_MASK` (RGBA -> stages 11, 13, 15, 17).
+    pub const SPLAT_R: i32 = 11;
+    pub const SPLAT_G: i32 = 13;
+    pub const SPLAT_B: i32 = 15;
+    pub const SPLAT_A: i32 = 17;
+    pub const WORLD_MASK: i32 = 19;
+}
+
+/// Texture binding inside a `SubMaterial` (`MaterialTexture`, stride 160 bytes),
+/// including the diagonal `(scale_u, scale_v)` entries of its embedded 4x4 UV matrix.
+#[derive(Clone, Copy, Debug)]
+pub struct MatTexSlot {
+    pub stage: i32,
+    pub sno_id: i32,
+    pub uv_scale: [f32; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -58,12 +73,31 @@ pub struct SubObject {
     pub indices: Vec<u16>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
 pub enum AlphaMode {
-    Opaque,
-    AlphaTest,
-    AlphaBlend,
-    Additive,
+    Opaque = 0,
+    AlphaTest = 1,
+    AlphaBlend = 2,
+    Additive = 3,
+}
+
+impl AlphaMode {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Opaque),
+            1 => Some(Self::AlphaTest),
+            2 => Some(Self::AlphaBlend),
+            3 => Some(Self::Additive),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -75,9 +109,15 @@ pub struct SubMaterial {
     pub env_sno: Option<i32>,
     pub specular_sno: Option<i32>,
     pub textures: Vec<(i32, i32)>,
+    pub tex_slots: Vec<MatTexSlot>,
 }
 
 impl SubMaterial {
+    /// Return the first texture slot matching `stage`, including its UV scale.
+    pub fn slot(&self, stage: i32) -> Option<MatTexSlot> {
+        self.tex_slots.iter().copied().find(|s| s.stage == stage)
+    }
+
     pub fn classify_alpha(&self, shader_map_name: Option<&str>) -> AlphaMode {
         let Some(name) = shader_map_name else {
             return AlphaMode::Opaque;
@@ -175,6 +215,7 @@ impl Appearance {
                     let tex_bytes = ser_tex.slice(buf).unwrap_or(&[]);
                     let nt = tex_bytes.len() / MAT_TEX_STRIDE;
                     let mut textures = Vec::with_capacity(nt);
+                    let mut tex_slots = Vec::with_capacity(nt);
                     let mut diffuse_sno = None;
                     let mut lightmap_sno = None;
                     let mut env_sno = None;
@@ -183,8 +224,25 @@ impl Appearance {
                         let tp = ti * MAT_TEX_STRIDE;
                         let stage = read_i32(tex_bytes, tp)?;
                         let tsid = read_i32(tex_bytes, tp + 8)?;
+                        let raw_su = read_f32(tex_bytes, tp + 0x10)?;
+                        let raw_sv = read_f32(tex_bytes, tp + 0x24)?;
+                        let su = if raw_su.is_finite() && raw_su.abs() > 1e-6 {
+                            raw_su
+                        } else {
+                            1.0
+                        };
+                        let sv = if raw_sv.is_finite() && raw_sv.abs() > 1e-6 {
+                            raw_sv
+                        } else {
+                            1.0
+                        };
                         if tsid > 0 {
                             textures.push((stage, tsid));
+                            tex_slots.push(MatTexSlot {
+                                stage,
+                                sno_id: tsid,
+                                uv_scale: [su, sv],
+                            });
                             match stage {
                                 tex_stage::DIFFUSE if diffuse_sno.is_none() => {
                                     diffuse_sno = Some(tsid)
@@ -208,6 +266,7 @@ impl Appearance {
                         env_sno,
                         specular_sno,
                         textures,
+                        tex_slots,
                     });
                 }
                 materials.push(AppearanceMaterial { name, submaterials });

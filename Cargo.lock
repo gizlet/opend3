@@ -175,6 +175,7 @@ dependencies = [
  "game-kit-gfx",
  "game-kit-host",
  "opend3-formats",
+ "opend3-pack",
  "opend3-render",
  "opend3-sim",
 ]
@@ -196,6 +197,7 @@ name = "opend3-pack"
 version = "0.1.0"
 dependencies = [
  "game-kit-pack",
+ "opend3-formats",
 ]
 
 [[package]]
@@ -206,6 +208,7 @@ dependencies = [
  "game-kit-host",
  "game-kit-pack",
  "opend3-formats",
+ "opend3-pack",
 ]
 
 [[package]]
@@ -214,6 +217,7 @@ version = "0.1.0"
 dependencies = [
  "opend3-formats",
  "opend3-net",
+ "opend3-pack",
 ]
 
 [[package]]

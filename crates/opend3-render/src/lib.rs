@@ -16,13 +16,16 @@ use game_kit_gfx::{
     TextureDesc, TextureFormat, TextureId, TextureMip, VertexAttr, VertexBufferLayout,
     VertexFormat, VertexStep, Wrap,
 };
+use game_kit_pack::etc2::{decode_etc2_rgba, Etc2Format};
+use game_kit_pack::texpack::TexturePack;
 use game_kit_pack::Aabb;
 use opend3_formats::appearance::{AlphaMode, Appearance};
 use opend3_formats::casc::CascArchive;
 use opend3_formats::texture::decode_texture_sno;
+use opend3_pack::PackedAppearance;
 
 use crate::hud::HudRenderer;
-use crate::math::{mul_mat4, Mat4};
+use crate::math::{mul_mat4, transform_aabb, Frustum, Mat4};
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -109,6 +112,9 @@ pub struct FrameStats {
     pub triangles: usize,
     pub textures_cached: usize,
     pub vram_tex_bytes: usize,
+    /// Native compressed ETC2 byte size of loaded packed textures (actual VRAM on GLES 3.0 / ETC2 Vulkan).
+    pub etc2_vram_bytes: usize,
+    pub native_etc2: bool,
 }
 
 pub struct Renderer {
@@ -125,7 +131,10 @@ pub struct Renderer {
     shadow_ibo: BufferId,
     tex_cache: HashMap<(i32, u32), TextureId>,
     tex_failed: HashMap<(i32, u32), ()>,
+    packed_tex_cache: HashMap<(String, bool), TextureId>,
+    packed_tex_failed: HashMap<(String, bool), ()>,
     vram_tex_bytes: usize,
+    etc2_vram_bytes: usize,
     offscreen: Option<(RenderTargetId, u32, u32)>,
     compose_rt: Option<(RenderTargetId, u32, u32)>,
     pub hud: HudRenderer,
@@ -330,7 +339,10 @@ impl Renderer {
             shadow_ibo,
             tex_cache: HashMap::new(),
             tex_failed: HashMap::new(),
+            packed_tex_cache: HashMap::new(),
+            packed_tex_failed: HashMap::new(),
             vram_tex_bytes: 4 + SD * SD * 4,
+            etc2_vram_bytes: 0,
             offscreen: None,
             compose_rt: None,
             hud,
@@ -525,6 +537,176 @@ impl Renderer {
         })
     }
 
+    /// Load a mip-chained ETC2 texture from `textures.od3tex`, uploading compressed blocks
+    /// natively on GLES 3.0 / ETC2-capable Vulkan or decoding mip 0 to RGBA8 on desktop GL.
+    pub fn get_or_load_packed_texture(
+        &mut self,
+        gpu: &mut GfxDevice,
+        tex_pack: &TexturePack,
+        key: &str,
+        clamp: bool,
+    ) -> Option<TextureId> {
+        let cache_key = (key.to_string(), clamp);
+        if let Some(&id) = self.packed_tex_cache.get(&cache_key) {
+            return Some(id);
+        }
+        if self.packed_tex_failed.contains_key(&cache_key) {
+            return None;
+        }
+        let enc = match tex_pack.read_exact(key) {
+            Ok(t) => t,
+            Err(_) => {
+                self.packed_tex_failed.insert(cache_key, ());
+                return None;
+            }
+        };
+        let wrap = if clamp {
+            Wrap::ClampToEdge
+        } else {
+            Wrap::Repeat
+        };
+        let sampler = SamplerDesc {
+            min_filter: Filter::Linear,
+            mag_filter: Filter::Linear,
+            mip_filter: Some(Filter::Linear),
+            wrap_u: wrap,
+            wrap_v: wrap,
+        };
+        let tid = if gpu.caps().supports_etc2 {
+            let format = match enc.format {
+                Etc2Format::Rgb8 => TextureFormat::Etc2Rgb8,
+                Etc2Format::Rgba8Eac => TextureFormat::Etc2Rgba8,
+            };
+            let mut mips = Vec::with_capacity(enc.mip_count as usize);
+            for lvl in 0..enc.mip_count {
+                if let Some((mw, mh, data)) = enc.mip_slice(lvl) {
+                    mips.push(TextureMip {
+                        width: mw,
+                        height: mh,
+                        data,
+                    });
+                }
+            }
+            if mips.is_empty() {
+                self.packed_tex_failed.insert(cache_key, ());
+                return None;
+            }
+            let id = gpu
+                .create_texture(&TextureDesc {
+                    width: enc.width,
+                    height: enc.height,
+                    format,
+                    sampler,
+                    mips: &mips,
+                    generate_mipmaps: false,
+                    label: key,
+                })
+                .ok()?;
+            self.vram_tex_bytes += enc.data.len();
+            self.etc2_vram_bytes += enc.data.len();
+            id
+        } else {
+            let (w0, h0, m0) = enc.mip_slice(0)?;
+            let rgba = decode_etc2_rgba(m0, w0, h0, enc.format);
+            let id = gpu
+                .create_texture(&TextureDesc {
+                    width: w0,
+                    height: h0,
+                    format: TextureFormat::Rgba8,
+                    sampler,
+                    mips: &[TextureMip {
+                        width: w0,
+                        height: h0,
+                        data: &rgba,
+                    }],
+                    generate_mipmaps: true,
+                    label: key,
+                })
+                .ok()?;
+            let base = (w0 as usize) * (h0 as usize) * 4;
+            self.vram_tex_bytes += base + base / 3;
+            self.etc2_vram_bytes += enc.data.len();
+            id
+        };
+        self.packed_tex_cache.insert(cache_key, tid);
+        Some(tid)
+    }
+
+    /// Upload a pre-batched, QEM-decimated `PackedAppearance` using `textures.od3tex`.
+    pub fn upload_packed_appearance(
+        &mut self,
+        gpu: &mut GfxDevice,
+        tex_pack: &TexturePack,
+        app: &PackedAppearance,
+    ) -> Result<GpuAppearance, String> {
+        let mut submeshes = Vec::with_capacity(app.submeshes.len());
+        let mut total_vertices = 0usize;
+        let mut total_triangles = 0usize;
+
+        for sm in &app.submeshes {
+            if sm.indices.len() < 3 || sm.vertices.is_empty() {
+                continue;
+            }
+            let verts: Vec<MeshVertex> = sm
+                .vertices
+                .iter()
+                .map(|v| MeshVertex {
+                    pos: v.pos,
+                    normal: v.normal,
+                    uv0: v.uv0,
+                    uv1: v.uv1,
+                    color: [255, 255, 255, 255],
+                })
+                .collect();
+            let vbo = gpu.create_buffer(&BufferDesc {
+                kind: BufferKind::Vertex,
+                usage: BufferUsage::Immutable,
+                size: 0,
+                data: Some(slice_as_bytes(&verts)),
+                label: "packed_vbo",
+            })?;
+            let ibo = gpu.create_buffer(&BufferDesc {
+                kind: BufferKind::Index,
+                usage: BufferUsage::Immutable,
+                size: 0,
+                data: Some(slice_as_bytes(&sm.indices)),
+                label: "packed_ibo",
+            })?;
+            let diffuse = sm
+                .diffuse_key
+                .as_deref()
+                .and_then(|k| self.get_or_load_packed_texture(gpu, tex_pack, k, sm.clamp_diffuse))
+                .unwrap_or(self.white_tex);
+            let lightmap = sm
+                .lightmap_key
+                .as_deref()
+                .and_then(|k| self.get_or_load_packed_texture(gpu, tex_pack, k, true));
+
+            total_vertices += verts.len();
+            total_triangles += sm.indices.len() / 3;
+            submeshes.push(GpuSubMesh {
+                vbo,
+                ibo,
+                index_count: sm.indices.len() as u32,
+                vertex_count: verts.len() as u32,
+                diffuse,
+                lightmap,
+                alpha_mode: sm.alpha_mode,
+                bounds: sm.bounds,
+                mat_name: String::new(),
+                obj_name: String::new(),
+            });
+        }
+
+        Ok(GpuAppearance {
+            sno_id: app.sno_id,
+            submeshes,
+            bounds: app.bounds,
+            total_vertices,
+            total_triangles,
+        })
+    }
+
     pub fn destroy_appearance(&self, gpu: &mut GfxDevice, app: GpuAppearance) {
         for sm in app.submeshes {
             gpu.destroy_buffer(sm.vbo);
@@ -546,55 +728,45 @@ impl Renderer {
         cull: Option<CullSphere>,
     ) -> Result<(RenderTargetId, FrameStats), String> {
         let rt = self.ensure_offscreen(gpu, width, height)?;
+        let frustum = Frustum::from_view_proj_z01(&frame.view_proj);
         let mut stats = FrameStats {
-            textures_cached: self.tex_cache.len(),
+            textures_cached: self.tex_cache.len() + self.packed_tex_cache.len(),
             vram_tex_bytes: self.vram_tex_bytes,
+            etc2_vram_bytes: self.etc2_vram_bytes,
+            native_etc2: gpu.caps().supports_etc2,
             ..Default::default()
         };
 
         let mut pass = gpu.begin_pass(Some(rt), PassAction::clear(clear_rgba));
+        let mut frame_bound = false;
+        let mut active_pipe: Option<PipelineId> = None;
         for transparent_pass in [false, true] {
             for dc in draws {
-                let (obj_scale, tx, ty, tz) = model_scale_and_translation(&dc.model);
+                let (obj_min, obj_max) = transform_aabb(
+                    &dc.model,
+                    dc.appearance.bounds.min,
+                    dc.appearance.bounds.max,
+                );
+                if !frustum.intersects_aabb(obj_min, obj_max)
+                    || !cull_sphere_intersects_xy(cull, obj_min, obj_max)
+                {
+                    if !transparent_pass {
+                        stats.culled += dc.appearance.submeshes.len();
+                    }
+                    continue;
+                }
                 for sm in &dc.appearance.submeshes {
                     let is_trans =
                         matches!(sm.alpha_mode, AlphaMode::AlphaBlend | AlphaMode::Additive);
                     if is_trans != transparent_pass {
                         continue;
                     }
-                    if let Some(cs) = cull {
-                        let lc = [
-                            (sm.bounds.min[0] + sm.bounds.max[0]) * 0.5,
-                            (sm.bounds.min[1] + sm.bounds.max[1]) * 0.5,
-                            (sm.bounds.min[2] + sm.bounds.max[2]) * 0.5,
-                        ];
-                        let he = [
-                            (sm.bounds.max[0] - sm.bounds.min[0]) * 0.5,
-                            (sm.bounds.max[1] - sm.bounds.min[1]) * 0.5,
-                            (sm.bounds.max[2] - sm.bounds.min[2]) * 0.5,
-                        ];
-                        let r = (he[0] * he[0] + he[1] * he[1] + he[2] * he[2]).sqrt() * obj_scale;
-                        let wc = [
-                            dc.model[0][0] * lc[0]
-                                + dc.model[1][0] * lc[1]
-                                + dc.model[2][0] * lc[2]
-                                + tx,
-                            dc.model[0][1] * lc[0]
-                                + dc.model[1][1] * lc[1]
-                                + dc.model[2][1] * lc[2]
-                                + ty,
-                            dc.model[0][2] * lc[0]
-                                + dc.model[1][2] * lc[1]
-                                + dc.model[2][2] * lc[2]
-                                + tz,
-                        ];
-                        let dx = wc[0] - cs.center[0];
-                        let dy = wc[1] - cs.center[1];
-                        let limit = cs.radius + r;
-                        if dx * dx + dy * dy > limit * limit {
-                            stats.culled += 1;
-                            continue;
-                        }
+                    let (wmin, wmax) = transform_aabb(&dc.model, sm.bounds.min, sm.bounds.max);
+                    if !frustum.intersects_aabb(wmin, wmax)
+                        || !cull_sphere_intersects_xy(cull, wmin, wmax)
+                    {
+                        stats.culled += 1;
+                        continue;
                     }
                     let (pipe, cutoff) = match sm.alpha_mode {
                         AlphaMode::Opaque => (self.pipe_opaque, 0.0),
@@ -606,8 +778,14 @@ impl Renderer {
                         (true, Some(t)) => (t, 1.0),
                         _ => (self.white_tex, 0.0),
                     };
-                    pass.set_pipeline(pipe);
-                    pass.set_uniform(0, frame);
+                    if active_pipe != Some(pipe) {
+                        pass.set_pipeline(pipe);
+                        active_pipe = Some(pipe);
+                    }
+                    if !frame_bound {
+                        pass.set_uniform(0, frame);
+                        frame_bound = true;
+                    }
                     pass.set_uniform(
                         1,
                         &DrawParams {
@@ -628,8 +806,12 @@ impl Renderer {
                 }
             }
             if !transparent_pass && !shadows.is_empty() {
-                pass.set_pipeline(self.pipe_blend);
+                if active_pipe != Some(self.pipe_blend) {
+                    pass.set_pipeline(self.pipe_blend);
+                    active_pipe = Some(self.pipe_blend);
+                }
                 pass.set_uniform(0, frame);
+                frame_bound = true;
                 pass.set_bindings(&Bindings {
                     vertex_buffers: &[self.shadow_vbo],
                     vertex_offsets: &[],
@@ -637,12 +819,12 @@ impl Renderer {
                     textures: &[self.shadow_tex, self.white_tex],
                 });
                 for &(pos, radius) in shadows {
-                    if let Some(cs) = cull {
-                        let dx = pos[0] - cs.center[0];
-                        let dy = pos[1] - cs.center[1];
-                        if dx * dx + dy * dy > (cs.radius + radius).powi(2) {
-                            continue;
-                        }
+                    let smin = [pos[0] - radius, pos[1] - radius, pos[2] - 1.0];
+                    let smax = [pos[0] + radius, pos[1] + radius, pos[2] + 1.0];
+                    if !frustum.intersects_aabb(smin, smax)
+                        || !cull_sphere_intersects_xy(cull, smin, smax)
+                    {
+                        continue;
                     }
                     let model = mul_mat4(
                         [
@@ -738,6 +920,9 @@ impl Renderer {
         for tid in self.tex_cache.into_values() {
             gpu.destroy_texture(tid);
         }
+        for tid in self.packed_tex_cache.into_values() {
+            gpu.destroy_texture(tid);
+        }
         gpu.destroy_texture(self.white_tex);
         gpu.destroy_texture(self.shadow_tex);
         gpu.destroy_buffer(self.shadow_vbo);
@@ -785,9 +970,13 @@ fn ensure_rt(
 }
 
 #[inline]
-fn model_scale_and_translation(m: &Mat4) -> (f32, f32, f32, f32) {
-    let sx = (m[0][0] * m[0][0] + m[0][1] * m[0][1] + m[0][2] * m[0][2]).sqrt();
-    let sy = (m[1][0] * m[1][0] + m[1][1] * m[1][1] + m[1][2] * m[1][2]).sqrt();
-    let sz = (m[2][0] * m[2][0] + m[2][1] * m[2][1] + m[2][2] * m[2][2]).sqrt();
-    (sx.max(sy).max(sz), m[3][0], m[3][1], m[3][2])
+fn cull_sphere_intersects_xy(cull: Option<CullSphere>, min: [f32; 3], max: [f32; 3]) -> bool {
+    let Some(cs) = cull else {
+        return true;
+    };
+    let cx = cs.center[0].clamp(min[0], max[0]);
+    let cy = cs.center[1].clamp(min[1], max[1]);
+    let dx = cs.center[0] - cx;
+    let dy = cs.center[1] - cy;
+    dx * dx + dy * dy <= cs.radius * cs.radius
 }

@@ -18,3 +18,4 @@ game-kit-gfx = { workspace = true, features = ["font"] }
 game-kit-host = { workspace = true, features = ["font"] }
 game-kit-pack.workspace = true
 opend3-formats.workspace = true
+opend3-pack.workspace = true

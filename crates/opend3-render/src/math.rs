@@ -123,3 +123,89 @@ pub fn perspective_rh_z01(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> M
         [0.0, 0.0, b, 0.0],
     ]
 }
+
+/// Six inward-facing clip planes (`ax + by + cz + d >= 0` is inside) extracted via
+/// Gribb-Hartmann from a column-major view-projection matrix targeting `Z ∈ [0, 1]` NDC.
+#[derive(Clone, Copy, Debug)]
+pub struct Frustum {
+    planes: [[f32; 4]; 6],
+}
+
+impl Frustum {
+    pub fn from_view_proj_z01(m: &Mat4) -> Self {
+        let row = |r: usize| [m[0][r], m[1][r], m[2][r], m[3][r]];
+        let r0 = row(0);
+        let r1 = row(1);
+        let r2 = row(2);
+        let r3 = row(3);
+        let add = |a: [f32; 4], b: [f32; 4]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+        let sub = |a: [f32; 4], b: [f32; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+        let norm = |p: [f32; 4]| {
+            let l = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-8);
+            [p[0] / l, p[1] / l, p[2] / l, p[3] / l]
+        };
+        Self {
+            planes: [
+                norm(add(r3, r0)), // left:   x >= -w
+                norm(sub(r3, r0)), // right:  x <=  w
+                norm(add(r3, r1)), // bottom: y >= -w
+                norm(sub(r3, r1)), // top:    y <=  w
+                norm(r2),          // near:   z >=  0
+                norm(sub(r3, r2)), // far:    z <=  w
+            ],
+        }
+    }
+
+    /// Exact AABB-vs-frustum test using the plane positive vertex (no false negatives).
+    #[inline]
+    pub fn intersects_aabb(&self, min: [f32; 3], max: [f32; 3]) -> bool {
+        for p in &self.planes {
+            let px = if p[0] >= 0.0 { max[0] } else { min[0] };
+            let py = if p[1] >= 0.0 { max[1] } else { min[1] };
+            let pz = if p[2] >= 0.0 { max[2] } else { min[2] };
+            if p[0] * px + p[1] * py + p[2] * pz + p[3] < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Transform a local-space AABB into a tight world-space AABB (Arvo's method).
+#[inline]
+pub fn transform_aabb(m: &Mat4, min: [f32; 3], max: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let mut wmin = [m[3][0], m[3][1], m[3][2]];
+    let mut wmax = wmin;
+    for c in 0..3 {
+        for r in 0..3 {
+            let e = m[c][r] * min[c];
+            let f = m[c][r] * max[c];
+            if e < f {
+                wmin[r] += e;
+                wmax[r] += f;
+            } else {
+                wmin[r] += f;
+                wmax[r] += e;
+            }
+        }
+    }
+    (wmin, wmax)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frustum_accepts_center_and_rejects_behind_or_far_side() {
+        let view = look_at_rh([10.0, 10.0, 10.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let proj = perspective_rh_z01(45.0_f32.to_radians(), 4.0 / 3.0, 1.0, 100.0);
+        let vp = mul_mat4(proj, view);
+        let f = Frustum::from_view_proj_z01(&vp);
+        assert!(f.intersects_aabb([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]));
+        // Behind camera
+        assert!(!f.intersects_aabb([20.0, 20.0, 20.0], [22.0, 22.0, 22.0]));
+        // Far to the side
+        assert!(!f.intersects_aabb([80.0, -80.0, 0.0], [82.0, -78.0, 2.0]));
+    }
+}
