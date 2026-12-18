@@ -50,6 +50,7 @@ pub struct UiState {
     pub vendor_stock: Vec<ItemInstance>,
     pub vendor_level: u32,
     pub has_save: bool,
+    pub confirm_new_game: bool,
     pub pending_class_switch: Option<HeroClass>,
     pub pending_area_teleport: Option<&'static str>,
     rng: u64,
@@ -65,6 +66,7 @@ impl UiState {
             vendor_stock: Vec::new(),
             vendor_level: 0,
             has_save: false,
+            confirm_new_game: false,
             pending_class_switch: None,
             pending_area_teleport: None,
             rng: 0x517C_C1B7_2722_0A95,
@@ -79,6 +81,7 @@ impl UiState {
         self.panel = panel;
         self.tab = 0;
         self.cursor = 0;
+        self.confirm_new_game = false;
         if panel == UiPanel::Merchant && self.vendor_level != world.hero.level {
             self.vendor_stock =
                 roll_vendor_stock(&mut self.rng, world.hero.level, &world.item_templates);
@@ -91,6 +94,7 @@ impl UiState {
 
     pub fn close(&mut self) {
         self.panel = UiPanel::None;
+        self.confirm_new_game = false;
     }
 
     pub fn move_cursor(&mut self, dx: i32, dy: i32, world: &CombatWorld) {
@@ -105,6 +109,7 @@ impl UiState {
         };
         let next = (self.cursor as i32 + dx + dy * cols).clamp(0, (len as i32) - 1);
         self.cursor = next as usize;
+        self.confirm_new_game = false;
         if self.panel == UiPanel::Title {
             self.pending_class_switch = Some(HeroClass::from_index(self.cursor));
         }
@@ -1031,11 +1036,11 @@ pub fn draw_modal_panel(
 
     // Bottom hint strip
     let hint = match ui.panel {
-        UiPanel::Inventory => "方向:选 Enter/A:装卸 Tab/L1:切页 Y:全拆白蓝 Esc/I:关",
-        UiPanel::Blacksmith => "方向:选 Enter/A:分解/锻造 Tab/L1:切页 Y:全拆白蓝 Esc:关",
-        UiPanel::Merchant => "方向:选 Enter/A:买卖 Tab/L1:切页 Esc:关",
-        UiPanel::Skills => "方向:选 Enter/A:切换职业 Tab/L1:切页 Esc/P:关",
-        UiPanel::Quests => "方向:选 Tab/L1:切换任务/典籍 Esc/L:关",
+        UiPanel::Inventory => "方向:选 A:装卸 L1:子栏 R1:切面板 Y:拆白蓝 B:关",
+        UiPanel::Blacksmith => "方向:选 A:分解/锻造 L1:子栏 Y:拆白蓝 B:关",
+        UiPanel::Merchant => "方向:选 A:买卖 L1:子栏 B:关",
+        UiPanel::Skills => "方向:选 A:换职 L1:子栏 R1:切面板 B:关",
+        UiPanel::Quests => "方向:选 L1:任务/典籍 R1:切面板 Start:存档 B:关",
         UiPanel::Dialogue | UiPanel::Title | UiPanel::WorldMap | UiPanel::None => "",
     };
     let hw = hud.measure_text(hint, sc * 0.82);
@@ -1392,25 +1397,73 @@ fn draw_title_overlay(
         iy += 16.0 * scale;
     }
 
-    // Bottom CTA button
-    let cta = if ui.has_save {
-        format!("▶  继续冒险 / 以{}进入世界  (Enter / A)", cls.name_zh())
-    } else {
-        format!("▶  以{}踏入庇护之地  (Enter / A)", cls.name_zh())
-    };
-    let cw = hud.measure_text(&cta, scale * 0.92) + 32.0 * scale;
+    if ui.has_save {
+        iy += 10.0 * scale;
+        hud.text(
+            rx + 10.0 * scale,
+            iy,
+            sc * 0.74,
+            &format!(
+                "当前存档: Lv.{} · {}G · 击杀 {}",
+                world.hero.level, world.hero.inventory.gold, world.hero.kills
+            ),
+            [184, 212, 168, 235],
+        );
+    }
+
+    // Bottom CTA button(s)
+    let bsc = scale * if sw <= 660.0 { 0.86 } else { 0.92 };
     let ch = 30.0 * scale;
-    let cx = (sw - cw) * 0.5;
     let cy = sh - 42.0 * scale;
-    hud.rect(cx, cy, cw, ch, [88, 24, 20, 240]);
-    hud.rect_outline(cx, cy, cw, ch, 1.8, [242, 198, 92, 255]);
-    hud.text(
-        cx + 16.0 * scale,
-        cy + 7.0 * scale,
-        scale * 0.92,
-        &cta,
-        [255, 244, 216, 255],
-    );
+    if ui.has_save {
+        let cont = format!("▶ 继续冒险 · {} (A/Enter)", cls.name_zh());
+        let new_lbl = if ui.confirm_new_game {
+            "⚠ 再按 X/N 确认清档重开"
+        } else {
+            "新游戏 (X/N)"
+        };
+        let cw1 = hud.measure_text(&cont, bsc) + 26.0 * scale;
+        let cw2 = hud.measure_text(new_lbl, bsc) + 24.0 * scale;
+        let gap = 14.0 * scale;
+        let x1 = (sw - (cw1 + gap + cw2)) * 0.5;
+        let x2 = x1 + cw1 + gap;
+        hud.rect(x1, cy, cw1, ch, [88, 24, 20, 240]);
+        hud.rect_outline(x1, cy, cw1, ch, 1.8, [242, 198, 92, 255]);
+        hud.text(
+            x1 + 13.0 * scale,
+            cy + 7.0 * scale,
+            bsc,
+            &cont,
+            [255, 244, 216, 255],
+        );
+        let (nbg, nrim) = if ui.confirm_new_game {
+            ([142, 22, 22, 245], [255, 112, 92, 255])
+        } else {
+            ([34, 34, 40, 235], [156, 148, 134, 225])
+        };
+        hud.rect(x2, cy, cw2, ch, nbg);
+        hud.rect_outline(x2, cy, cw2, ch, 1.4, nrim);
+        hud.text(
+            x2 + 12.0 * scale,
+            cy + 7.0 * scale,
+            bsc,
+            new_lbl,
+            [244, 236, 220, 255],
+        );
+    } else {
+        let cta = format!("▶  以{}开始新游戏  (A / Enter)", cls.name_zh());
+        let cw = hud.measure_text(&cta, bsc) + 32.0 * scale;
+        let cx = (sw - cw) * 0.5;
+        hud.rect(cx, cy, cw, ch, [88, 24, 20, 240]);
+        hud.rect_outline(cx, cy, cw, ch, 1.8, [242, 198, 92, 255]);
+        hud.text(
+            cx + 16.0 * scale,
+            cy + 7.0 * scale,
+            bsc,
+            &cta,
+            [255, 244, 216, 255],
+        );
+    }
 }
 
 fn draw_world_map(
@@ -1586,7 +1639,7 @@ fn draw_world_map(
         );
     }
 
-    let foot = "方向:选择小站  Enter/A:立即传送  Esc/M:关闭";
+    let foot = "方向:选小站  A/Enter:传送  R1:切面板  Start:存档  B/M:关闭";
     let fw = hud.measure_text(foot, sc * 0.84);
     hud.text(
         px + (pw - fw) * 0.5,
