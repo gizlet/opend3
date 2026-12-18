@@ -1,0 +1,20 @@
+[package]
+name = "opend3-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = ["gl", "sdl"]
+gl = ["game-kit-gfx/gl", "game-kit-host/gl"]
+vk = ["game-kit-gfx/vk"]
+sdl = ["game-kit-gfx/sdl", "game-kit-host/sdl"]
+
+[dependencies]
+game-kit-gfx = { workspace = true, features = ["font"] }
+game-kit-host = { workspace = true, features = ["font"] }
+game-kit-pack.workspace = true
+opend3-formats.workspace = true

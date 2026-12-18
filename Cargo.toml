@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/opend3-formats",
+    "crates/opend3-pack",
+    "crates/opend3-render",
+    "crates/opend3-sim",
+    "crates/opend3-net",
+    "crates/opend3-server",
+    "crates/opend3-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/gizlet/opend3"
+publish = false
+
+[workspace.dependencies]
+flate2 = "1.0"
+game-kit-gfx = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1", default-features = false }
+game-kit-host = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1", default-features = false }
+game-kit-pack = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1" }
+opend3-formats = { path = "crates/opend3-formats" }
+opend3-net = { path = "crates/opend3-net" }
+opend3-render = { path = "crates/opend3-render" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

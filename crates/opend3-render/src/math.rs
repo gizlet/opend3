@@ -1,0 +1,125 @@
+//! Minimal column-major 4x4 matrix and vector helpers (Z-up world -> Y-up `[0, 1]` NDC clip).
+
+pub type Mat4 = [[f32; 4]; 4];
+
+pub const MAT4_IDENTITY: Mat4 = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+#[inline]
+pub fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+pub fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+pub fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+pub fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let l = dot3(v, v).sqrt().max(1e-6);
+    [v[0] / l, v[1] / l, v[2] / l]
+}
+
+#[inline]
+pub fn mul_mat4(a: Mat4, b: Mat4) -> Mat4 {
+    let mut out = [[0.0; 4]; 4];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[c][r] =
+                a[0][r] * b[c][0] + a[1][r] * b[c][1] + a[2][r] * b[c][2] + a[3][r] * b[c][3];
+        }
+    }
+    out
+}
+
+pub fn translation(p: [f32; 3]) -> Mat4 {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [p[0], p[1], p[2], 1.0],
+    ]
+}
+
+pub fn from_quat_pos_scale(q: [f32; 4], pos: [f32; 3], scale: f32) -> Mat4 {
+    let qlen = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    let (x, y, z, w) = if qlen > 1e-6 {
+        (q[0] / qlen, q[1] / qlen, q[2] / qlen, q[3] / qlen)
+    } else {
+        (0.0, 0.0, 0.0, 1.0)
+    };
+    let xx = x * x;
+    let yy = y * y;
+    let zz = z * z;
+    let xy = x * y;
+    let xz = x * z;
+    let yz = y * z;
+    let wx = w * x;
+    let wy = w * y;
+    let wz = w * z;
+    [
+        [
+            (1.0 - 2.0 * (yy + zz)) * scale,
+            (2.0 * (xy + wz)) * scale,
+            (2.0 * (xz - wy)) * scale,
+            0.0,
+        ],
+        [
+            (2.0 * (xy - wz)) * scale,
+            (1.0 - 2.0 * (xx + zz)) * scale,
+            (2.0 * (yz + wx)) * scale,
+            0.0,
+        ],
+        [
+            (2.0 * (xz + wy)) * scale,
+            (2.0 * (yz - wx)) * scale,
+            (1.0 - 2.0 * (xx + yy)) * scale,
+            0.0,
+        ],
+        [pos[0], pos[1], pos[2], 1.0],
+    ]
+}
+
+pub fn rotation_z(yaw: f32) -> [f32; 4] {
+    let h = yaw * 0.5;
+    [0.0, 0.0, h.sin(), h.cos()]
+}
+
+pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4 {
+    let f = normalize3(sub3(target, eye));
+    let s = normalize3(cross3(f, up));
+    let u = cross3(s, f);
+    [
+        [s[0], u[0], -f[0], 0.0],
+        [s[1], u[1], -f[1], 0.0],
+        [s[2], u[2], -f[2], 0.0],
+        [-dot3(s, eye), -dot3(u, eye), dot3(f, eye), 1.0],
+    ]
+}
+
+pub fn perspective_rh_z01(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let fy = 1.0 / (fov_y_rad * 0.5).tan();
+    let fx = fy / aspect.max(1e-4);
+    let a = far / (near - far);
+    let b = (far * near) / (near - far);
+    [
+        [fx, 0.0, 0.0, 0.0],
+        [0.0, fy, 0.0, 0.0],
+        [0.0, 0.0, a, -1.0],
+        [0.0, 0.0, b, 0.0],
+    ]
+}
