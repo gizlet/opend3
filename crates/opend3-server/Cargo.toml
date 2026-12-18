@@ -14,3 +14,4 @@ path = "src/main.rs"
 [dependencies]
 opend3-formats.workspace = true
 opend3-net.workspace = true
+opend3-pack.workspace = true

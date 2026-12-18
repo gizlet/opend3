@@ -1,6 +1,6 @@
 //! `opend3` CLI and interactive client built on `gizlet/game-kit`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::env;
 use std::process;
 use std::time::{Duration, Instant};
@@ -8,13 +8,14 @@ use std::time::{Duration, Instant};
 use game_kit_gfx::{BackendPreference, GfxDevice};
 use game_kit_host::input::{Button, InputHost};
 use game_kit_host::sdl::{SdlEvent, WindowConfig};
-use opend3_formats::actor::Actor;
 use opend3_formats::appearance::Appearance;
 use opend3_formats::casc::CascArchive;
-use opend3_formats::markerset::MarkerSet;
-use opend3_formats::scene::{parse_grid_coords, Scene};
-use opend3_formats::stringlist::StringList;
+use opend3_formats::scene::Scene;
 use opend3_formats::{SnoGroup, NAV_CELL_SIZE};
+use opend3_pack::preset::{
+    collect_scene_props, load_area_preset, resolve_area_title, resolve_hero_appearance_sno,
+};
+use opend3_pack::{build_pack, PackMode, PackOptions, PackProfile, PackRuntime};
 use opend3_render::hud::MINIMAP_SIZE;
 use opend3_render::math::{
     from_quat_pos_scale, look_at_rh, mul_mat4, normalize3, perspective_rh_z01, rotation_z,
@@ -38,10 +39,6 @@ const SCANCODE_LEFT: usize = 80;
 const SCANCODE_DOWN: usize = 81;
 const SCANCODE_UP: usize = 82;
 
-const LEVEL_AREA_NAMES_SNO: i32 = 52014;
-const BARBARIAN_ACTOR_SNO: i32 = 3301;
-const TILE_WORLD_SIZE: f32 = 240.0;
-
 fn usage() -> ! {
     eprintln!(
         "opend3 — Clean-room isometric ARPG engine (zero bundled assets)\n\
@@ -51,15 +48,16 @@ fn usage() -> ! {
            opend3 model   --data <dir> (--name <name> | --sno <id>) [view options]\n\
            opend3 scene   --data <dir> (--name <name> | --sno <id>) [view options]\n\
            opend3 world   --data <dir> [--area tristram|cain|cathedral|inn] [view options]\n\
+           opend3 pack    --data <casc_dir> --out <pack_dir> [pack options]\n\
          \n\
-         View & world options:\n\
+         View & world options (`--data` auto-detects `.opend3/pack.json` or raw CASC):\n\
            --area <id>           World preset: tristram (default), cain, cathedral, inn\n\
            --look <idx>          Appearance look index (default: 0)\n\
            --all-subobjs         Render all subobjects (including alternate armor/gibs)\n\
            --no-props            Skip MarkerSet actor props in `world` mode\n\
            --no-hud              Hide HUD overlay in `world` mode\n\
            --no-lightmap         Disable baked autoLM sampling\n\
-           --max-tex <dim>       Max texture dimension via mip-skip (default: 512)\n\
+           --max-tex <dim>       Max texture dimension (default: 512 in view; overrides profile in pack)\n\
            --width <px>          Window width (default: 960)\n\
            --height <px>         Window height (default: 720)\n\
            --render-width <px>   Offscreen 3D width (default: window width; e.g. 448 for RK3326)\n\
@@ -70,7 +68,17 @@ fn usage() -> ! {
            --screenshot <ppm>    Render one frame offscreen, save PPM, and exit\n\
            --test-walk           Run headless NavMesh walk/collision smoke test and exit\n\
            --backend <mode>      auto | gl | vk (default: auto)\n\
-           --locale <code>       Preferred locale package (e.g. zhCN, enUS)"
+           --locale <code>       Preferred locale package (e.g. zhCN, enUS)\n\
+         \n\
+         Pack options:\n\
+           --out <dir>           Output directory (writes `<dir>/.opend3/`)\n\
+           --mode <mode>         subset (default, 4 playable areas) | full (all scenes)\n\
+           --profile <name>      rk3326 (default) | h700 | desktop\n\
+           --lightmap-tex <dim>  Override baked lightmap max dimension\n\
+           --floor-tex <dim>     Override baked 5-layer floor texture size (default: 1024)\n\
+           --chunk-size <units>  Override static chunk batch size (default: 120)\n\
+           --qem-ratio <f32>     Override scene QEM surviving triangle ratio (0.1..=1.0)\n\
+           --limit-scenes <n>    Cap extra scenes in `full` mode"
     );
     process::exit(2);
 }
@@ -78,6 +86,9 @@ fn usage() -> ! {
 #[derive(Default)]
 struct Opts {
     data: Option<String>,
+    out: Option<String>,
+    mode: Option<String>,
+    profile: Option<String>,
     locale: Option<String>,
     area: String,
     search: Option<String>,
@@ -90,7 +101,12 @@ struct Opts {
     no_hud: bool,
     no_lightmap: bool,
     test_walk: bool,
-    max_tex: u32,
+    max_tex: Option<u32>,
+    lightmap_tex: Option<u32>,
+    floor_tex: Option<u32>,
+    chunk_size: Option<f32>,
+    qem_ratio: Option<f32>,
+    limit_scenes: Option<usize>,
     width: u32,
     height: u32,
     render_width: u32,
@@ -105,7 +121,6 @@ struct Opts {
 fn parse_opts(args: &[String]) -> Opts {
     let mut o = Opts {
         area: "tristram".to_string(),
-        max_tex: 512,
         width: 960,
         height: 720,
         ..Default::default()
@@ -118,6 +133,9 @@ fn parse_opts(args: &[String]) -> Opts {
         };
         match args[i].as_str() {
             "--data" => o.data = Some(next(&mut i).to_string()),
+            "--out" => o.out = Some(next(&mut i).to_string()),
+            "--mode" => o.mode = Some(next(&mut i).to_string()),
+            "--profile" => o.profile = Some(next(&mut i).to_string()),
             "--locale" => o.locale = Some(next(&mut i).to_string()),
             "--area" => o.area = next(&mut i).to_ascii_lowercase(),
             "--search" => o.search = Some(next(&mut i).to_string()),
@@ -130,7 +148,16 @@ fn parse_opts(args: &[String]) -> Opts {
             "--no-hud" => o.no_hud = true,
             "--no-lightmap" => o.no_lightmap = true,
             "--test-walk" => o.test_walk = true,
-            "--max-tex" => o.max_tex = next(&mut i).parse().unwrap_or_else(|_| usage()),
+            "--max-tex" => o.max_tex = Some(next(&mut i).parse().unwrap_or_else(|_| usage())),
+            "--lightmap-tex" => {
+                o.lightmap_tex = Some(next(&mut i).parse().unwrap_or_else(|_| usage()))
+            }
+            "--floor-tex" => o.floor_tex = Some(next(&mut i).parse().unwrap_or_else(|_| usage())),
+            "--chunk-size" => o.chunk_size = Some(next(&mut i).parse().unwrap_or_else(|_| usage())),
+            "--qem-ratio" => o.qem_ratio = Some(next(&mut i).parse().unwrap_or_else(|_| usage())),
+            "--limit-scenes" => {
+                o.limit_scenes = Some(next(&mut i).parse().unwrap_or_else(|_| usage()))
+            }
             "--width" => o.width = next(&mut i).parse().unwrap_or_else(|_| usage()),
             "--height" => o.height = next(&mut i).parse().unwrap_or_else(|_| usage()),
             "--render-width" => o.render_width = next(&mut i).parse().unwrap_or_else(|_| usage()),
@@ -158,6 +185,22 @@ fn parse_opts(args: &[String]) -> Opts {
     o
 }
 
+fn open_casc(data: &str, locale: Option<&str>) -> CascArchive {
+    let t0 = Instant::now();
+    let arc = CascArchive::open(data, locale).unwrap_or_else(|e| {
+        eprintln!("Failed to open CASC archive at {data}: {e}");
+        process::exit(1);
+    });
+    eprintln!(
+        "Opened CASC {} {} (locale={:?}) in {:.2}s",
+        arc.build().branch,
+        arc.build().version,
+        arc.active_locale(),
+        t0.elapsed().as_secs_f32()
+    );
+    arc
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h") {
@@ -170,24 +213,74 @@ fn main() {
         usage();
     });
 
-    let t0 = Instant::now();
-    let arc = CascArchive::open(data, opts.locale.as_deref()).unwrap_or_else(|e| {
-        eprintln!("Failed to open CASC archive at {data}: {e}");
-        process::exit(1);
-    });
-    eprintln!(
-        "Opened CASC {} {} (locale={:?}) in {:.2}s",
-        arc.build().branch,
-        arc.build().version,
-        arc.active_locale(),
-        t0.elapsed().as_secs_f32()
-    );
-
     let res = match cmd {
-        "inspect" => run_inspect(&arc, &opts),
-        "model" => run_view(&arc, &opts, false),
-        "scene" => run_view(&arc, &opts, true),
-        "world" => run_world(&arc, &opts),
+        "pack" => run_pack(data, &opts),
+        "world" => {
+            let t0 = Instant::now();
+            match PackRuntime::try_open(data) {
+                Ok(Some(pack)) => {
+                    eprintln!(
+                        "Opened pack v{} ({}/{}, source={} {}, locale={}) in {:.2}s",
+                        pack.manifest.version,
+                        pack.manifest.mode,
+                        pack.manifest.profile,
+                        pack.manifest.source_branch,
+                        pack.manifest.source_version,
+                        pack.manifest.locale,
+                        t0.elapsed().as_secs_f32()
+                    );
+                    run_world(WorldSource::Pack(Box::new(pack)), &opts)
+                }
+                Ok(None) => {
+                    let arc = open_casc(data, opts.locale.as_deref());
+                    run_world(WorldSource::Casc(Box::new(arc)), &opts)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        "inspect" => match PackRuntime::try_open(data) {
+            Ok(Some(pack)) => {
+                let m = &pack.manifest;
+                println!("Packed dataset: {data}/.opend3/pack.json (v{})", m.version);
+                println!(
+                    "  mode={} profile={} locale={} source={} {}",
+                    m.mode, m.profile, m.locale, m.source_branch, m.source_version
+                );
+                println!(
+                    "  caps: max_tex={} lightmap_max={} floor_tex={} qem_ratio={:.2}",
+                    m.max_tex, m.lightmap_max, m.floor_tex, m.qem_ratio
+                );
+                println!("  areas: {}", m.areas.join(", "));
+                println!(
+                    "  assets: appearances={} textures={} (baked_floors={})",
+                    m.appearance_count, m.texture_count, m.baked_floor_count
+                );
+                println!(
+                    "  meshopt: batches {} -> {} | tris {} -> {}",
+                    m.batches_before, m.batches_after, m.tris_before, m.tris_after
+                );
+                println!(
+                    "  size: textures={:.2} MiB world={:.2} MiB total={:.2} MiB",
+                    m.textures_bytes as f64 / 1_048_576.0,
+                    m.world_bytes as f64 / 1_048_576.0,
+                    m.total_bytes as f64 / 1_048_576.0
+                );
+                Ok(())
+            }
+            Ok(None) => {
+                let arc = open_casc(data, opts.locale.as_deref());
+                run_inspect(&arc, &opts)
+            }
+            Err(e) => Err(e),
+        },
+        "model" => {
+            let arc = open_casc(data, opts.locale.as_deref());
+            run_view(&arc, &opts, false)
+        }
+        "scene" => {
+            let arc = open_casc(data, opts.locale.as_deref());
+            run_view(&arc, &opts, true)
+        }
         other => {
             eprintln!("Unknown subcommand: {other}");
             usage();
@@ -197,6 +290,57 @@ fn main() {
         eprintln!("Error: {e}");
         process::exit(1);
     }
+}
+
+fn run_pack(data: &str, opts: &Opts) -> Result<(), String> {
+    let out = opts
+        .out
+        .as_deref()
+        .ok_or_else(|| "Missing required --out <dir> for `pack`".to_string())?;
+    let profile = match opts.profile.as_deref() {
+        Some(p) => PackProfile::parse(p)?,
+        None => PackProfile::Rk3326,
+    };
+    let mut po = PackOptions::for_profile(profile);
+    if let Some(m) = opts.mode.as_deref() {
+        po.mode = PackMode::parse(m)?;
+    }
+    if let Some(v) = opts.max_tex {
+        po.max_tex_dim = v;
+    }
+    if let Some(v) = opts.lightmap_tex {
+        po.lightmap_max_dim = v;
+    }
+    if let Some(v) = opts.floor_tex {
+        po.floor_bake_size = v;
+    }
+    if let Some(v) = opts.chunk_size {
+        po.chunk_size = v;
+    }
+    if let Some(v) = opts.qem_ratio {
+        po.scene_qem_ratio = v;
+    }
+    po.locale = opts.locale.clone();
+    po.limit_scenes = opts.limit_scenes;
+
+    let report = build_pack(data, out, &po)?;
+    let m = &report.manifest;
+    println!(
+        "PASS pack -> {out}/.opend3/ ({}/{}, {:.2}s) | apps={} tex={} (floors={} skipped={}) | batches {} -> {} | tris {} -> {} | {:.2} MiB",
+        m.mode,
+        m.profile,
+        report.elapsed_secs,
+        m.appearance_count,
+        m.texture_count,
+        m.baked_floor_count,
+        report.skipped_textures,
+        m.batches_before,
+        m.batches_after,
+        m.tris_before,
+        m.tris_after,
+        m.total_bytes as f64 / 1_048_576.0
+    );
+    Ok(())
 }
 
 fn run_inspect(arc: &CascArchive, opts: &Opts) -> Result<(), String> {
@@ -396,7 +540,7 @@ fn run_view(arc: &CascArchive, opts: &Opts, is_scene: bool) -> Result<(), String
         arc,
         &app,
         opts.look,
-        opts.max_tex,
+        opts.max_tex.unwrap_or(512),
         opts.all_subobjs,
     )?;
     let bmin = gpu_app.bounds.min;
@@ -546,173 +690,9 @@ fn run_view(arc: &CascArchive, opts: &Opts, is_scene: bool) -> Result<(), String
     Ok(())
 }
 
-struct WorldTileSpec {
-    scene_sno: i32,
-    origin_x: f32,
-    origin_y: f32,
-}
-
-struct AreaPreset {
-    display_key: &'static str,
-    fallback_title: &'static str,
-    tiles: Vec<WorldTileSpec>,
-    spawn_hint: Option<[f32; 2]>,
-    default_yaw: f32,
-    default_pitch: f32,
-    default_dist: f32,
-    clear_rgba: [f32; 4],
-}
-
-fn load_area_preset(arc: &CascArchive, area: &str) -> Result<AreaPreset, String> {
-    match area {
-        "tristram" | "newtristram" => {
-            let mut tiles = Vec::new();
-            for e in arc.all_in_group(SnoGroup::Scene as i32) {
-                let lower = e.name.to_ascii_lowercase();
-                if !lower.starts_with("trout_tristram_e") || lower.contains("mb313") {
-                    continue;
-                }
-                if let Some((east, south)) = parse_grid_coords(&e.name) {
-                    // South -> +X, East -> +Y (verified against adjacent NavGridSquare edges).
-                    // Shift origin so E10_S15 starts at (0, 0) for friendly world coordinates.
-                    if (8..=10).contains(&east) && (14..=16).contains(&south) {
-                        tiles.push(WorldTileSpec {
-                            scene_sno: e.sno_id,
-                            origin_x: (south - 15) as f32 * TILE_WORLD_SIZE,
-                            origin_y: (east - 10) as f32 * TILE_WORLD_SIZE,
-                        });
-                    }
-                }
-            }
-            if tiles.is_empty() {
-                return Err("no trOut_Tristram_E*_S* scenes found".into());
-            }
-            Ok(AreaPreset {
-                display_key: "A1_trOUT_NewTristram",
-                fallback_title: "New Tristram",
-                tiles,
-                // Right beside the OpenWorld Waypoint in E10_S15 (161.7, 75.0)
-                spawn_hint: Some([158.0, 78.0]),
-                default_yaw: 45.0,
-                default_pitch: 46.0,
-                default_dist: 62.0,
-                clear_rgba: [0.06, 0.08, 0.11, 1.0],
-            })
-        }
-        "cain" | "cainshouse" => {
-            let sid = arc
-                .find_sno(SnoGroup::Scene as i32, "trOut_Tristram_CainsHouse")
-                .ok_or_else(|| "missing trOut_Tristram_CainsHouse".to_string())?;
-            Ok(AreaPreset {
-                display_key: "A1_trOut_Tristram_CainsHouse",
-                fallback_title: "Cain's House",
-                tiles: vec![WorldTileSpec {
-                    scene_sno: sid,
-                    origin_x: 0.0,
-                    origin_y: 0.0,
-                }],
-                spawn_hint: None,
-                default_yaw: 45.0,
-                default_pitch: 48.0,
-                default_dist: 48.0,
-                clear_rgba: [0.04, 0.04, 0.05, 1.0],
-            })
-        }
-        "cathedral" | "cath" => {
-            let sid = arc
-                .find_sno(SnoGroup::Scene as i32, "trDun_Cath_Cain_Intro_01")
-                .ok_or_else(|| "missing trDun_Cath_Cain_Intro_01".to_string())?;
-            Ok(AreaPreset {
-                display_key: "A1_trDun_Cain_Intro",
-                fallback_title: "Cathedral",
-                tiles: vec![WorldTileSpec {
-                    scene_sno: sid,
-                    origin_x: 0.0,
-                    origin_y: 0.0,
-                }],
-                spawn_hint: None,
-                default_yaw: 45.0,
-                default_pitch: 48.0,
-                default_dist: 68.0,
-                clear_rgba: [0.03, 0.04, 0.06, 1.0],
-            })
-        }
-        "inn" => {
-            let sid = arc
-                .find_sno(SnoGroup::Scene as i32, "trOut_Tristram_Inn")
-                .ok_or_else(|| "missing trOut_Tristram_Inn".to_string())?;
-            Ok(AreaPreset {
-                display_key: "A1_trOut_Tristram_Inn",
-                fallback_title: "Slaughtered Calf Inn",
-                tiles: vec![WorldTileSpec {
-                    scene_sno: sid,
-                    origin_x: 0.0,
-                    origin_y: 0.0,
-                }],
-                spawn_hint: None,
-                default_yaw: 45.0,
-                default_pitch: 48.0,
-                default_dist: 52.0,
-                clear_rgba: [0.04, 0.03, 0.03, 1.0],
-            })
-        }
-        other => Err(format!(
-            "unknown --area `{other}` (expected tristram|cain|cathedral|inn)"
-        )),
-    }
-}
-
-fn should_load_markerset(name: &str) -> bool {
-    let l = name.to_ascii_lowercase();
-    let skip = [
-        "(lighting)",
-        "(audio)",
-        "(special markers)",
-        "(tristram save point)",
-        "(uber boss",
-        "(no uber boss",
-        "(storymode",
-        "(particles)",
-        "(encounters)",
-        "(loot)",
-        "(open world portal",
-        "(challenge rift",
-        "(mailbox)",
-        "(bug patch)",
-        "(actors)",
-        "prototype",
-    ];
-    !skip.iter().any(|s| l.contains(s))
-}
-
-fn should_load_actor_name(name: &str) -> bool {
-    let l = name.to_ascii_lowercase();
-    let skip = [
-        "proxy",
-        "trigger",
-        "invisi",
-        "marker",
-        "blocker",
-        "blocking",
-        "camera",
-        "dummy",
-        "sound",
-        "emitter",
-        "collision",
-        "portal",
-        "banter",
-        "event",
-        "startloc",
-        "waypoint_spawn",
-        "probe",
-        "helper",
-        "spawn",
-        "savepoint",
-        "checkpoint",
-        "start_location",
-        "_mm_icon",
-    ];
-    !skip.iter().any(|s| l.contains(s))
+enum WorldSource {
+    Casc(Box<CascArchive>),
+    Pack(Box<PackRuntime>),
 }
 
 struct PropInstance {
@@ -722,33 +702,151 @@ struct PropInstance {
     has_shadow: bool,
 }
 
-fn run_world(arc: &CascArchive, opts: &Opts) -> Result<(), String> {
-    let preset = load_area_preset(arc, &opts.area)?;
-    let area_title = arc
-        .read_sno(LEVEL_AREA_NAMES_SNO)
-        .ok()
-        .and_then(|b| StringList::parse(&b).ok())
-        .and_then(|sl| {
-            sl.to_map()
-                .get(&preset.display_key.to_ascii_lowercase())
-                .cloned()
-        })
-        .unwrap_or_else(|| preset.fallback_title.to_string());
+struct WorldMeta {
+    area_title: String,
+    spawn_hint: Option<[f32; 2]>,
+    default_yaw: f32,
+    default_pitch: f32,
+    default_dist: f32,
+    clear_rgba: [f32; 4],
+    tile_apps_meta: Vec<(i32, f32, f32)>,
+    hero_app_sno: i32,
+    props: Vec<PropInstance>,
+    nav: NavWorld,
+}
 
-    let mut nav = NavWorld::default();
-    let mut scenes = Vec::new();
-    for spec in &preset.tiles {
-        let raw = arc.read_sno(spec.scene_sno).map_err(|e| e.to_string())?;
-        let sc = Scene::parse(&raw).map_err(|e| e.to_string())?;
-        if sc.walkable_count() == 0 && preset.tiles.len() > 1 {
-            continue;
+fn prepare_world(source: &WorldSource, opts: &Opts) -> Result<WorldMeta, String> {
+    match source {
+        WorldSource::Casc(arc) => {
+            let preset = load_area_preset(arc, &opts.area)?;
+            let area_title = resolve_area_title(arc, preset.display_key, preset.fallback_title);
+            let mut nav = NavWorld::default();
+            let mut scenes = Vec::new();
+            let mut tile_apps_meta = Vec::new();
+            for spec in &preset.tiles {
+                let raw = arc.read_sno(spec.scene_sno).map_err(|e| e.to_string())?;
+                let sc = Scene::parse(&raw).map_err(|e| e.to_string())?;
+                if sc.walkable_count() == 0 && preset.tiles.len() > 1 {
+                    continue;
+                }
+                nav.push_tile(NavTile::from_scene(&sc, spec.origin_x, spec.origin_y));
+                tile_apps_meta.push((sc.appearance_sno, spec.origin_x, spec.origin_y));
+                scenes.push((sc, spec.origin_x, spec.origin_y));
+            }
+            let props = if opts.no_props {
+                Vec::new()
+            } else {
+                collect_scene_props(arc, &scenes)
+                    .into_iter()
+                    .map(|p| PropInstance {
+                        app_sno: p.app_sno,
+                        model: from_quat_pos_scale(p.quat_xyzw, p.pos, p.scale),
+                        pos: p.pos,
+                        has_shadow: p.has_shadow,
+                    })
+                    .collect()
+            };
+            Ok(WorldMeta {
+                area_title,
+                spawn_hint: preset.spawn_hint,
+                default_yaw: preset.default_yaw,
+                default_pitch: preset.default_pitch,
+                default_dist: preset.default_dist,
+                clear_rgba: preset.clear_rgba,
+                tile_apps_meta,
+                hero_app_sno: resolve_hero_appearance_sno(arc),
+                props,
+                nav,
+            })
         }
-        nav.push_tile(NavTile::from_scene(&sc, spec.origin_x, spec.origin_y));
-        scenes.push((sc, spec.origin_x, spec.origin_y));
+        WorldSource::Pack(pack) => {
+            let area = pack.world.area(&opts.area).ok_or_else(|| {
+                format!(
+                    "area `{}` not in pack (available: {})",
+                    opts.area,
+                    pack.manifest.areas.join(", ")
+                )
+            })?;
+            let mut nav = NavWorld::default();
+            let mut tile_apps_meta = Vec::with_capacity(area.tiles.len());
+            for t in &area.tiles {
+                nav.push_tile(NavTile {
+                    origin_x: t.origin_x,
+                    origin_y: t.origin_y,
+                    squares_x: t.squares_x as usize,
+                    squares_y: t.squares_y as usize,
+                    squares: t.squares.clone(),
+                });
+                tile_apps_meta.push((t.app_sno, t.origin_x, t.origin_y));
+            }
+            let props = if opts.no_props {
+                Vec::new()
+            } else {
+                area.props
+                    .iter()
+                    .map(|p| PropInstance {
+                        app_sno: p.app_sno,
+                        model: from_quat_pos_scale(p.quat_xyzw, p.pos, p.scale),
+                        pos: p.pos,
+                        has_shadow: p.has_shadow,
+                    })
+                    .collect()
+            };
+            Ok(WorldMeta {
+                area_title: area.title.clone(),
+                spawn_hint: area.spawn_hint,
+                default_yaw: area.default_yaw,
+                default_pitch: area.default_pitch,
+                default_dist: area.default_dist,
+                clear_rgba: area.clear_rgba,
+                tile_apps_meta,
+                hero_app_sno: pack.world.hero_app_sno(),
+                props,
+                nav,
+            })
+        }
     }
+}
+
+fn upload_world_app(
+    source: &WorldSource,
+    renderer: &mut Renderer,
+    gpu: &mut GfxDevice,
+    app_sno: i32,
+    max_tex: u32,
+) -> Result<GpuAppearance, String> {
+    match source {
+        WorldSource::Casc(arc) => {
+            let raw = arc.read_sno(app_sno).map_err(|e| e.to_string())?;
+            let app = Appearance::parse(&raw).map_err(|e| e.to_string())?;
+            renderer.upload_appearance(gpu, arc, &app, 0, max_tex, false)
+        }
+        WorldSource::Pack(pack) => {
+            let pa = pack
+                .world
+                .read_appearance(app_sno)
+                .map_err(|e| e.to_string())?;
+            renderer.upload_packed_appearance(gpu, &pack.textures, &pa)
+        }
+    }
+}
+
+fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
+    let WorldMeta {
+        area_title,
+        spawn_hint,
+        default_yaw,
+        default_pitch,
+        default_dist,
+        clear_rgba,
+        tile_apps_meta,
+        hero_app_sno,
+        props,
+        nav,
+    } = prepare_world(&source, opts)?;
 
     if opts.test_walk {
-        let (spawn, end, dist_moved, blocks) = nav.run_walk_smoke(preset.spawn_hint)?;
+        let (spawn, end, dist_moved, blocks) = nav.run_walk_smoke(spawn_hint)?;
         println!(
             "PASS --test-walk area=`{}` ({area_title}) | tiles={} walkable={} | spawn=({:.1},{:.1},{:.1}) end=({:.1},{:.1},{:.1}) moved={:.1} wall_blocks={}",
             opts.area,
@@ -766,65 +864,8 @@ fn run_world(arc: &CascArchive, opts: &Opts) -> Result<(), String> {
         return Ok(());
     }
 
-    // Collect MarkerSet prop/NPC actor placements.
-    let mut actor_cache: HashMap<i32, Option<Actor>> = HashMap::new();
-    let mut props = Vec::new();
-    if !opts.no_props {
-        let mut seen_ms = HashSet::new();
-        for (sc, ox, oy) in &scenes {
-            for &ms_sno in &sc.marker_set_snos {
-                if !seen_ms.insert(ms_sno) {
-                    continue;
-                }
-                let ms_name = arc.sno_name(ms_sno).unwrap_or("");
-                if !should_load_markerset(ms_name) {
-                    continue;
-                }
-                let Ok(raw_ms) = arc.read_sno(ms_sno) else {
-                    continue;
-                };
-                let Ok(ms) = MarkerSet::parse(&raw_ms) else {
-                    continue;
-                };
-                for m in ms.markers {
-                    if m.sno_group != SnoGroup::Actor as i32 || m.sno_id <= 0 {
-                        continue;
-                    }
-                    let aname = arc.sno_name(m.sno_id).unwrap_or("");
-                    if !should_load_actor_name(aname) || !should_load_actor_name(&m.name) {
-                        continue;
-                    }
-                    let actor = actor_cache
-                        .entry(m.sno_id)
-                        .or_insert_with(|| {
-                            arc.read_sno(m.sno_id)
-                                .ok()
-                                .and_then(|b| Actor::parse(&b).ok())
-                        })
-                        .clone();
-                    let Some(actor) = actor else { continue };
-                    if actor.appearance_sno <= 0 {
-                        continue;
-                    }
-                    let wpos = [m.pos[0] + ox, m.pos[1] + oy, m.pos[2]];
-                    let model = from_quat_pos_scale(m.quat_xyzw, wpos, m.scale);
-                    let is_char = matches!(actor.actor_type, 1 | 7)
-                        || aname.to_ascii_lowercase().contains("npc")
-                        || aname.to_ascii_lowercase().contains("tyrael")
-                        || aname.to_ascii_lowercase().contains("mayor");
-                    props.push(PropInstance {
-                        app_sno: actor.appearance_sno,
-                        model,
-                        pos: wpos,
-                        has_shadow: is_char,
-                    });
-                }
-            }
-        }
-    }
-
     let spawn = nav
-        .find_spawn(preset.spawn_hint)
+        .find_spawn(spawn_hint)
         .ok_or_else(|| "no walkable spawn square".to_string())?;
     let mut player = PlayerState {
         pos: spawn,
@@ -850,19 +891,19 @@ fn run_world(arc: &CascArchive, opts: &Opts) -> Result<(), String> {
     let (win, mut gpu) = GfxDevice::create_window_and_device(&cfg, opts.backend)?;
     let mut renderer = Renderer::new(&mut gpu)?;
     eprintln!(
-        "World `{area_title}`: {} tiles, {} walkable squares, {} props, font=`{}`",
-        scenes.len(),
+        "World `{area_title}`: {} tiles, {} walkable squares, {} props, font=`{}`, etc2_hw={}",
+        tile_apps_meta.len(),
         nav.walkable_count(),
         props.len(),
-        renderer.hud.font_name()
+        renderer.hud.font_name(),
+        gpu.caps().supports_etc2
     );
 
-    let mut tile_apps = Vec::with_capacity(scenes.len());
-    for (sc, ox, oy) in &scenes {
-        let raw = arc.read_sno(sc.appearance_sno).map_err(|e| e.to_string())?;
-        let app = Appearance::parse(&raw).map_err(|e| e.to_string())?;
-        let gpu_app = renderer.upload_appearance(&mut gpu, arc, &app, 0, opts.max_tex, false)?;
-        tile_apps.push((gpu_app, translation([*ox, *oy, 0.0])));
+    let view_max_tex = opts.max_tex.unwrap_or(512);
+    let mut tile_apps = Vec::with_capacity(tile_apps_meta.len());
+    for &(app_sno, ox, oy) in &tile_apps_meta {
+        let gpu_app = upload_world_app(&source, &mut renderer, &mut gpu, app_sno, view_max_tex)?;
+        tile_apps.push((gpu_app, translation([ox, oy, 0.0])));
     }
 
     let mut app_cache: HashMap<i32, GpuAppearance> = HashMap::new();
@@ -870,34 +911,25 @@ fn run_world(arc: &CascArchive, opts: &Opts) -> Result<(), String> {
         if app_cache.contains_key(&p.app_sno) {
             continue;
         }
-        if let Ok(raw) = arc.read_sno(p.app_sno) {
-            if let Ok(app) = Appearance::parse(&raw) {
-                if let Ok(ga) =
-                    renderer.upload_appearance(&mut gpu, arc, &app, 0, opts.max_tex.min(256), false)
-                {
-                    app_cache.insert(p.app_sno, ga);
-                }
-            }
+        if let Ok(ga) = upload_world_app(
+            &source,
+            &mut renderer,
+            &mut gpu,
+            p.app_sno,
+            view_max_tex.min(256),
+        ) {
+            app_cache.insert(p.app_sno, ga);
         }
     }
 
-    let hero_app_sno = arc
-        .read_sno(BARBARIAN_ACTOR_SNO)
-        .ok()
-        .and_then(|b| Actor::parse(&b).ok())
-        .map(|a| a.appearance_sno)
-        .unwrap_or(12742);
-    let hero_raw = arc.read_sno(hero_app_sno).map_err(|e| e.to_string())?;
-    let hero_parsed = Appearance::parse(&hero_raw).map_err(|e| e.to_string())?;
-    let hero_app =
-        renderer.upload_appearance(&mut gpu, arc, &hero_parsed, 0, opts.max_tex, false)?;
+    let hero_app = upload_world_app(&source, &mut renderer, &mut gpu, hero_app_sno, view_max_tex)?;
 
-    let mut yaw = opts.yaw.unwrap_or(preset.default_yaw);
-    let pitch = opts.pitch.unwrap_or(preset.default_pitch);
+    let mut yaw = opts.yaw.unwrap_or(default_yaw);
+    let pitch = opts.pitch.unwrap_or(default_pitch);
     let mut dist = if opts.dist > 0.0 {
         opts.dist
     } else {
-        preset.default_dist
+        default_dist
     };
     let mut show_hud = !opts.no_hud;
     let mut win_w = opts.width;
@@ -959,7 +991,8 @@ fn run_world(arc: &CascArchive, opts: &Opts) -> Result<(), String> {
                      fps: f32,
                      draws: usize,
                      tris: usize,
-                     vram_mb: f64| {
+                     vram_mb: f64,
+                     etc2_mb: Option<f64>| {
         let hud = &mut renderer.hud;
         hud.begin();
         let scale: f32 = if sh <= 480 { 1.0 } else { 1.35 };
@@ -974,10 +1007,16 @@ fn run_world(arc: &CascArchive, opts: &Opts) -> Result<(), String> {
             tris / 1000,
             vram_mb
         );
-        let coord = format!(
-            "({:.1}, {:.1}, {:.1})",
-            player.pos[0], player.pos[1], player.pos[2]
-        );
+        let coord = match etc2_mb {
+            Some(em) => format!(
+                "({:.1}, {:.1}, {:.1}) | ETC2 {:.0}M",
+                player.pos[0], player.pos[1], player.pos[2], em
+            ),
+            None => format!(
+                "({:.1}, {:.1}, {:.1})",
+                player.pos[0], player.pos[1], player.pos[2]
+            ),
+        };
         let lw = hud
             .measure_text(&info, scale)
             .max(hud.measure_text(&coord, scale))
@@ -1114,13 +1153,18 @@ fn run_world(arc: &CascArchive, opts: &Opts) -> Result<(), String> {
             gpu,
             rw,
             rh,
-            preset.clear_rgba,
+            clear_rgba,
             &frame,
             &draws,
             &shadows,
             Some(cull),
         )?;
         if show_hud {
+            let etc2_mb = if stats.etc2_vram_bytes > 0 && !stats.native_etc2 {
+                Some(stats.etc2_vram_bytes as f64 / 1_048_576.0)
+            } else {
+                None
+            };
             build_hud(
                 renderer,
                 sw,
@@ -1131,6 +1175,7 @@ fn run_world(arc: &CascArchive, opts: &Opts) -> Result<(), String> {
                 stats.draws,
                 stats.triangles,
                 stats.vram_tex_bytes as f64 / 1_048_576.0,
+                etc2_mb,
             );
         }
         renderer.compose(gpu, rt, compose_target, sw, sh, show_hud);
@@ -1162,8 +1207,16 @@ fn run_world(arc: &CascArchive, opts: &Opts) -> Result<(), String> {
         )?;
         renderer.save_screenshot(&mut gpu, crt, opts.width, opts.height, out_ppm)?;
         gpu.commit();
+        let etc2_note = if stats.etc2_vram_bytes > 0 && !stats.native_etc2 {
+            format!(
+                " (etc2={:.1} MiB)",
+                stats.etc2_vram_bytes as f64 / 1_048_576.0
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "Saved {out_ppm} ({}x{}, 3D {}x{}) | draws={} culled={} tris={} hud_verts={} textures={} vram={:.1} MiB | pos=({:.1},{:.1},{:.1})",
+            "Saved {out_ppm} ({}x{}, 3D {}x{}) | draws={} culled={} tris={} hud_verts={} textures={} vram={:.1} MiB{etc2_note} | pos=({:.1},{:.1},{:.1})",
             opts.width,
             opts.height,
             rw,

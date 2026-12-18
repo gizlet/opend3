@@ -32,8 +32,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 # Inspect a local PC/Mac installation (read-only)
 cargo run --release -p opend3-app -- inspect --data "/path/to/install"
 
-# Walkable New Tristram / Cain's House / Cathedral / Inn (NavMesh + props + CJK HUD)
-cargo run --release -p opend3-app -- world --data "/path/to/install" --area tristram
+# Build a compact handheld pack (strips .ogv/unused locales, bakes 5-layer floors, ETC2 + QEM + batching)
+cargo run --release -p opend3-app -- pack --data "/path/to/install" --out "/path/to/pack" --profile rk3326
+
+# Walkable New Tristram / Cain's House / Cathedral / Inn (auto-detects `.opend3/pack.json` or raw CASC)
+cargo run --release -p opend3-app -- world --data "/path/to/pack" --area tristram
 
 # Headless NavMesh walk/collision smoke test
 cargo run --release -p opend3-app -- world --data "/path/to/install" --area tristram --test-walk

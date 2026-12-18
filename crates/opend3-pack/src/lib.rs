@@ -1,25 +1,23 @@
-//! Offline handheld asset-packing glue over `game-kit-pack` (full implementation in M1).
+//! Offline handheld asset optimizer and runtime pack reader over `game-kit-pack`.
+//!
+//! Compiles read-only unencrypted CASC/SNO datasets into `<output>/.opend3/`:
+//! - `pack.json` — zero-dependency manifest recording profile, counts, and sizes
+//! - `textures.od3tex` — indexed mip-chained ETC2 archive (`game-kit-pack::texpack`)
+//! - `world.od3pak` — indexed binary archive of areas, NavMesh tiles, props, and batched meshes
 
 pub use game_kit_pack as core;
 
-pub const PACK_FORMAT_VERSION: u32 = 1;
-pub const PACK_MANIFEST_REL: &str = ".opend3/pack.json";
+pub mod archive;
+pub mod floor;
+pub mod manifest;
+pub mod mesh;
+pub mod packer;
+pub mod preset;
 
-#[derive(Clone, Debug)]
-pub struct PackOptions {
-    pub max_tex_dim: u32,
-    pub lod_ratio: f32,
-    pub strip_videos: bool,
-    pub locale: Option<String>,
-}
-
-impl Default for PackOptions {
-    fn default() -> Self {
-        Self {
-            max_tex_dim: 256,
-            lod_ratio: 0.45,
-            strip_videos: true,
-            locale: None,
-        }
-    }
-}
+pub use archive::{
+    PackedArea, PackedProp, PackedTile, WorldPack, OD3TEX_SPEC, PACK_DIR_NAME, PACK_FORMAT_VERSION,
+    PACK_MANIFEST_FILE, PACK_TEXTURES_FILE, PACK_WORLD_FILE,
+};
+pub use manifest::{find_pack_dir, PackManifest};
+pub use mesh::{PackedAppearance, PackedSkin, PackedSubMesh, PackedVertex};
+pub use packer::{build_pack, PackMode, PackOptions, PackProfile, PackReport, PackRuntime};
