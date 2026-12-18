@@ -10,20 +10,24 @@ use std::path::Path;
 use game_kit_pack::binio::{BinReader, BinWriter};
 use game_kit_pack::{PackError, Result};
 use opend3_formats::actor::Actor;
-use opend3_formats::animset::AnimSet;
+use opend3_formats::animset::{stance, AnimSet};
 use opend3_formats::casc::CascArchive;
 use opend3_formats::gamebalance::{GameBalance, GameBalanceTable, ItemRow, ItemTypeRow};
+use opend3_formats::power::Power;
+use opend3_formats::skillkit::SkillKit;
 use opend3_formats::stringlist::StringList;
 use opend3_formats::SnoGroup;
 
 use crate::archive::PackedArea;
-use crate::preset::resolve_actor_combat_anims;
-use crate::ANIM_IDLE;
+use crate::preset::{resolve_actor_combat_anims, resolve_hero_anims_for_actor};
+use crate::{ANIM_IDLE, ANIM_SLOT_COUNT};
 
 const OD3CAT_MAGIC: [u8; 8] = *b"OD3CAT1\0";
 const OD3CAT_VERSION: u32 = 1;
 const ITEMS_STRINGLIST_SNO: i32 = 52008;
-const MONSTERS_STRINGLIST_SNO: i32 = 52019;
+const MONSTERS_STRINGLIST_SNO: i32 = 52021;
+const POWERS_STRINGLIST_SNO: i32 = 52026;
+const MONSTER_AFFIX_STRINGLIST_SNO: i32 = 52018;
 const MAX_PACKED_WEAPON_APPS: usize = 12;
 
 pub const TAG_ITEMS: [u8; 4] = *b"ITEM";
@@ -32,6 +36,10 @@ pub const TAG_MONSTER_LEVELS: [u8; 4] = *b"MLVL";
 pub const TAG_HANDICAP: [u8; 4] = *b"HAND";
 pub const TAG_HEROES: [u8; 4] = *b"HERO";
 pub const TAG_TOWN_NPCS: [u8; 4] = *b"TNPC";
+pub const TAG_HERO_ANIMS: [u8; 4] = *b"HANI";
+pub const TAG_SKILLKITS: [u8; 4] = *b"SKIT";
+pub const TAG_POWERS: [u8; 4] = *b"POWR";
+pub const TAG_MONSTER_AFFIXES: [u8; 4] = *b"MAFX";
 
 pub mod npc_role {
     pub const BLACKSMITH: u8 = 1;
@@ -84,6 +92,39 @@ pub struct PackedTownNpc {
     pub yaw: f32,
     pub app_sno: i32,
     pub idle_anim_sno: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedHeroAnims {
+    pub hero_id: String,
+    pub app_sno: i32,
+    pub weapon_app_sno: i32,
+    pub anims: [i32; ANIM_SLOT_COUNT],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedSkillKit {
+    pub sno_id: i32,
+    pub hero_id: String,
+    /// `(power_sno, category, unlock_level)`
+    pub active_powers: Vec<(i32, i32, i32)>,
+    /// `(power_sno, unlock_level)`
+    pub passive_powers: Vec<(i32, i32)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedPowerInfo {
+    pub sno_id: i32,
+    pub internal_name: String,
+    pub display_name: String,
+    pub tag_count: u16,
+    pub formula_count: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedMonsterAffix {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -393,6 +434,190 @@ impl CatalogPack {
         }
         out
     }
+
+    pub fn set_hero_anims(&mut self, rows: &[PackedHeroAnims]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 64);
+        w.write_u32(rows.len() as u32);
+        for h in rows {
+            w.write_str(&h.hero_id);
+            w.write_i32(h.app_sno);
+            w.write_i32(h.weapon_app_sno);
+            for &a in &h.anims {
+                w.write_i32(a);
+            }
+        }
+        self.set_section(TAG_HERO_ANIMS, w.into_bytes());
+    }
+
+    pub fn hero_anims(&self) -> Vec<PackedHeroAnims> {
+        let Some(buf) = self.section(TAG_HERO_ANIMS) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let Ok(hero_id) = r.read_str() else { break };
+            let Ok(app_sno) = r.read_i32() else { break };
+            let Ok(weapon_app_sno) = r.read_i32() else {
+                break;
+            };
+            let mut anims = [-1i32; ANIM_SLOT_COUNT];
+            let mut ok = true;
+            for slot in &mut anims {
+                match r.read_i32() {
+                    Ok(v) => *slot = v,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+            out.push(PackedHeroAnims {
+                hero_id,
+                app_sno,
+                weapon_app_sno,
+                anims,
+            });
+        }
+        out
+    }
+
+    pub fn set_skillkits(&mut self, rows: &[PackedSkillKit]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 384);
+        w.write_u32(rows.len() as u32);
+        for sk in rows {
+            w.write_i32(sk.sno_id);
+            w.write_str(&sk.hero_id);
+            w.write_u32(sk.active_powers.len() as u32);
+            for &(pw, cat, lv) in &sk.active_powers {
+                w.write_i32(pw);
+                w.write_i32(cat);
+                w.write_i32(lv);
+            }
+            w.write_u32(sk.passive_powers.len() as u32);
+            for &(pw, lv) in &sk.passive_powers {
+                w.write_i32(pw);
+                w.write_i32(lv);
+            }
+        }
+        self.set_section(TAG_SKILLKITS, w.into_bytes());
+    }
+
+    pub fn skillkits(&self) -> Vec<PackedSkillKit> {
+        let Some(buf) = self.section(TAG_SKILLKITS) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let Ok(sno_id) = r.read_i32() else { break };
+            let Ok(hero_id) = r.read_str() else { break };
+            let Ok(na) = r.read_u32() else { break };
+            let mut active_powers = Vec::with_capacity(na as usize);
+            for _ in 0..na {
+                let (Ok(pw), Ok(cat), Ok(lv)) = (r.read_i32(), r.read_i32(), r.read_i32()) else {
+                    break;
+                };
+                active_powers.push((pw, cat, lv));
+            }
+            let Ok(np) = r.read_u32() else { break };
+            let mut passive_powers = Vec::with_capacity(np as usize);
+            for _ in 0..np {
+                let (Ok(pw), Ok(lv)) = (r.read_i32(), r.read_i32()) else {
+                    break;
+                };
+                passive_powers.push((pw, lv));
+            }
+            out.push(PackedSkillKit {
+                sno_id,
+                hero_id,
+                active_powers,
+                passive_powers,
+            });
+        }
+        out
+    }
+
+    pub fn set_powers(&mut self, rows: &[PackedPowerInfo]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 48);
+        w.write_u32(rows.len() as u32);
+        for p in rows {
+            w.write_i32(p.sno_id);
+            w.write_str(&p.internal_name);
+            w.write_str(&p.display_name);
+            w.write_u16(p.tag_count);
+            w.write_u16(p.formula_count);
+        }
+        self.set_section(TAG_POWERS, w.into_bytes());
+    }
+
+    pub fn powers(&self) -> Vec<PackedPowerInfo> {
+        let Some(buf) = self.section(TAG_POWERS) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let Ok(sno_id) = r.read_i32() else { break };
+            let Ok(internal_name) = r.read_str() else {
+                break;
+            };
+            let Ok(display_name) = r.read_str() else {
+                break;
+            };
+            let Ok(tag_count) = r.read_u16() else { break };
+            let Ok(formula_count) = r.read_u16() else {
+                break;
+            };
+            out.push(PackedPowerInfo {
+                sno_id,
+                internal_name,
+                display_name,
+                tag_count,
+                formula_count,
+            });
+        }
+        out
+    }
+
+    pub fn set_monster_affixes(&mut self, rows: &[PackedMonsterAffix]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 32);
+        w.write_u32(rows.len() as u32);
+        for a in rows {
+            w.write_str(&a.id);
+            w.write_str(&a.name);
+        }
+        self.set_section(TAG_MONSTER_AFFIXES, w.into_bytes());
+    }
+
+    pub fn monster_affixes(&self) -> Vec<PackedMonsterAffix> {
+        let Some(buf) = self.section(TAG_MONSTER_AFFIXES) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let Ok(id) = r.read_str() else { break };
+            let Ok(name) = r.read_str() else { break };
+            out.push(PackedMonsterAffix { id, name });
+        }
+        out
+    }
 }
 
 pub struct CatalogBuildSummary {
@@ -400,6 +625,9 @@ pub struct CatalogBuildSummary {
     pub item_count: usize,
     pub packed_weapon_apps: usize,
     pub npc_count: usize,
+    pub hero_count: usize,
+    pub power_count: usize,
+    pub affix_count: usize,
     pub monster_levels: Vec<(f32, f32)>,
 }
 
@@ -426,6 +654,18 @@ pub fn collect_game_catalog(
         .and_then(|b| StringList::parse(&b).ok())
         .map(|sl| sl.to_map())
         .unwrap_or_default();
+    let power_strings = arc
+        .read_sno(POWERS_STRINGLIST_SNO)
+        .ok()
+        .and_then(|b| StringList::parse(&b).ok())
+        .map(|sl| sl.to_map())
+        .unwrap_or_default();
+    let affix_strings = arc
+        .read_sno(MONSTER_AFFIX_STRINGLIST_SNO)
+        .ok()
+        .and_then(|b| StringList::parse(&b).ok())
+        .map(|sl| sl.to_map())
+        .unwrap_or_default();
 
     let mut type_map: HashMap<i32, ItemTypeRow> = HashMap::new();
     let mut raw_items: Vec<(ItemRow, u8)> = Vec::new();
@@ -433,6 +673,10 @@ pub fn collect_game_catalog(
     let mut monster_levels = Vec::new();
     let mut handicap_levels = Vec::new();
     let mut heroes = Vec::new();
+    let mut hero_anims_list = Vec::new();
+    let mut skillkits = Vec::new();
+    let mut power_snos: BTreeSet<i32> = BTreeSet::new();
+    let mut monster_affixes = Vec::new();
 
     for entry in arc.all_in_group(SnoGroup::GameBalance as i32) {
         let lower = entry.name.to_ascii_lowercase();
@@ -475,13 +719,102 @@ pub fn collect_game_catalog(
                     .map(|r| [r.hp_mult, r.dmg_mult, r.xp_bonus, r.gold_bonus])
                     .collect();
             }
+            GameBalanceTable::MonsterAffixes(rows) => {
+                for r in rows {
+                    if r.name.is_empty() || r.name.starts_with("MonsterAffix_Test") {
+                        continue;
+                    }
+                    let key = r
+                        .name
+                        .trim_start_matches("MonsterAffix_")
+                        .to_ascii_lowercase();
+                    let loc = affix_strings
+                        .get(&key)
+                        .or_else(|| affix_strings.get(&r.name.to_ascii_lowercase()))
+                        .cloned()
+                        .unwrap_or_default();
+                    if !loc.is_empty()
+                        && !monster_affixes
+                            .iter()
+                            .any(|a: &PackedMonsterAffix| a.id == r.name)
+                    {
+                        monster_affixes.push(PackedMonsterAffix {
+                            id: r.name,
+                            name: loc,
+                        });
+                    }
+                }
+            }
             GameBalanceTable::Heroes(rows) => {
                 for h in rows {
+                    let (use_female, starter_weapon, stance_idx, overrides) =
+                        hero_visual_preset(&h.name, default_weapon_app_sno);
+                    let chosen_actor = if use_female && h.actor_female_sno > 0 {
+                        h.actor_female_sno
+                    } else {
+                        h.actor_male_sno
+                    };
                     let app_sno = arc
-                        .read_sno_base(h.actor_male_sno)
+                        .read_sno_base(chosen_actor)
                         .ok()
                         .and_then(|b| Actor::parse(&b).ok())
                         .map_or(-1, |a| a.appearance_sno);
+                    let weapon_app_sno =
+                        if starter_weapon > 0 && arc.read_sno_base(starter_weapon).is_ok() {
+                            needed_apps.entry(starter_weapon).or_insert((false, false));
+                            starter_weapon
+                        } else {
+                            default_weapon_app_sno
+                        };
+                    if app_sno > 0 && arc.read_sno_base(app_sno).is_ok() {
+                        needed_apps.entry(app_sno).or_insert((false, false));
+                        let anims = resolve_hero_anims_for_actor(
+                            arc,
+                            aset_cache,
+                            chosen_actor,
+                            stance_idx,
+                            overrides,
+                        );
+                        for a in anims {
+                            if a > 0 {
+                                needed_clips.insert((app_sno, a));
+                            }
+                        }
+                        hero_anims_list.push(PackedHeroAnims {
+                            hero_id: h.name.clone(),
+                            app_sno,
+                            weapon_app_sno,
+                            anims,
+                        });
+                    }
+                    if h.skillkit_sno > 0 {
+                        if let Ok(sb) = arc.read_sno_base(h.skillkit_sno) {
+                            if let Ok(sk) = SkillKit::parse(&sb) {
+                                let actives: Vec<(i32, i32, i32)> = sk
+                                    .actives
+                                    .iter()
+                                    .map(|a| (a.power_sno, a.category, a.unlock_level))
+                                    .collect();
+                                let passives: Vec<(i32, i32)> = sk
+                                    .passives
+                                    .iter()
+                                    .map(|p| (p.power_sno, p.unlock_level))
+                                    .collect();
+                                for &(pw, _, _) in &actives {
+                                    power_snos.insert(pw);
+                                }
+                                for &(pw, _) in &passives {
+                                    power_snos.insert(pw);
+                                }
+                                skillkits.push(PackedSkillKit {
+                                    sno_id: h.skillkit_sno,
+                                    hero_id: h.name.clone(),
+                                    active_powers: actives,
+                                    passive_powers: passives,
+                                });
+                            }
+                        }
+                    }
                     let display = hero_display_zh(&h.name).to_string();
                     heroes.push(PackedHeroDef {
                         id: h.name,
@@ -489,7 +822,7 @@ pub fn collect_game_catalog(
                         actor_male_sno: h.actor_male_sno,
                         actor_female_sno: h.actor_female_sno,
                         app_sno,
-                        weapon_app_sno: default_weapon_app_sno,
+                        weapon_app_sno,
                         skillkit_sno: h.skillkit_sno,
                         base_str: h.base_str,
                         base_dex: h.base_dex,
@@ -666,8 +999,47 @@ pub fn collect_game_catalog(
         }
     }
 
+    let mut powers = Vec::with_capacity(power_snos.len());
+    for psno in power_snos {
+        let toc_name = arc.sno_name(psno).unwrap_or("").to_string();
+        let (internal_name, tag_count, formula_count) = arc
+            .read_sno_base(psno)
+            .ok()
+            .and_then(|b| Power::parse(&b).ok())
+            .map(|p| {
+                let nm = if p.name.is_empty() {
+                    toc_name.clone()
+                } else {
+                    p.name.clone()
+                };
+                (
+                    nm,
+                    (p.general_tags.len().min(u16::MAX as usize)) as u16,
+                    (p.formula_count().min(u16::MAX as usize)) as u16,
+                )
+            })
+            .unwrap_or_else(|| (toc_name.clone(), 0, 0));
+        let lk = toc_name.to_ascii_lowercase();
+        let display_name = power_strings
+            .get(&format!("{lk}_name"))
+            .or_else(|| power_strings.get(&lk))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| internal_name.clone());
+        powers.push(PackedPowerInfo {
+            sno_id: psno,
+            internal_name,
+            display_name,
+            tag_count,
+            formula_count,
+        });
+    }
+
     let item_count = items.len();
     let npc_count = town_npcs.len();
+    let hero_count = hero_anims_list.len();
+    let power_count = powers.len();
+    let affix_count = monster_affixes.len();
     let packed_weapon_apps = weapon_app_set.len();
     catalog.set_items(&items);
     catalog.set_exp_table(&exp_table);
@@ -675,12 +1047,19 @@ pub fn collect_game_catalog(
     catalog.set_handicap_levels(&handicap_levels);
     catalog.set_heroes(&heroes);
     catalog.set_town_npcs(&town_npcs);
+    catalog.set_hero_anims(&hero_anims_list);
+    catalog.set_skillkits(&skillkits);
+    catalog.set_powers(&powers);
+    catalog.set_monster_affixes(&monster_affixes);
 
     CatalogBuildSummary {
         catalog,
         item_count,
         packed_weapon_apps,
         npc_count,
+        hero_count,
+        power_count,
+        affix_count,
         monster_levels,
     }
 }
@@ -721,6 +1100,92 @@ fn is_one_hand_melee_type(types: &HashMap<i32, ItemTypeRow>, hash: i32) -> bool 
         row.name.as_str(),
         "Axe" | "Sword" | "Mace" | "Dagger" | "MightyWeapon1H" | "Flail1H" | "Spear"
     )
+}
+
+fn hero_visual_preset(
+    name: &str,
+    default_weapon: i32,
+) -> (bool, i32, usize, [Option<&'static str>; 4]) {
+    match name {
+        "Barbarian" => (
+            false,
+            12704, // Axe_norm_base_04
+            stance::ONE_HAND_SLASH,
+            [
+                Some("barbarian_male_1HS_Cleave_01"),
+                Some("barbarian_male_1HS_Cleave_02"),
+                Some("barbarian_male_1HS_Whirlwind"),
+                Some("barbarian_male_1HS_Furious_Charge_Loop"),
+            ],
+        ),
+        "DemonHunter" => (
+            true,
+            82625, // HandXBow_norm_base_01
+            8,
+            [
+                Some("demonhunter_female_1hxbow_attack_01"),
+                Some("demonhunter_female_1hxbow_attack_01"),
+                Some("demonhunter_female_1hxbow_attack_01"),
+                None,
+            ],
+        ),
+        "Wizard" => (
+            true,
+            17462, // Wand_norm_base_01
+            stance::ONE_HAND_SLASH,
+            [
+                Some("wizard_female_1hs_attack_01_spell"),
+                Some("wizard_female_1hs_attack_01"),
+                Some("wizard_female_1hs_attack_01_spell"),
+                None,
+            ],
+        ),
+        "WitchDoctor" => (
+            false,
+            139103, // CeremonialDagger_norm_base_01
+            stance::ONE_HAND_SLASH,
+            [
+                Some("witchdoctor_male_1hs_attack_01"),
+                Some("witchdoctor_male_1hs_attack_04"),
+                Some("witchdoctor_male_1hs_attack_01"),
+                None,
+            ],
+        ),
+        "Monk" => (
+            false,
+            908, // FistWeapon_norm_base_01
+            stance::ONE_HAND_SLASH,
+            [
+                Some("monk_male_1hf_attack_01"),
+                Some("monk_male_1hs_attack_01"),
+                Some("monk_male_1hf_attack_01"),
+                None,
+            ],
+        ),
+        "Crusader" => (
+            false,
+            403811, // p1_flail1h_norm_unique_01
+            stance::ONE_HAND_SLASH,
+            [
+                Some("x1_crusader_male_1hs_attack_01"),
+                Some("x1_crusader_male_1hs_attack_blessedhammer"),
+                Some("x1_crusader_male_1hs_attack_crushing_whirl"),
+                None,
+            ],
+        ),
+        "Necromancer" => (
+            false,
+            450339, // p4_scythe_norm_base_01
+            stance::ONE_HAND_SLASH,
+            [
+                Some("p6_necro_male_1hs_attack_01"),
+                Some("p6_necro_male_1hs_attack_01"),
+                Some("p6_necro_male_1hs_attack_01"),
+                None,
+            ],
+        ),
+        _ => (false, default_weapon, stance::ONE_HAND_SLASH, [None; 4]),
+    }
 }
 
 fn hero_display_zh(name: &str) -> &'static str {

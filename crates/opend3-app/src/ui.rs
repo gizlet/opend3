@@ -9,6 +9,7 @@ use opend3_sim::items::{
     default_craft_recipes, roll_vendor_stock, CraftRecipe, DropKind, EquipSlot, ItemInstance,
     BACKPACK_CAPACITY, EQUIP_SLOT_COUNT,
 };
+use opend3_sim::skills::{HeroClass, SkillSpec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiPanel {
@@ -16,6 +17,7 @@ pub enum UiPanel {
     Inventory,
     Blacksmith,
     Merchant,
+    Skills,
 }
 
 impl UiPanel {
@@ -24,6 +26,7 @@ impl UiPanel {
             "inv" | "inventory" | "bag" => Self::Inventory,
             "bs" | "blacksmith" | "smith" => Self::Blacksmith,
             "merch" | "merchant" | "shop" | "vendor" => Self::Merchant,
+            "skills" | "skill" | "class" | "classes" | "hero" => Self::Skills,
             _ => Self::None,
         }
     }
@@ -31,12 +34,13 @@ impl UiPanel {
 
 pub struct UiState {
     pub panel: UiPanel,
-    /// `0` = primary tab (Bag / Salvage / Buy), `1` = secondary tab (Equipped / Craft / Sell).
+    /// `0` = primary tab (Bag / Salvage / Buy / Skills), `1` = secondary tab (Equipped / Craft / Sell / Classes).
     pub tab: u8,
     pub cursor: usize,
     pub recipes: Vec<CraftRecipe>,
     pub vendor_stock: Vec<ItemInstance>,
     pub vendor_level: u32,
+    pub pending_class_switch: Option<HeroClass>,
     rng: u64,
 }
 
@@ -49,6 +53,7 @@ impl UiState {
             recipes: default_craft_recipes(),
             vendor_stock: Vec::new(),
             vendor_level: 0,
+            pending_class_switch: None,
             rng: 0x517C_C1B7_2722_0A95,
         }
     }
@@ -161,6 +166,13 @@ impl UiState {
                     world.push_toast(format!("出售 {name} (+{val} 金币)"), [1.0, 0.86, 0.3, 1.0]);
                 }
             }
+            (UiPanel::Skills, 1) => {
+                let cls = HeroClass::from_index(self.cursor);
+                if cls != world.hero.class {
+                    self.pending_class_switch = Some(cls);
+                    world.sound_events.push(SoundEvent::LevelUp);
+                }
+            }
             _ => {}
         }
         let len = self.active_list_len(world);
@@ -202,6 +214,8 @@ impl UiState {
             (UiPanel::Inventory, 1) => EQUIP_SLOT_COUNT,
             (UiPanel::Blacksmith, 1) => self.recipes.len(),
             (UiPanel::Merchant, 0) => self.vendor_stock.len(),
+            (UiPanel::Skills, 0) => 4,
+            (UiPanel::Skills, 1) => HeroClass::ALL.len(),
             _ => 0,
         }
     }
@@ -344,6 +358,7 @@ pub fn draw_modal_panel(
         UiPanel::Inventory => "角色与背包",
         UiPanel::Blacksmith => "铁匠铺 · 海德格",
         UiPanel::Merchant => "商人 · 塔什",
+        UiPanel::Skills => "技能与职业",
         UiPanel::None => "",
     };
     hud.panel(px, py, pw, ph, title, scale);
@@ -377,6 +392,7 @@ pub fn draw_modal_panel(
         UiPanel::Inventory => ("背包", "已装备"),
         UiPanel::Blacksmith => ("分解", "锻造"),
         UiPanel::Merchant => ("购买", "出售"),
+        UiPanel::Skills => ("技能", "职业(7)"),
         UiPanel::None => ("", ""),
     };
     let tab_y = body_y + 18.0 * scale;
@@ -443,6 +459,30 @@ pub fn draw_modal_panel(
             );
             ui.vendor_stock.get(ui.cursor)
         }
+        (UiPanel::Skills, 0) => {
+            draw_skill_list(
+                hud,
+                left_x,
+                content_y,
+                left_w,
+                &world.hero.skills,
+                ui.cursor,
+                sc,
+            );
+            None
+        }
+        (UiPanel::Skills, 1) => {
+            draw_class_list(
+                hud,
+                left_x,
+                content_y,
+                left_w,
+                world.hero.class,
+                ui.cursor,
+                sc,
+            );
+            None
+        }
         _ => None,
     };
 
@@ -459,7 +499,12 @@ pub fn draw_modal_panel(
     let mut iy = content_y + 7.0 * scale;
     let st = world.hero.stats;
     let stat_lines = [
-        format!("Lv.{} 野蛮人   DPS {:.0}", world.hero.level, st.dps),
+        format!(
+            "Lv.{} {}   DPS {:.0}",
+            world.hero.level,
+            world.hero.class.name_zh(),
+            st.dps
+        ),
         format!("生命 {:.0}   护甲 {:.0}", st.max_hp, st.armor),
         format!(
             "力 {:.0}  敏 {:.0}  智 {:.0}  体 {:.0}",
@@ -574,6 +619,135 @@ pub fn draw_modal_panel(
                 [226, 208, 168, 255],
             );
         }
+    } else if ui.panel == UiPanel::Skills && ui.tab == 0 {
+        if let Some(sk) = world.hero.skills.get(ui.cursor) {
+            hud.text(
+                right_x + 8.0 * scale,
+                iy,
+                sc * 0.96,
+                &sk.name,
+                rgba_u8(sk.color),
+            );
+            iy += 17.0 * scale;
+            hud.text(
+                right_x + 8.0 * scale,
+                iy,
+                sc * 0.80,
+                &format!("{} · Power #{}", sk.effect.kind_label_zh(), sk.power_sno),
+                [180, 174, 158, 255],
+            );
+            iy += 14.0 * scale;
+            let cost_str = if sk.resource_per_sec > 0.0 {
+                format!(
+                    "消耗: {:.0} {}/秒",
+                    sk.resource_per_sec,
+                    world.hero.class.resource_name_zh()
+                )
+            } else if sk.resource_delta < 0.0 {
+                format!(
+                    "消耗: {:.0} {}",
+                    -sk.resource_delta,
+                    world.hero.class.resource_name_zh()
+                )
+            } else if sk.resource_delta > 0.0 {
+                format!(
+                    "生成: +{:.0} {}",
+                    sk.resource_delta,
+                    world.hero.class.resource_name_zh()
+                )
+            } else {
+                "无资源消耗".to_string()
+            };
+            hud.text(
+                right_x + 8.0 * scale,
+                iy,
+                sc * 0.82,
+                &format!("{cost_str}  冷却:{:.1}s", sk.cooldown),
+                [242, 206, 98, 255],
+            );
+            iy += 16.0 * scale;
+            draw_wrapped_text(
+                hud,
+                right_x + 8.0 * scale,
+                iy,
+                right_w - 16.0 * scale,
+                sc * 0.80,
+                sk.desc,
+                [226, 220, 206, 255],
+            );
+            iy += 42.0 * scale;
+            let (pname, pdesc) = world.hero.class.passive_zh();
+            hud.text(
+                right_x + 8.0 * scale,
+                iy,
+                sc * 0.82,
+                &format!("被动 · {pname}"),
+                [142, 220, 168, 255],
+            );
+            draw_wrapped_text(
+                hud,
+                right_x + 8.0 * scale,
+                iy + 15.0 * scale,
+                right_w - 16.0 * scale,
+                sc * 0.76,
+                pdesc,
+                [190, 192, 182, 255],
+            );
+        }
+    } else if ui.panel == UiPanel::Skills && ui.tab == 1 {
+        let cls = HeroClass::from_index(ui.cursor);
+        let (pname, pdesc) = cls.passive_zh();
+        hud.text(
+            right_x + 8.0 * scale,
+            iy,
+            sc * 0.98,
+            cls.name_zh(),
+            rgba_u8(cls.accent_rgba()),
+        );
+        iy += 17.0 * scale;
+        hud.text(
+            right_x + 8.0 * scale,
+            iy,
+            sc * 0.82,
+            &format!(
+                "主属性: {} · 资源: {} ({:.0})",
+                cls.primary_attr_zh(),
+                cls.resource_name_zh(),
+                cls.resource_max()
+            ),
+            [226, 214, 186, 255],
+        );
+        iy += 16.0 * scale;
+        hud.text(
+            right_x + 8.0 * scale,
+            iy,
+            sc * 0.82,
+            &format!("被动: {pname}"),
+            [142, 220, 168, 255],
+        );
+        iy += 14.0 * scale;
+        draw_wrapped_text(
+            hud,
+            right_x + 8.0 * scale,
+            iy,
+            right_w - 16.0 * scale,
+            sc * 0.78,
+            pdesc,
+            [205, 200, 188, 255],
+        );
+        iy += 38.0 * scale;
+        let status = if cls == world.hero.class {
+            "当前职业"
+        } else {
+            "按 Enter / A 切换该职业"
+        };
+        hud.text(
+            right_x + 8.0 * scale,
+            iy,
+            sc * 0.84,
+            status,
+            [248, 220, 118, 255],
+        );
     } else {
         hud.text(
             right_x + 8.0 * scale,
@@ -589,6 +763,7 @@ pub fn draw_modal_panel(
         UiPanel::Inventory => "方向:选 Enter/A:装卸 Tab/L1:切页 Y:全拆白蓝 Esc/I:关",
         UiPanel::Blacksmith => "方向:选 Enter/A:分解/锻造 Tab/L1:切页 Y:全拆白蓝 Esc:关",
         UiPanel::Merchant => "方向:选 Enter/A:买卖 Tab/L1:切页 Esc:关",
+        UiPanel::Skills => "方向:选 Enter/A:切换职业 Tab/L1:切页 Esc/P:关",
         UiPanel::None => "",
     };
     let hw = hud.measure_text(hint, sc * 0.82);
@@ -828,6 +1003,143 @@ fn draw_vendor_list(
             &price,
             [242, 206, 98, 255],
         );
+    }
+}
+
+fn draw_skill_list(
+    hud: &mut HudRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    skills: &[SkillSpec; 4],
+    cursor: usize,
+    sc: f32,
+) {
+    let binds = ["A/J", "X/K", "B/Spc", "R1/U"];
+    let unit = sc / 0.72;
+    let rh = 38.0 * unit;
+    for (i, sk) in skills.iter().enumerate() {
+        let ry = y + i as f32 * (rh + 6.0);
+        let sel = i == cursor;
+        let col = rgba_u8(sk.color);
+        hud.rect(
+            x,
+            ry,
+            w,
+            rh,
+            if sel {
+                [54, 38, 22, 235]
+            } else {
+                [20, 17, 15, 210]
+            },
+        );
+        hud.rect_outline(
+            x,
+            ry,
+            w,
+            rh,
+            if sel { 1.8 } else { 1.0 },
+            if sel { [255, 236, 158, 255] } else { col },
+        );
+        hud.text(
+            x + 8.0,
+            ry + 5.0,
+            sc * 0.88,
+            &format!("[{}] {}", binds[i], sk.name),
+            col,
+        );
+        hud.text(
+            x + 8.0,
+            ry + 21.0 * unit,
+            sc * 0.72,
+            sk.effect.kind_label_zh(),
+            [186, 180, 166, 255],
+        );
+    }
+}
+
+fn draw_class_list(
+    hud: &mut HudRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    active: HeroClass,
+    cursor: usize,
+    sc: f32,
+) {
+    let unit = sc / 0.72;
+    let rh = 26.0 * unit;
+    for (i, &cls) in HeroClass::ALL.iter().enumerate() {
+        let ry = y + i as f32 * (rh + 4.0);
+        let sel = i == cursor;
+        let is_cur = cls == active;
+        let col = rgba_u8(cls.accent_rgba());
+        hud.rect(
+            x,
+            ry,
+            w,
+            rh,
+            if sel {
+                [56, 40, 24, 240]
+            } else {
+                [20, 17, 15, 210]
+            },
+        );
+        hud.rect_outline(
+            x,
+            ry,
+            w,
+            rh,
+            if sel { 1.8 } else { 1.0 },
+            if sel { [255, 236, 158, 255] } else { col },
+        );
+        let label = if is_cur {
+            format!("● {} ({})", cls.name_zh(), cls.resource_name_zh())
+        } else {
+            format!("  {} ({})", cls.name_zh(), cls.resource_name_zh())
+        };
+        hud.text(x + 8.0, ry + 5.0, sc * 0.82, &label, col);
+        let tag = cls.primary_attr_zh();
+        let tw = hud.measure_text(tag, sc * 0.74);
+        hud.text(
+            x + w - tw - 8.0,
+            ry + 6.0,
+            sc * 0.74,
+            tag,
+            [186, 180, 166, 255],
+        );
+    }
+}
+
+pub(crate) fn draw_wrapped_text(
+    hud: &mut HudRenderer,
+    x: f32,
+    mut y: f32,
+    max_w: f32,
+    sc: f32,
+    text: &str,
+    col: [u8; 4],
+) {
+    let lh = hud.text_height(sc) + 3.0;
+    let mut line = String::new();
+    for ch in text.chars() {
+        if ch == '\n' {
+            hud.text(x, y, sc, &line, col);
+            line.clear();
+            y += lh;
+            continue;
+        }
+        line.push(ch);
+        if hud.measure_text(&line, sc) > max_w && line.chars().count() > 1 {
+            line.pop();
+            hud.text(x, y, sc, &line, col);
+            line.clear();
+            line.push(ch);
+            y += lh;
+        }
+    }
+    if !line.is_empty() {
+        hud.text(x, y, sc, &line, col);
     }
 }
 

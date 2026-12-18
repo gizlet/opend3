@@ -628,12 +628,30 @@ pub struct DerivedStats {
 
 impl DerivedStats {
     pub fn compute(level: u32, inv: &Inventory, default_weapon_app_sno: i32) -> Self {
+        Self::compute_for_class(
+            level,
+            inv,
+            default_weapon_app_sno,
+            0,
+            [10.0, 8.0, 8.0, 9.0],
+            [3.0, 1.0, 1.0, 2.0],
+        )
+    }
+
+    pub fn compute_for_class(
+        level: u32,
+        inv: &Inventory,
+        default_weapon_app_sno: i32,
+        primary_attr_idx: u8,
+        base: [f32; 4],
+        growth: [f32; 4],
+    ) -> Self {
         let lv = level.max(1) as f32;
         let mut s = Self {
-            strength: 10.0 + (lv - 1.0) * 3.0,
-            dexterity: 8.0 + (lv - 1.0) * 1.0,
-            intelligence: 8.0 + (lv - 1.0) * 1.0,
-            vitality: 9.0 + (lv - 1.0) * 2.0,
+            strength: base[0] + (lv - 1.0) * growth[0],
+            dexterity: base[1] + (lv - 1.0) * growth[1],
+            intelligence: base[2] + (lv - 1.0) * growth[2],
+            vitality: base[3] + (lv - 1.0) * growth[3],
             max_hp: 320.0 + (lv - 1.0) * 24.0,
             armor: 4.0 + (lv - 1.0) * 1.5,
             damage_min: 28.0 + (lv - 1.0) * 4.0,
@@ -684,11 +702,16 @@ impl DerivedStats {
             }
         }
 
-        s.armor += (s.strength - 10.0).max(0.0) * 0.15;
-        let primary_mult = 1.0 + (s.strength - 10.0).max(0.0) * 0.015;
+        s.armor += (s.strength - base[0]).max(0.0) * 0.15 + (s.dexterity - base[1]).max(0.0) * 0.10;
+        let primary_val = match primary_attr_idx {
+            0 => (s.strength - base[0]).max(0.0),
+            1 => (s.dexterity - base[1]).max(0.0),
+            _ => (s.intelligence - base[2]).max(0.0),
+        };
+        let primary_mult = 1.0 + primary_val * 0.015;
         s.damage_min = (s.damage_min + bonus_dmg) * primary_mult;
         s.damage_max = (s.damage_max + bonus_dmg) * primary_mult;
-        s.max_hp = (s.max_hp + (s.vitality - 9.0).max(0.0) * 8.0) * (1.0 + life_pct * 0.01);
+        s.max_hp = (s.max_hp + (s.vitality - base[3]).max(0.0) * 8.0) * (1.0 + life_pct * 0.01);
         s.crit_chance = s.crit_chance.clamp(0.05, 0.75);
         s.move_speed_mult = 1.0 + ms_pct.clamp(0.0, 40.0) * 0.01;
         let avg = (s.damage_min + s.damage_max) * 0.5;

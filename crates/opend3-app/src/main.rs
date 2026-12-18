@@ -67,11 +67,13 @@ fn usage() -> ! {
            --test-walk           Run headless NavMesh walk/collision smoke test and exit\n\
            --test-combat         Run headless combat/AI smoke test on a packed area and exit\n\
            --test-loot           Run headless loot/equip/blacksmith/vendor/save smoke test and exit\n\
+           --test-skills         Run headless 7-class skill/affix smoke test and exit\n\
            --test-audio          Decode every packed SFX/BGM clip and verify non-silent PCM\n\
+           --class <name>        Hero class: barbarian|demonhunter|wizard|witchdoctor|monk|crusader|necromancer\n\
            --no-audio            Disable runtime audio playback\n\
            --save-dir <dir>      Directory for save.json (defaults to $GIZLET_SAVE_DIR)\n\
            --sim-ticks <n>       Advance deterministic combat AI for N ticks before --screenshot\n\
-           --ui-panel <name>     Open modal panel before --screenshot (inv|blacksmith|merchant)\n\
+           --ui-panel <name>     Open modal panel before --screenshot (inv|blacksmith|merchant|skills)\n\
            --demo-loot           Spawn sample dropped gear near hero before --screenshot\n\
            --backend <mode>      auto | gl | vk (default: auto)\n\
            --locale <code>       Preferred locale package (e.g. zhCN, enUS)\n\
@@ -109,7 +111,9 @@ pub(crate) struct Opts {
     pub(crate) test_walk: bool,
     pub(crate) test_combat: bool,
     pub(crate) test_loot: bool,
+    pub(crate) test_skills: bool,
     pub(crate) test_audio: bool,
+    pub(crate) hero_class: Option<String>,
     pub(crate) no_audio: bool,
     pub(crate) demo_loot: bool,
     pub(crate) save_dir: Option<String>,
@@ -165,7 +169,9 @@ fn parse_opts(args: &[String]) -> Opts {
             "--test-walk" => o.test_walk = true,
             "--test-combat" => o.test_combat = true,
             "--test-loot" => o.test_loot = true,
+            "--test-skills" => o.test_skills = true,
             "--test-audio" => o.test_audio = true,
+            "--class" => o.hero_class = Some(next(&mut i).to_string()),
             "--no-audio" => o.no_audio = true,
             "--demo-loot" => o.demo_loot = true,
             "--save-dir" => o.save_dir = Some(next(&mut i).to_string()),

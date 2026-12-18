@@ -1,0 +1,229 @@
+//! Parser for SNO `Power` records (group 29, version 1712) and their variable-length `TagMap`s.
+
+use crate::{
+    read_f32, read_fixed_str, read_i32, read_sno_header, read_u32, FormatError, Result, SerData,
+};
+
+pub const EXPECTED_POWER_VERSION: u32 = 1712;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TagValue {
+    Int(i32),
+    Float(f32),
+    Sno(i32),
+    Gbid(i32),
+    Formula { text: String, bytecode_len: u32 },
+    Raw { tag_type: u32, raw: u32 },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TagEntry {
+    pub id: u32,
+    pub value: TagValue,
+}
+
+#[derive(Clone, Debug)]
+pub struct Power {
+    pub version: u32,
+    pub sno_id: i32,
+    pub name: String,
+    pub icon_normal: i32,
+    pub icon_mouseover: i32,
+    pub icon_inactive: i32,
+    pub general_tags: Vec<TagEntry>,
+    pub extra_tag_count: usize,
+}
+
+impl Power {
+    pub fn parse(buf: &[u8]) -> Result<Self> {
+        let (version, sno_id) = read_sno_header(buf)?;
+        if buf.len() < 0x10 + 0x110 {
+            return Err(FormatError::Invalid("Power SNO too short".into()));
+        }
+        let name = read_fixed_str(buf, 0x10 + 0x0C, 64)?;
+        let general_slice = SerData::read(buf, 0x10 + 0x60)?.slice(buf)?;
+        let general_tags = parse_tagmap(general_slice)?;
+
+        let mut extra_tag_count = 0usize;
+        for rel in [0x50usize, 0x70, 0x80, 0x88, 0x90, 0x98] {
+            if let Ok(ser) = SerData::read(buf, 0x10 + rel) {
+                if let Ok(sub) = ser.slice(buf) {
+                    if sub.len() >= 4 {
+                        extra_tag_count += read_u32(sub, 0)? as usize;
+                    }
+                }
+            }
+        }
+
+        let icon_normal = read_i32(buf, 0x10 + 0x100)?;
+        let icon_mouseover = read_i32(buf, 0x10 + 0x104)?;
+        let icon_inactive = read_i32(buf, 0x10 + 0x108)?;
+
+        Ok(Self {
+            version,
+            sno_id,
+            name,
+            icon_normal,
+            icon_mouseover,
+            icon_inactive,
+            general_tags,
+            extra_tag_count,
+        })
+    }
+
+    pub fn formula_count(&self) -> usize {
+        self.general_tags
+            .iter()
+            .filter(|t| matches!(t.value, TagValue::Formula { .. }))
+            .count()
+    }
+
+    pub fn find_i32(&self, id: u32) -> Option<i32> {
+        self.general_tags
+            .iter()
+            .find_map(|t| match (&t.value, t.id) {
+                (TagValue::Int(v) | TagValue::Sno(v) | TagValue::Gbid(v), tid) if tid == id => {
+                    Some(*v)
+                }
+                _ => None,
+            })
+    }
+
+    pub fn find_f32(&self, id: u32) -> Option<f32> {
+        self.general_tags
+            .iter()
+            .find_map(|t| match (&t.value, t.id) {
+                (TagValue::Float(v), tid) if tid == id => Some(*v),
+                _ => None,
+            })
+    }
+
+    pub fn find_formula(&self, id: u32) -> Option<&str> {
+        self.general_tags
+            .iter()
+            .find_map(|t| match (&t.value, t.id) {
+                (TagValue::Formula { text, .. }, tid) if tid == id => Some(text.as_str()),
+                _ => None,
+            })
+    }
+}
+
+/// Parse a serialized variable-length SNO `TagMap` (types `0..=5`, including inline `Formula`).
+pub fn parse_tagmap(sub: &[u8]) -> Result<Vec<TagEntry>> {
+    if sub.len() < 4 {
+        return Ok(Vec::new());
+    }
+    let count = read_u32(sub, 0)? as usize;
+    if count > sub.len() / 8 {
+        return Err(FormatError::Invalid(format!(
+            "TagMap count {count} exceeds buffer size {}",
+            sub.len()
+        )));
+    }
+    let mut entries = Vec::with_capacity(count);
+    let mut pos = 4usize;
+    for _ in 0..count {
+        if pos + 8 > sub.len() {
+            return Err(FormatError::Invalid(
+                "TagMap truncated before header".into(),
+            ));
+        }
+        let tag_type = read_u32(sub, pos)?;
+        let id = read_u32(sub, pos + 4)?;
+        pos += 8;
+        let value = match tag_type {
+            0 => {
+                let v = read_i32(sub, pos)?;
+                pos += 4;
+                TagValue::Int(v)
+            }
+            1 => {
+                let v = read_f32(sub, pos)?;
+                pos += 4;
+                TagValue::Float(v)
+            }
+            2 => {
+                let v = read_i32(sub, pos)?;
+                pos += 4;
+                TagValue::Sno(v)
+            }
+            3 => {
+                let v = read_i32(sub, pos)?;
+                pos += 4;
+                TagValue::Gbid(v)
+            }
+            4 => {
+                if pos + 32 > sub.len() {
+                    return Err(FormatError::Invalid(
+                        "TagMap formula header truncated".into(),
+                    ));
+                }
+                let str_len = read_u32(sub, pos + 20)? as usize;
+                let code_len = read_u32(sub, pos + 28)?;
+                pos += 32;
+                let str_aligned = (str_len.saturating_add(3)) & !3;
+                let code_aligned = ((code_len as usize).saturating_add(3)) & !3;
+                let str_end = pos.saturating_add(str_len);
+                let next = pos.saturating_add(str_aligned).saturating_add(code_aligned);
+                if next > sub.len() || str_end > sub.len() {
+                    return Err(FormatError::Invalid(
+                        "TagMap formula payload truncated".into(),
+                    ));
+                }
+                let raw = &sub[pos..str_end];
+                let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                let text = String::from_utf8_lossy(&raw[..end]).into_owned();
+                pos = next;
+                TagValue::Formula {
+                    text,
+                    bytecode_len: code_len,
+                }
+            }
+            other => {
+                let raw = read_u32(sub, pos)?;
+                pos += 4;
+                TagValue::Raw {
+                    tag_type: other,
+                    raw,
+                }
+            }
+        };
+        entries.push(TagEntry { id, value });
+    }
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tagmap_with_inline_formula() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2u32.to_le_bytes()); // count
+                                                    // Entry 0: int tag
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0x502C2u32.to_le_bytes());
+        buf.extend_from_slice(&7i32.to_le_bytes());
+        // Entry 1: formula tag
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&0x41310u32.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 20]);
+        buf.extend_from_slice(&11u32.to_le_bytes()); // str_len ("SF_4 + 0.5\0")
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes()); // code_len
+        buf.extend_from_slice(b"SF_4 + 0.5\0\0");
+        buf.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+
+        let tags = parse_tagmap(&buf).unwrap();
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].value, TagValue::Int(7));
+        assert_eq!(
+            tags[1].value,
+            TagValue::Formula {
+                text: "SF_4 + 0.5".into(),
+                bytecode_len: 8
+            }
+        );
+    }
+}
