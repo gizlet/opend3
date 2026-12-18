@@ -32,7 +32,7 @@ use opend3_sim::combat::{
     AnimState, CombatInput, CombatWorld, HeroSim, MonsterStats, PopupKind, SoundEvent,
     HERO_CLEAVE_RANGE,
 };
-use opend3_sim::items::{DropKind, EquipSlot, ItemRarity, ItemTemplate};
+use opend3_sim::items::{DropKind, EquipSlot, Inventory, ItemRarity, ItemTemplate};
 use opend3_sim::quest::{filter_dialogue_for_class, LoreEntry, QuestEvent, QuestLog};
 use opend3_sim::save::{SaveData, DEFAULT_SAVE_FILE, SAVE_FORMAT_VERSION};
 use opend3_sim::skills::{HeroClass, SkillEffect};
@@ -55,6 +55,7 @@ const SCANCODE_J: usize = 13;
 const SCANCODE_K: usize = 14;
 const SCANCODE_L: usize = 15;
 const SCANCODE_M: usize = 16;
+const SCANCODE_N: usize = 17;
 const SCANCODE_O: usize = 18;
 const SCANCODE_P: usize = 19;
 const SCANCODE_R: usize = 21;
@@ -1256,6 +1257,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     let mut prev_start = false;
     let mut prev_a = false;
     let mut prev_b = false;
+    let mut prev_x = false;
     let mut prev_y = false;
     let mut prev_l1 = false;
     let mut prev_r1 = false;
@@ -1275,10 +1277,13 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         let mut toggle_map = false;
         let mut open_classes = false;
         let mut ui_confirm = false;
+        let mut ui_new_game = false;
         let mut ui_tab = false;
+        let mut ui_cycle_panel = false;
         let mut ui_salvage_bulk = false;
         let mut ui_move = (0i32, 0i32);
         let mut quick_save = false;
+        let mut silent_save = false;
         let mut switch_area: Option<&str> = None;
 
         while let Some(ev) = win.poll_event() {
@@ -1293,12 +1298,21 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 }
                 SdlEvent::KeyDown { scancode, repeat } => {
                     if scancode == SCANCODE_ESCAPE {
+                        if ui.panel == UiPanel::Title {
+                            if ui.confirm_new_game {
+                                ui.confirm_new_game = false;
+                                continue;
+                            }
+                            break 'main_loop;
+                        }
                         if ui.is_open() {
                             if ui.panel == UiPanel::Dialogue {
                                 qlog.close_dialogue();
                                 if let Some(npc_id) = qlog.pending_talk_npc.take() {
                                     if let Some(ev) = qlog.on_talk_npc(&npc_id) {
-                                        handle_quest_event(&mut world, ev, boss_def.as_ref());
+                                        if handle_quest_event(&mut world, ev, boss_def.as_ref()) {
+                                            silent_save = true;
+                                        }
                                     }
                                 }
                             }
@@ -1310,6 +1324,9 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     if !repeat {
                         if ui.is_open() {
                             match scancode {
+                                SCANCODE_N if ui.panel == UiPanel::Title && ui.has_save => {
+                                    ui_new_game = true;
+                                }
                                 SCANCODE_I => toggle_inv = true,
                                 SCANCODE_P => toggle_skills = true,
                                 SCANCODE_L => toggle_quests = true,
@@ -1400,7 +1417,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         if sel && start_btn {
             break 'main_loop;
         }
-        if sel && !prev_select {
+        if sel && !prev_select && ui.panel != UiPanel::Title {
             toggle_inv = true;
         }
         let btn_a = inp.mapped.down(Button::A);
@@ -1420,13 +1437,42 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 ui_confirm = true;
             }
             if btn_b && !prev_b {
-                ui.close();
+                if ui.panel == UiPanel::Title {
+                    ui.confirm_new_game = false;
+                } else {
+                    if ui.panel == UiPanel::Dialogue {
+                        qlog.close_dialogue();
+                        if let Some(npc_id) = qlog.pending_talk_npc.take() {
+                            if let Some(ev) = qlog.on_talk_npc(&npc_id) {
+                                if handle_quest_event(&mut world, ev, boss_def.as_ref()) {
+                                    silent_save = true;
+                                }
+                            }
+                        }
+                    }
+                    ui.close();
+                }
+            }
+            if btn_x && !prev_x && ui.panel == UiPanel::Title && ui.has_save {
+                ui_new_game = true;
             }
             if btn_y && !prev_y {
                 ui_salvage_bulk = true;
             }
             if btn_l1 && !prev_l1 {
                 ui_tab = true;
+            }
+            if btn_r1 && !prev_r1 {
+                ui_cycle_panel = true;
+            }
+            if start_btn
+                && !prev_start
+                && matches!(
+                    ui.panel,
+                    UiPanel::Inventory | UiPanel::Skills | UiPanel::Quests | UiPanel::WorldMap
+                )
+            {
+                quick_save = true;
             }
             if dpad[0] && !prev_dpad[0] {
                 ui_move.0 -= 1;
@@ -1447,10 +1493,11 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 {
                     respawn_pressed = true;
                 } else {
-                    let cur = canonical_area(&world.area_id);
-                    let idx = AREA_CYCLE.iter().position(|&a| a == cur).unwrap_or(0);
-                    switch_area = Some(AREA_CYCLE[(idx + 1) % AREA_CYCLE.len()]);
+                    toggle_map = true;
                 }
+            }
+            if btn_l1 && !prev_l1 {
+                toggle_quests = true;
             }
             if btn_a && !prev_a {
                 let near_npc = find_nearby_npc(&town_npcs, &world.area_id, world.hero.pos, 18.0)
@@ -1480,6 +1527,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         prev_start = start_btn;
         prev_a = btn_a;
         prev_b = btn_b;
+        prev_x = btn_x;
         prev_y = btn_y;
         prev_l1 = btn_l1;
         prev_r1 = btn_r1;
@@ -1517,6 +1565,50 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     .unwrap_or(0);
             }
         }
+        if ui_cycle_panel {
+            let next = match ui.panel {
+                UiPanel::Inventory => Some(UiPanel::Skills),
+                UiPanel::Skills => Some(UiPanel::Quests),
+                UiPanel::Quests => Some(UiPanel::WorldMap),
+                UiPanel::WorldMap => Some(UiPanel::Inventory),
+                _ => None,
+            };
+            if let Some(np) = next {
+                ui.open(np, &mut world);
+                if np == UiPanel::WorldMap {
+                    ui.cursor = AREA_CYCLE
+                        .iter()
+                        .position(|&a| a == canonical_area(&world.area_id))
+                        .unwrap_or(0);
+                }
+            }
+        }
+        if ui_new_game && ui.panel == UiPanel::Title && ui.has_save {
+            if !ui.confirm_new_game {
+                ui.confirm_new_game = true;
+                world.sound_events.push(SoundEvent::UiClick);
+            } else {
+                let chosen = HeroClass::from_index(ui.cursor);
+                world.hero.level = 1;
+                world.hero.xp = 0;
+                world.hero.kills = 0;
+                world.hero.inventory = Inventory::new();
+                world.summons.clear();
+                world.drops.clear();
+                let saved_lore = std::mem::take(&mut qlog.lore);
+                qlog = QuestLog::new();
+                qlog.lore = saved_lore;
+                ui.has_save = false;
+                ui.confirm_new_game = false;
+                ui.pending_class_switch = Some(chosen);
+                ui.close();
+                if let Some(ref sp) = save_path {
+                    let _ = std::fs::remove_file(sp);
+                }
+                world.sound_events.push(SoundEvent::QuestUpdate);
+                world.push_toast("已开启新的冒险", [1.0, 0.88, 0.42, 1.0]);
+            }
+        }
         if open_classes {
             ui.open(UiPanel::Skills, &mut world);
             ui.tab = 1;
@@ -1544,7 +1636,9 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                         ui.close();
                         if let Some(npc_id) = qlog.pending_talk_npc.take() {
                             if let Some(ev) = qlog.on_talk_npc(&npc_id) {
-                                handle_quest_event(&mut world, ev, boss_def.as_ref());
+                                if handle_quest_event(&mut world, ev, boss_def.as_ref()) {
+                                    silent_save = true;
+                                }
                             }
                         }
                     }
@@ -1621,13 +1715,16 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     [1.0, 0.88, 0.42, 1.0],
                 );
                 if let Some(ev) = qlog.on_interact_gizmo(&gid) {
-                    handle_quest_event(&mut world, ev, boss_def.as_ref());
+                    if handle_quest_event(&mut world, ev, boss_def.as_ref()) {
+                        silent_save = true;
+                    }
                 }
             }
         }
         if quick_save {
             if let Some(ref sp) = save_path {
                 if write_hero_save(sp, &world, &qlog, audio.is_muted()).is_ok() {
+                    ui.has_save = true;
                     world.push_toast("进度已保存", [0.55, 0.92, 0.65, 1.0]);
                 }
             } else {
@@ -1635,6 +1732,11 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     "未指定 --save-dir / GIZLET_SAVE_DIR",
                     [0.95, 0.72, 0.35, 1.0],
                 );
+            }
+        } else if silent_save {
+            if let Some(ref sp) = save_path {
+                let _ = write_hero_save(sp, &world, &qlog, audio.is_muted());
+                ui.has_save = true;
             }
         }
 
@@ -1755,12 +1857,22 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
 
         let rk = std::mem::take(&mut world.recent_kills);
         if let Some(ev) = qlog.on_kill_monster(rk) {
-            handle_quest_event(&mut world, ev, boss_def.as_ref());
+            if handle_quest_event(&mut world, ev, boss_def.as_ref()) {
+                if let Some(ref sp) = save_path {
+                    let _ = write_hero_save(sp, &world, &qlog, audio.is_muted());
+                    ui.has_save = true;
+                }
+            }
         }
         let defeated = std::mem::take(&mut world.boss_defeated_ids);
         for bid in defeated {
             if let Some(ev) = qlog.on_defeat_boss(&bid) {
-                handle_quest_event(&mut world, ev, boss_def.as_ref());
+                if handle_quest_event(&mut world, ev, boss_def.as_ref()) {
+                    if let Some(ref sp) = save_path {
+                        let _ = write_hero_save(sp, &world, &qlog, audio.is_muted());
+                        ui.has_save = true;
+                    }
+                }
             }
         }
         if world.pending_boss_phase_event.take() == Some(1) {
@@ -3204,7 +3316,7 @@ fn build_hud(
     // 7. Compact bottom hint strip
     if show_telemetry {
         let hint = if sw <= 660 {
-            "A/X/B/R1技能 Y血瓶  Sel背包 Start切图  R刷怪"
+            "A/X/B/R1技能 Y血瓶 L1任务 Sel背包 Start地图"
         } else {
             "WASD移动 J/K/Spc/U技能 F血瓶 G拾取/交互 I背包 P技能/C换职 L任务 M地图 1-4切图 F5存档 O静音"
         };
@@ -3643,7 +3755,11 @@ fn spawn_configured_boss(world: &mut CombatWorld, boss_def: Option<&PackedBossDe
     }
 }
 
-fn handle_quest_event(world: &mut CombatWorld, ev: QuestEvent, boss_def: Option<&PackedBossDef>) {
+fn handle_quest_event(
+    world: &mut CombatWorld,
+    ev: QuestEvent,
+    boss_def: Option<&PackedBossDef>,
+) -> bool {
     match ev {
         QuestEvent::StepAdvanced {
             next_step_title,
@@ -3658,6 +3774,7 @@ fn handle_quest_event(world: &mut CombatWorld, ev: QuestEvent, boss_def: Option<
             if should_spawn_boss.is_some() && world.area_id == "cathedral" {
                 spawn_configured_boss(world, boss_def);
             }
+            false
         }
         QuestEvent::QuestCompleted {
             quest_title,
@@ -3674,6 +3791,7 @@ fn handle_quest_event(world: &mut CombatWorld, ev: QuestEvent, boss_def: Option<
                 ),
                 [1.0, 0.68, 0.24, 1.0],
             );
+            true
         }
     }
 }

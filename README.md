@@ -57,7 +57,7 @@ cargo zigbuild --target aarch64-unknown-linux-gnu.2.38 --release --workspace --f
 ## Key Controls & CLI Options
 
 - **Movement & combat**: `WASD` move, `J` / `K` / `Space` / `U` skills (`A` / `X` / `B` / `R1` on gamepad), `F` potion (`Y`), `G` interact/loot (`A`).
-- **Panels & shortcuts**: `I` inventory/paperdoll, `P` skills, `C` switch class, `L` quest & lore journal, `M` Act I world map / waypoints, `1`–`4` jump between areas (`tristram`, `cathedral`, `cain`, `inn`), `F5` save, `O` mute audio, `Esc` close panel / skip dialogue.
+- **Panels & shortcuts**: `I` inventory/paperdoll, `P` skills, `C` switch class, `L` quest & lore journal, `M` Act I world map / waypoints, `1`–`4` jump between areas (`tristram`, `cathedral`, `cain`, `inn`), `F5` save, `O` mute audio, `Esc` close panel / skip dialogue (on Title with an existing save: `A`/`Enter` resume, `X`/`N` twice for a new game). On gamepad: `L1` quests (or sub-tab inside a menu), `Select` inventory, `Start` world map (or manual save inside a menu; respawn when dead/wave cleared), `R1` cycle menus (`Inventory → Skills → Quests → WorldMap`), `B` close / skip dialogue, `Select+Start` save & quit.
 - **Useful `world` flags**: `--class barbarian|demonhunter|wizard|witchdoctor|monk|crusader|necromancer`, `--title`, `--demo-gear`, `--demo-loot`, `--spawn-boss`, `--ui-panel inv|blacksmith|merchant|skills|quests|dialogue|title|map`, `--sim-ticks <n>`, `--screenshot <ppm>`, `--no-audio`, `--save-dir <dir>`, `--width` / `--height` / `--render-width` / `--render-height`.
 
 ## License
