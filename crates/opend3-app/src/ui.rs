@@ -1,0 +1,852 @@
+//! Diablo-style modal overlays (Inventory & Stats, Blacksmith, Merchant) and
+//! world-projected ground drop labels, Town NPC badges, and toast notifications.
+
+use opend3_pack::{npc_role, PackedTownNpc};
+use opend3_render::hud::HudRenderer;
+use opend3_render::math::{project_to_screen, Mat4};
+use opend3_sim::combat::{CombatWorld, SoundEvent};
+use opend3_sim::items::{
+    default_craft_recipes, roll_vendor_stock, CraftRecipe, DropKind, EquipSlot, ItemInstance,
+    BACKPACK_CAPACITY, EQUIP_SLOT_COUNT,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiPanel {
+    None,
+    Inventory,
+    Blacksmith,
+    Merchant,
+}
+
+impl UiPanel {
+    pub fn parse(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "inv" | "inventory" | "bag" => Self::Inventory,
+            "bs" | "blacksmith" | "smith" => Self::Blacksmith,
+            "merch" | "merchant" | "shop" | "vendor" => Self::Merchant,
+            _ => Self::None,
+        }
+    }
+}
+
+pub struct UiState {
+    pub panel: UiPanel,
+    /// `0` = primary tab (Bag / Salvage / Buy), `1` = secondary tab (Equipped / Craft / Sell).
+    pub tab: u8,
+    pub cursor: usize,
+    pub recipes: Vec<CraftRecipe>,
+    pub vendor_stock: Vec<ItemInstance>,
+    pub vendor_level: u32,
+    rng: u64,
+}
+
+impl UiState {
+    pub fn new() -> Self {
+        Self {
+            panel: UiPanel::None,
+            tab: 0,
+            cursor: 0,
+            recipes: default_craft_recipes(),
+            vendor_stock: Vec::new(),
+            vendor_level: 0,
+            rng: 0x517C_C1B7_2722_0A95,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.panel != UiPanel::None
+    }
+
+    pub fn open(&mut self, panel: UiPanel, world: &mut CombatWorld) {
+        self.panel = panel;
+        self.tab = 0;
+        self.cursor = 0;
+        if panel == UiPanel::Merchant && self.vendor_level != world.hero.level {
+            self.vendor_stock =
+                roll_vendor_stock(&mut self.rng, world.hero.level, &world.item_templates);
+            self.vendor_level = world.hero.level;
+        }
+        if panel != UiPanel::None {
+            world.sound_events.push(SoundEvent::UiOpen);
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.panel = UiPanel::None;
+    }
+
+    pub fn move_cursor(&mut self, dx: i32, dy: i32, world: &CombatWorld) {
+        let len = self.active_list_len(world);
+        if len == 0 {
+            self.cursor = 0;
+            return;
+        }
+        let cols: i32 = match (self.panel, self.tab) {
+            (UiPanel::Inventory, 0) | (UiPanel::Blacksmith, 0) | (UiPanel::Merchant, 1) => 4,
+            _ => 1,
+        };
+        let next = (self.cursor as i32 + dx + dy * cols).clamp(0, (len as i32) - 1);
+        self.cursor = next as usize;
+    }
+
+    pub fn toggle_tab(&mut self, world: &mut CombatWorld) {
+        self.tab = 1 - self.tab;
+        self.cursor = 0;
+        world.sound_events.push(SoundEvent::UiClick);
+    }
+
+    pub fn confirm(&mut self, world: &mut CombatWorld) {
+        match (self.panel, self.tab) {
+            (UiPanel::Inventory, 0) => {
+                if let Some(name) = world.hero.inventory.equip_from_bag(self.cursor) {
+                    world.hero.recompute_stats(&world.exp_table);
+                    world.sound_events.push(SoundEvent::ItemEquip);
+                    world.push_toast(format!("已装备：{name}"), [0.95, 0.85, 0.45, 1.0]);
+                }
+            }
+            (UiPanel::Inventory, 1) => {
+                if let Some(slot) = EquipSlot::from_u8(self.cursor as u8) {
+                    if world.hero.inventory.unequip_slot(slot) {
+                        world.hero.recompute_stats(&world.exp_table);
+                        world.sound_events.push(SoundEvent::ItemEquip);
+                        world.push_toast("已卸下装备", [0.85, 0.85, 0.85, 1.0]);
+                    }
+                }
+            }
+            (UiPanel::Blacksmith, 0) => {
+                if let Some((name, g)) = world.hero.inventory.salvage_from_bag(self.cursor) {
+                    world.sound_events.push(SoundEvent::ItemEquip);
+                    world.push_toast(
+                        format!(
+                            "分解 {name}: +{}零件 +{}奥尘 +{}水晶",
+                            g.reusable_parts, g.arcane_dust, g.veiled_crystal
+                        ),
+                        [0.45, 0.88, 1.0, 1.0],
+                    );
+                }
+            }
+            (UiPanel::Blacksmith, 1) => {
+                if let Some(recipe) = self.recipes.get(self.cursor).cloned() {
+                    match world.hero.inventory.craft(
+                        &recipe,
+                        world.hero.level,
+                        &world.item_templates,
+                        &mut self.rng,
+                    ) {
+                        Ok(item) => {
+                            let col = item.rarity.color_rgba();
+                            let name = item.display_name();
+                            world.sound_events.push(SoundEvent::ItemDrop(item.rarity));
+                            world.push_toast(format!("锻造成功：{name}"), col);
+                        }
+                        Err(msg) => world.push_toast(msg, [1.0, 0.35, 0.3, 1.0]),
+                    }
+                }
+            }
+            (UiPanel::Merchant, 0) => {
+                if let Some(item) = self.vendor_stock.get(self.cursor).cloned() {
+                    match world.hero.inventory.buy_item(&item) {
+                        Ok(name) => {
+                            let col = item.rarity.color_rgba();
+                            world.sound_events.push(SoundEvent::GoldPickup);
+                            world.push_toast(format!("购买：{name}"), col);
+                        }
+                        Err(msg) => world.push_toast(msg, [1.0, 0.35, 0.3, 1.0]),
+                    }
+                }
+            }
+            (UiPanel::Merchant, 1) => {
+                if let Some((name, val)) = world.hero.inventory.sell_from_bag(self.cursor) {
+                    world.sound_events.push(SoundEvent::GoldPickup);
+                    world.push_toast(format!("出售 {name} (+{val} 金币)"), [1.0, 0.86, 0.3, 1.0]);
+                }
+            }
+            _ => {}
+        }
+        let len = self.active_list_len(world);
+        if len == 0 {
+            self.cursor = 0;
+        } else {
+            self.cursor = self.cursor.min(len - 1);
+        }
+    }
+
+    pub fn salvage_bulk(&mut self, world: &mut CombatWorld) {
+        if !matches!(self.panel, UiPanel::Inventory | UiPanel::Blacksmith) {
+            return;
+        }
+        let (n, g) = world.hero.inventory.salvage_all_common_magic();
+        if n > 0 {
+            world.sound_events.push(SoundEvent::ItemEquip);
+            world.push_toast(
+                format!(
+                    "批量分解 {n} 件：+{}零件 +{}奥尘",
+                    g.reusable_parts, g.arcane_dust
+                ),
+                [0.45, 0.88, 1.0, 1.0],
+            );
+            self.cursor = self
+                .cursor
+                .min(world.hero.inventory.bag.len().saturating_sub(1));
+        } else {
+            world.push_toast("没有可分解的白/蓝装", [0.8, 0.8, 0.8, 1.0]);
+        }
+    }
+
+    fn active_list_len(&self, world: &CombatWorld) -> usize {
+        match (self.panel, self.tab) {
+            (UiPanel::None, _) => 0,
+            (UiPanel::Inventory, 0) | (UiPanel::Blacksmith, 0) | (UiPanel::Merchant, 1) => {
+                world.hero.inventory.bag.len()
+            }
+            (UiPanel::Inventory, 1) => EQUIP_SLOT_COUNT,
+            (UiPanel::Blacksmith, 1) => self.recipes.len(),
+            (UiPanel::Merchant, 0) => self.vendor_stock.len(),
+            _ => 0,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_world_overlays(
+    hud: &mut HudRenderer,
+    world: &CombatWorld,
+    town_npcs: &[PackedTownNpc],
+    vp: &Mat4,
+    sw: f32,
+    sh: f32,
+    scale: f32,
+    hide_labels: bool,
+) {
+    let hpos = world.hero.pos;
+    if !hide_labels {
+        // Town NPC overhead nameplates
+        for npc in town_npcs {
+            if npc.area_id != world.area_id {
+                continue;
+            }
+            if let Some([sx, sy]) = project_to_screen(
+                vp,
+                [npc.pos[0], npc.pos[1], npc.pos[2] + 10.2],
+                sw as u32,
+                sh as u32,
+            ) {
+                let d2 = (npc.pos[0] - hpos[0]).powi(2) + (npc.pos[1] - hpos[1]).powi(2);
+                let near = d2 <= 18.0 * 18.0;
+                let label = if near {
+                    format!("{} [G/A {}]", npc.name, npc.title)
+                } else {
+                    format!("{} · {}", npc.name, npc.title)
+                };
+                let sc = scale * 0.72;
+                let tw = hud.measure_text(&label, sc);
+                let th = hud.text_height(sc);
+                let bx = sx - tw * 0.5 - 5.0;
+                let by = sy - th - 4.0;
+                let col = match npc.role {
+                    npc_role::BLACKSMITH => [255, 198, 92, 255],
+                    npc_role::MERCHANT => [128, 232, 168, 255],
+                    _ => [245, 224, 128, 255],
+                };
+                hud.rect(bx, by, tw + 10.0, th + 6.0, [14, 12, 10, 210]);
+                hud.rect_outline(bx, by, tw + 10.0, th + 6.0, 1.0, col);
+                hud.text(bx + 5.0, by + 3.0, sc, &label, col);
+            }
+        }
+
+        // Ground item labels (highlight closest pickupable drop)
+        let nearest = world.nearest_item_drop(hpos, 14.0);
+        let mut shown = 0usize;
+        for (i, drop) in world.drops.iter().enumerate() {
+            let DropKind::Item(ref item) = drop.kind else {
+                continue;
+            };
+            if shown >= 8 && nearest != Some(i) {
+                continue;
+            }
+            let d2 = (drop.pos[0] - hpos[0]).powi(2) + (drop.pos[1] - hpos[1]).powi(2);
+            if d2 > 68.0 * 68.0 {
+                continue;
+            }
+            if let Some([sx, sy]) = project_to_screen(
+                vp,
+                [drop.pos[0], drop.pos[1], drop.pos[2] + 3.2],
+                sw as u32,
+                sh as u32,
+            ) {
+                let sc = scale * 0.68;
+                let is_near = nearest == Some(i);
+                let label = if is_near {
+                    format!("[G] {}", item.display_name())
+                } else {
+                    item.display_name()
+                };
+                let tw = hud.measure_text(&label, sc);
+                let th = hud.text_height(sc);
+                let bx = (sx - tw * 0.5 - 4.0).clamp(6.0, sw - tw - 14.0);
+                let by = (sy - th - 4.0).clamp(38.0 * scale, sh - 88.0 * scale);
+                let c = rgba_u8(item.rarity.color_rgba());
+                hud.rect(
+                    bx,
+                    by,
+                    tw + 8.0,
+                    th + 5.0,
+                    [10, 9, 8, if is_near { 235 } else { 195 }],
+                );
+                hud.rect_outline(
+                    bx,
+                    by,
+                    tw + 8.0,
+                    th + 5.0,
+                    if is_near { 1.5 } else { 1.0 },
+                    c,
+                );
+                hud.text(bx + 4.0, by + 2.5, sc, &label, c);
+                shown += 1;
+            }
+        }
+    }
+
+    // Compact toast stack on mid-left above bottom bar
+    let mut ty = sh - 102.0 * scale;
+    let sc = scale * 0.72;
+    for toast in world.toasts.iter().rev() {
+        let fade = (1.0 - (toast.age / toast.max_age - 0.7).max(0.0) / 0.3).clamp(0.0, 1.0);
+        let tw = hud.measure_text(&toast.text, sc);
+        let th = hud.text_height(sc);
+        let x = 12.0 * scale;
+        let a = (fade * 220.0) as u8;
+        let mut c = rgba_u8(toast.color);
+        c[3] = (fade * 255.0) as u8;
+        hud.rect(x, ty - th - 4.0, tw + 10.0, th + 6.0, [12, 10, 9, a]);
+        hud.text(x + 5.0, ty - th - 1.0, sc, &toast.text, c);
+        ty -= th + 9.0;
+    }
+}
+
+pub fn draw_modal_panel(
+    hud: &mut HudRenderer,
+    ui: &UiState,
+    world: &CombatWorld,
+    sw: f32,
+    sh: f32,
+    scale: f32,
+) {
+    if ui.panel == UiPanel::None {
+        return;
+    }
+    hud.rect(0.0, 0.0, sw, sh, [4, 3, 3, 140]);
+    let pw = (sw * 0.84).min(680.0);
+    let ph = (sh * 0.76).min(460.0);
+    let px = (sw - pw) * 0.5;
+    let py = (sh - ph) * 0.5 - 8.0 * scale;
+    let title = match ui.panel {
+        UiPanel::Inventory => "角色与背包",
+        UiPanel::Blacksmith => "铁匠铺 · 海德格",
+        UiPanel::Merchant => "商人 · 塔什",
+        UiPanel::None => "",
+    };
+    hud.panel(px, py, pw, ph, title, scale);
+
+    let sc = scale * 0.72;
+    let body_y = py + 32.0 * scale;
+    let body_h = ph - 58.0 * scale;
+
+    // Resource header strip
+    let m = world.hero.inventory.materials;
+    let res_line = format!(
+        "金币:{} 零件:{} 奥尘:{} 水晶:{} 魂:{} 袋:{}/{}",
+        world.hero.inventory.gold,
+        m.reusable_parts,
+        m.arcane_dust,
+        m.veiled_crystal,
+        m.forgotten_soul,
+        world.hero.inventory.bag.len(),
+        BACKPACK_CAPACITY
+    );
+    hud.text(
+        px + 12.0 * scale,
+        body_y,
+        sc * 0.92,
+        &res_line,
+        [242, 206, 98, 255],
+    );
+
+    // Tabs
+    let (t0, t1) = match ui.panel {
+        UiPanel::Inventory => ("背包", "已装备"),
+        UiPanel::Blacksmith => ("分解", "锻造"),
+        UiPanel::Merchant => ("购买", "出售"),
+        UiPanel::None => ("", ""),
+    };
+    let tab_y = body_y + 18.0 * scale;
+    draw_tab(
+        hud,
+        px + 12.0 * scale,
+        tab_y,
+        78.0 * scale,
+        20.0 * scale,
+        t0,
+        ui.tab == 0,
+        sc,
+    );
+    draw_tab(
+        hud,
+        px + 96.0 * scale,
+        tab_y,
+        78.0 * scale,
+        20.0 * scale,
+        t1,
+        ui.tab == 1,
+        sc,
+    );
+
+    let content_y = tab_y + 26.0 * scale;
+    let content_h = (body_h - 46.0 * scale).max(60.0);
+    let left_x = px + 12.0 * scale;
+    let left_w = pw * 0.56 - 16.0 * scale;
+    let right_x = left_x + left_w + 10.0 * scale;
+    let right_w = pw - left_w - 34.0 * scale;
+
+    // Left column: grid or list
+    let selected_item: Option<&ItemInstance> = match (ui.panel, ui.tab) {
+        (UiPanel::Inventory, 0) | (UiPanel::Blacksmith, 0) | (UiPanel::Merchant, 1) => {
+            draw_bag_grid(
+                hud,
+                left_x,
+                content_y,
+                left_w,
+                content_h,
+                &world.hero.inventory.bag,
+                ui.cursor,
+                sc,
+            );
+            world.hero.inventory.bag.get(ui.cursor)
+        }
+        (UiPanel::Inventory, 1) => {
+            draw_equipped_list(hud, left_x, content_y, left_w, world, ui.cursor, sc);
+            EquipSlot::from_u8(ui.cursor as u8).and_then(|s| world.hero.inventory.equipped_at(s))
+        }
+        (UiPanel::Blacksmith, 1) => {
+            draw_recipe_list(hud, left_x, content_y, left_w, &ui.recipes, ui.cursor, sc);
+            None
+        }
+        (UiPanel::Merchant, 0) => {
+            draw_vendor_list(
+                hud,
+                left_x,
+                content_y,
+                left_w,
+                &ui.vendor_stock,
+                ui.cursor,
+                sc,
+            );
+            ui.vendor_stock.get(ui.cursor)
+        }
+        _ => None,
+    };
+
+    // Right column: stats summary + item tooltip
+    hud.rect(right_x, content_y, right_w, content_h, [20, 16, 14, 215]);
+    hud.rect_outline(
+        right_x,
+        content_y,
+        right_w,
+        content_h,
+        1.0,
+        [96, 74, 42, 220],
+    );
+    let mut iy = content_y + 7.0 * scale;
+    let st = world.hero.stats;
+    let stat_lines = [
+        format!("Lv.{} 野蛮人   DPS {:.0}", world.hero.level, st.dps),
+        format!("生命 {:.0}   护甲 {:.0}", st.max_hp, st.armor),
+        format!(
+            "力 {:.0}  敏 {:.0}  智 {:.0}  体 {:.0}",
+            st.strength, st.dexterity, st.intelligence, st.vitality
+        ),
+        format!(
+            "暴击 {:.1}%  暴伤 +{:.0}%",
+            st.crit_chance * 100.0,
+            st.crit_damage * 100.0
+        ),
+    ];
+    for line in &stat_lines {
+        hud.text(
+            right_x + 8.0 * scale,
+            iy,
+            sc * 0.88,
+            line,
+            [226, 218, 200, 255],
+        );
+        iy += 15.0 * scale;
+    }
+    hud.rect(
+        right_x + 6.0 * scale,
+        iy + 2.0,
+        right_w - 12.0 * scale,
+        1.0,
+        [92, 72, 42, 200],
+    );
+    iy += 8.0 * scale;
+
+    if let Some(it) = selected_item {
+        let col = rgba_u8(it.rarity.color_rgba());
+        hud.text(
+            right_x + 8.0 * scale,
+            iy,
+            sc * 0.94,
+            &it.display_name(),
+            col,
+        );
+        iy += 16.0 * scale;
+        hud.text(
+            right_x + 8.0 * scale,
+            iy,
+            sc * 0.82,
+            &format!("{} · iLv.{}", it.slot.label_zh(), it.item_level),
+            [180, 172, 158, 255],
+        );
+        iy += 14.0 * scale;
+        if it.dmg_max > 0.0 {
+            hud.text(
+                right_x + 8.0 * scale,
+                iy,
+                sc * 0.86,
+                &format!(
+                    "伤害 {:.0}-{:.0}  ({:.2}/s)",
+                    it.dmg_min, it.dmg_max, it.aps
+                ),
+                [248, 240, 224, 255],
+            );
+            iy += 14.0 * scale;
+        }
+        if it.armor > 0.0 {
+            hud.text(
+                right_x + 8.0 * scale,
+                iy,
+                sc * 0.86,
+                &format!("护甲 {:.0}", it.armor),
+                [248, 240, 224, 255],
+            );
+            iy += 14.0 * scale;
+        }
+        for af in &it.affixes {
+            hud.text(
+                right_x + 8.0 * scale,
+                iy,
+                sc * 0.82,
+                &af.kind.format_zh(af.value),
+                [122, 168, 255, 255],
+            );
+            iy += 13.5 * scale;
+        }
+        let price_line = if ui.panel == UiPanel::Merchant && ui.tab == 0 {
+            format!("售价: {} 金币", it.buy_value())
+        } else {
+            format!("回收: {} 金币", it.sell_value)
+        };
+        hud.text(
+            right_x + 8.0 * scale,
+            iy + 3.0,
+            sc * 0.82,
+            &price_line,
+            [242, 206, 98, 255],
+        );
+    } else if ui.panel == UiPanel::Blacksmith && ui.tab == 1 {
+        if let Some(r) = ui.recipes.get(ui.cursor) {
+            hud.text(
+                right_x + 8.0 * scale,
+                iy,
+                sc * 0.92,
+                &r.name,
+                rgba_u8(r.rarity.color_rgba()),
+            );
+            iy += 18.0 * scale;
+            hud.text(
+                right_x + 8.0 * scale,
+                iy,
+                sc * 0.82,
+                &format!(
+                    "消耗: {} 金币 / {} 零件 / {} 奥尘 / {} 水晶",
+                    r.gold_cost, r.parts_cost, r.dust_cost, r.crystal_cost
+                ),
+                [226, 208, 168, 255],
+            );
+        }
+    } else {
+        hud.text(
+            right_x + 8.0 * scale,
+            iy,
+            sc * 0.84,
+            "未选中物品",
+            [150, 144, 134, 255],
+        );
+    }
+
+    // Bottom hint strip
+    let hint = match ui.panel {
+        UiPanel::Inventory => "方向:选 Enter/A:装卸 Tab/L1:切页 Y:全拆白蓝 Esc/I:关",
+        UiPanel::Blacksmith => "方向:选 Enter/A:分解/锻造 Tab/L1:切页 Y:全拆白蓝 Esc:关",
+        UiPanel::Merchant => "方向:选 Enter/A:买卖 Tab/L1:切页 Esc:关",
+        UiPanel::None => "",
+    };
+    let hw = hud.measure_text(hint, sc * 0.82);
+    hud.text(
+        px + (pw - hw) * 0.5,
+        py + ph - 20.0 * scale,
+        sc * 0.82,
+        hint,
+        [208, 198, 178, 255],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tab(
+    hud: &mut HudRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: &str,
+    active: bool,
+    sc: f32,
+) {
+    let bg = if active {
+        [72, 42, 22, 240]
+    } else {
+        [24, 20, 18, 210]
+    };
+    let rim = if active {
+        [230, 184, 88, 255]
+    } else {
+        [92, 74, 46, 200]
+    };
+    let tc = if active {
+        [252, 232, 176, 255]
+    } else {
+        [176, 166, 150, 255]
+    };
+    hud.rect(x, y, w, h, bg);
+    hud.rect_outline(x, y, w, h, if active { 1.5 } else { 1.0 }, rim);
+    let tw = hud.measure_text(label, sc * 0.9);
+    let th = hud.text_height(sc * 0.9);
+    hud.text(x + (w - tw) * 0.5, y + (h - th) * 0.5, sc * 0.9, label, tc);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bag_grid(
+    hud: &mut HudRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    bag: &[ItemInstance],
+    cursor: usize,
+    sc: f32,
+) {
+    const COLS: usize = 4;
+    const ROWS: usize = 6;
+    let gap = 4.0;
+    let cw = (w - gap * (COLS as f32 - 1.0)) / COLS as f32;
+    let ch = (h - gap * (ROWS as f32 - 1.0)) / ROWS as f32;
+    for i in 0..BACKPACK_CAPACITY {
+        let r = i / COLS;
+        let c = i % COLS;
+        let cx = x + c as f32 * (cw + gap);
+        let cy = y + r as f32 * (ch + gap);
+        let sel = i == cursor && i < bag.len();
+        if let Some(it) = bag.get(i) {
+            let col = rgba_u8(it.rarity.color_rgba());
+            hud.rect(cx, cy, cw, ch, [30, 24, 20, 235]);
+            hud.rect_outline(
+                cx,
+                cy,
+                cw,
+                ch,
+                if sel { 2.2 } else { 1.2 },
+                if sel { [255, 244, 180, 255] } else { col },
+            );
+            let short = truncate_chars(&it.name, 5);
+            hud.text(cx + 4.0, cy + 4.0, sc * 0.78, &short, col);
+            hud.text(
+                cx + 4.0,
+                cy + ch - 13.0 * (sc / 0.72),
+                sc * 0.66,
+                it.slot.label_zh(),
+                [182, 174, 160, 255],
+            );
+        } else {
+            hud.rect(cx, cy, cw, ch, [18, 15, 13, 190]);
+            hud.rect_outline(cx, cy, cw, ch, 1.0, [58, 48, 34, 170]);
+        }
+    }
+}
+
+fn draw_equipped_list(
+    hud: &mut HudRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    world: &CombatWorld,
+    cursor: usize,
+    sc: f32,
+) {
+    let rh = 22.0 * (sc / 0.72);
+    for (i, slot) in EquipSlot::ALL.iter().enumerate() {
+        let ry = y + i as f32 * (rh + 2.0);
+        let sel = i == cursor;
+        hud.rect(
+            x,
+            ry,
+            w,
+            rh,
+            if sel {
+                [54, 38, 22, 235]
+            } else {
+                [20, 17, 15, 210]
+            },
+        );
+        hud.rect_outline(
+            x,
+            ry,
+            w,
+            rh,
+            if sel { 1.6 } else { 1.0 },
+            if sel {
+                [248, 212, 118, 255]
+            } else {
+                [70, 56, 36, 190]
+            },
+        );
+        hud.text(
+            x + 6.0,
+            ry + 4.0,
+            sc * 0.8,
+            slot.label_zh(),
+            [196, 182, 154, 255],
+        );
+        if let Some(it) = world.hero.inventory.equipped_at(*slot) {
+            let col = rgba_u8(it.rarity.color_rgba());
+            let name = truncate_chars(&it.display_name(), 12);
+            hud.text(x + 56.0 * (sc / 0.72), ry + 4.0, sc * 0.8, &name, col);
+        } else {
+            hud.text(
+                x + 56.0 * (sc / 0.72),
+                ry + 4.0,
+                sc * 0.78,
+                "— 空 —",
+                [110, 104, 96, 255],
+            );
+        }
+    }
+}
+
+fn draw_recipe_list(
+    hud: &mut HudRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    recipes: &[CraftRecipe],
+    cursor: usize,
+    sc: f32,
+) {
+    let rh = 28.0 * (sc / 0.72);
+    for (i, r) in recipes.iter().enumerate() {
+        let ry = y + i as f32 * (rh + 4.0);
+        let sel = i == cursor;
+        let col = rgba_u8(r.rarity.color_rgba());
+        hud.rect(
+            x,
+            ry,
+            w,
+            rh,
+            if sel {
+                [54, 38, 22, 235]
+            } else {
+                [20, 17, 15, 210]
+            },
+        );
+        hud.rect_outline(
+            x,
+            ry,
+            w,
+            rh,
+            if sel { 1.8 } else { 1.0 },
+            if sel { [255, 236, 158, 255] } else { col },
+        );
+        hud.text(x + 8.0, ry + 6.0, sc * 0.84, &r.name, col);
+    }
+}
+
+fn draw_vendor_list(
+    hud: &mut HudRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    stock: &[ItemInstance],
+    cursor: usize,
+    sc: f32,
+) {
+    let rh = 26.0 * (sc / 0.72);
+    for (i, it) in stock.iter().enumerate() {
+        let ry = y + i as f32 * (rh + 3.0);
+        let sel = i == cursor;
+        let col = rgba_u8(it.rarity.color_rgba());
+        hud.rect(
+            x,
+            ry,
+            w,
+            rh,
+            if sel {
+                [54, 38, 22, 235]
+            } else {
+                [20, 17, 15, 210]
+            },
+        );
+        hud.rect_outline(
+            x,
+            ry,
+            w,
+            rh,
+            if sel { 1.8 } else { 1.0 },
+            if sel { [255, 236, 158, 255] } else { col },
+        );
+        hud.text(
+            x + 8.0,
+            ry + 5.0,
+            sc * 0.8,
+            &truncate_chars(&it.display_name(), 11),
+            col,
+        );
+        let price = format!("{}G", it.buy_value());
+        let pw = hud.measure_text(&price, sc * 0.78);
+        hud.text(
+            x + w - pw - 8.0,
+            ry + 5.0,
+            sc * 0.78,
+            &price,
+            [242, 206, 98, 255],
+        );
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn rgba_u8(c: [f32; 4]) -> [u8; 4] {
+    [
+        (c[0].clamp(0.0, 1.0) * 255.0) as u8,
+        (c[1].clamp(0.0, 1.0) * 255.0) as u8,
+        (c[2].clamp(0.0, 1.0) * 255.0) as u8,
+        (c[3].clamp(0.0, 1.0) * 255.0) as u8,
+    ]
+}

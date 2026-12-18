@@ -2,6 +2,7 @@
 //! weapon attachments, M2a combat/AI (`opend3-sim`), live area switching, and Diablo-style HUD.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use game_kit_gfx::{GfxDevice, RenderTargetId};
@@ -14,19 +15,25 @@ use opend3_pack::preset::{
     collect_scene_props, load_area_preset, resolve_area_title, resolve_hero_appearance_sno,
 };
 use opend3_pack::{
-    PackRuntime, PackedAnimClip, PackedMonsterArchetype, ANIM_IDLE, ANIM_SLOT_COUNT,
+    npc_role, PackRuntime, PackedAnimClip, PackedItemTemplate, PackedMonsterArchetype,
+    PackedTownNpc, ANIM_IDLE, ANIM_SLOT_COUNT,
 };
 use opend3_render::hud::MINIMAP_SIZE;
 use opend3_render::math::{
     from_quat_pos_scale, mul_mat4, project_to_screen, rotation_z, translation, Mat4,
 };
 use opend3_render::skin::{SkinInstance, SkinTemplate};
-use opend3_render::{CullSphere, DrawCall, FrameStats, GpuAppearance, Renderer};
+use opend3_render::{CullSphere, DrawCall, FrameStats, FxBeam, FxOrb, GpuAppearance, Renderer};
 use opend3_sim::combat::{
-    AnimState, CombatInput, CombatWorld, HeroSim, MonsterStats, PopupKind, HERO_CLEAVE_RANGE,
-    HERO_WW_MIN_FURY, HERO_WW_RANGE,
+    AnimState, CombatInput, CombatWorld, HeroSim, MonsterStats, PopupKind, SoundEvent,
+    HERO_CLEAVE_RANGE, HERO_WW_MIN_FURY, HERO_WW_RANGE,
 };
+use opend3_sim::items::{DropKind, EquipSlot, ItemRarity, ItemTemplate};
+use opend3_sim::save::{SaveData, DEFAULT_SAVE_FILE, SAVE_FORMAT_VERSION};
 use opend3_sim::{NavTile, NavWorld};
+
+use crate::audio::{verify_audio_pack, GameAudio};
+use crate::ui::{draw_modal_panel, draw_world_overlays, UiPanel, UiState};
 
 use crate::{
     make_frame, Opts, SCANCODE_A, SCANCODE_D, SCANCODE_DOWN, SCANCODE_E, SCANCODE_EQUALS,
@@ -35,15 +42,22 @@ use crate::{
 };
 
 const SCANCODE_F: usize = 9;
+const SCANCODE_G: usize = 10;
+const SCANCODE_I: usize = 12;
 const SCANCODE_J: usize = 13;
 const SCANCODE_K: usize = 14;
 const SCANCODE_L: usize = 15;
+const SCANCODE_M: usize = 16;
 const SCANCODE_R: usize = 21;
+const SCANCODE_Y: usize = 28;
 const SCANCODE_1: usize = 30;
 const SCANCODE_2: usize = 31;
 const SCANCODE_3: usize = 32;
 const SCANCODE_4: usize = 33;
+const SCANCODE_RETURN: usize = 40;
+const SCANCODE_TAB: usize = 43;
 const SCANCODE_SPACE: usize = 44;
+const SCANCODE_F5: usize = 62;
 
 const AREA_CYCLE: &[&str] = &["tristram", "cathedral", "cain", "inn"];
 const WAVE_MONSTER_COUNT: usize = 12;
@@ -151,7 +165,7 @@ fn prepare_area(source: &WorldSource, area_name: &str, no_props: bool) -> Result
                 });
                 tile_apps_meta.push((t.app_sno, t.origin_x, t.origin_y));
             }
-            let props = if no_props {
+            let mut props: Vec<PropInstance> = if no_props {
                 Vec::new()
             } else {
                 area.props
@@ -167,6 +181,18 @@ fn prepare_area(source: &WorldSource, area_name: &str, no_props: bool) -> Result
                     })
                     .collect()
             };
+            for (ni, npc) in pack.catalog.town_npcs().into_iter().enumerate() {
+                if npc.area_id == area.id && npc.app_sno > 0 {
+                    props.push(PropInstance {
+                        app_sno: npc.app_sno,
+                        model: from_quat_pos_scale(rotation_z(npc.yaw), npc.pos, 1.0),
+                        pos: npc.pos,
+                        has_shadow: true,
+                        idle_anim_sno: npc.idle_anim_sno,
+                        phase_offset: (ni as f32) * 0.9,
+                    });
+                }
+            }
             Ok(AreaMeta {
                 area_id: area.id.clone(),
                 area_title: area.title.clone(),
@@ -442,6 +468,62 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         WorldSource::Casc(_) => Vec::new(),
     };
 
+    let (item_templates, exp_table, town_npcs) = match &source {
+        WorldSource::Pack(pack) => (
+            convert_item_templates(&pack.catalog.items()),
+            pack.catalog.exp_table(),
+            pack.catalog.town_npcs(),
+        ),
+        WorldSource::Casc(_) => (Vec::new(), Vec::new(), Vec::new()),
+    };
+
+    if opts.test_audio {
+        let WorldSource::Pack(pack) = &source else {
+            return Err("--test-audio requires a packed `.opend3/` dataset".into());
+        };
+        let Some(aud) = pack.audio.as_ref() else {
+            return Err("pack does not contain `audio.od3aud`".into());
+        };
+        let n = verify_audio_pack(aud)?;
+        println!("PASS --test-audio | verified {n} SFX/BGM clips");
+        return Ok(());
+    }
+
+    if opts.test_loot {
+        if monster_stats.is_empty() {
+            return Err(
+                "--test-loot requires a packed `.opend3/` dataset with monster archetypes".into(),
+            );
+        }
+        let spawn = initial_meta
+            .nav
+            .find_spawn(initial_meta.spawn_hint)
+            .ok_or_else(|| "no walkable spawn square".to_string())?;
+        let mut world = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
+        world.item_templates = item_templates;
+        world.exp_table = exp_table;
+        if let WorldSource::Pack(pack) = &source {
+            world.hero.default_weapon_app_sno = pack.world.hero_weapon_app_sno();
+        }
+        world.hero.recompute_stats(&world.exp_table);
+        let r = world.run_loot_smoke(&monster_stats)?;
+        println!(
+            "PASS --test-loot area=`{}` | kills={} drops={} picked={} equipped={} salvaged={} crafted=`{}` dps={:.1}->{:.1} save={}B sfx_events={}",
+            opts.area,
+            r.kills,
+            r.drops_seen,
+            r.picked,
+            r.equipped_count,
+            r.salvaged,
+            r.crafted_name,
+            r.dps_before,
+            r.dps_after,
+            r.save_bytes,
+            r.sound_events
+        );
+        return Ok(());
+    }
+
     if opts.test_walk {
         let (spawn, end, dist_moved, blocks) =
             initial_meta.nav.run_walk_smoke(initial_meta.spawn_hint)?;
@@ -586,6 +668,14 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         )?);
     }
 
+    let save_path: Option<PathBuf> = opts
+        .save_dir
+        .clone()
+        .or_else(|| std::env::var("GIZLET_SAVE_DIR").ok())
+        .filter(|s| !s.is_empty() && opts.screenshot.is_none())
+        .map(|d| PathBuf::from(d).join(DEFAULT_SAVE_FILE));
+    let loaded_save = save_path.as_ref().and_then(|p| SaveData::read_file(p).ok());
+
     let (mut world, mut area_gpu) = load_area_state(
         &source,
         &mut renderer,
@@ -597,6 +687,18 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         &mut clips,
         &monster_stats,
     )?;
+    world.item_templates = item_templates.clone();
+    world.exp_table = exp_table.clone();
+    world.hero.default_weapon_app_sno = hero_weapon_sno;
+    if let Some(ref sv) = loaded_save {
+        world.hero.level = sv.level.max(1);
+        world.hero.xp = sv.xp;
+        world.hero.kills = sv.kills;
+        world.hero.inventory = sv.inventory.clone();
+    }
+    world.hero.recompute_stats(&world.exp_table);
+    world.hero.hp = world.hero.max_hp;
+    let initial_muted = loaded_save.as_ref().is_some_and(|s| s.muted);
 
     eprintln!(
         "World `{}`: {} tiles, {} walkable squares, {} props ({} animated), {} monsters, clips={}, font=`{}`, etc2_hw={}",
@@ -647,6 +749,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                         && world.hero.fury >= HERO_WW_MIN_FURY,
                     dash_pressed: tick == 4 && d > 18.0,
                     potion_pressed: world.hero.hp < world.hero.max_hp * 0.6,
+                    pickup_pressed: false,
                     dt: 1.0 / 30.0,
                 }
             } else {
@@ -667,8 +770,81 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     }
 
     let is_packed = matches!(source, WorldSource::Pack(_));
+    let mut ui = UiState::new();
+    if opts.demo_loot {
+        let hp = world.hero.pos;
+        let offsets = [
+            (
+                [hp[0] + 6.0, hp[1] + 2.0, hp[2]],
+                EquipSlot::Weapon,
+                ItemRarity::Legendary,
+            ),
+            (
+                [hp[0] - 5.0, hp[1] + 5.0, hp[2]],
+                EquipSlot::Chest,
+                ItemRarity::Rare,
+            ),
+            (
+                [hp[0] + 3.0, hp[1] - 6.0, hp[2]],
+                EquipSlot::Helm,
+                ItemRarity::Set,
+            ),
+            (
+                [hp[0] - 7.0, hp[1] - 2.0, hp[2]],
+                EquipSlot::Boots,
+                ItemRarity::Magic,
+            ),
+        ];
+        for (pos, slot, rarity) in offsets {
+            let item = world.spawn_forced_item(pos, slot, rarity);
+            if opts.ui_panel.is_some() {
+                world.hero.inventory.add_to_bag(item);
+            }
+        }
+        world.drops.push(opend3_sim::items::GroundDrop {
+            id: 9001,
+            pos: [hp[0] + 2.0, hp[1] + 7.0, hp[2]],
+            kind: DropKind::HealthGlobe(0.28),
+            age: 0.2,
+        });
+        world.drops.push(opend3_sim::items::GroundDrop {
+            id: 9002,
+            pos: [hp[0] - 3.0, hp[1] - 6.5, hp[2]],
+            kind: DropKind::Gold(245),
+            age: 0.2,
+        });
+    }
+    if let Some(ref pname) = opts.ui_panel {
+        let p = UiPanel::parse(pname);
+        if p != UiPanel::None {
+            if world.hero.inventory.bag.is_empty() {
+                let hp = world.hero.pos;
+                for (slot, r) in [
+                    (EquipSlot::Weapon, ItemRarity::Legendary),
+                    (EquipSlot::Chest, ItemRarity::Rare),
+                    (EquipSlot::Helm, ItemRarity::Set),
+                    (EquipSlot::Ring1, ItemRarity::Magic),
+                    (EquipSlot::Boots, ItemRarity::Common),
+                ] {
+                    let it = world.spawn_forced_item(hp, slot, r);
+                    world.hero.inventory.add_to_bag(it);
+                }
+                world.drops.clear();
+            }
+            ui.open(p, &mut world);
+        }
+    }
 
     if let Some(out_ppm) = &opts.screenshot {
+        let active_weapon = ensure_weapon_loaded(
+            &source,
+            &mut renderer,
+            &mut gpu,
+            &mut weapon_apps,
+            world.hero.weapon_app_sno(),
+            hero_weapon_sno,
+            view_max_tex,
+        );
         let crt = renderer.ensure_compose_rt(&mut gpu, opts.width, opts.height)?;
         let stats = render_frame(
             &mut renderer,
@@ -676,11 +852,13 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             &world,
             &mut area_gpu,
             &archetypes,
+            &town_npcs,
+            &ui,
             &skin_templates,
             &clips,
             &weapon_apps,
             hero_app_sno,
-            hero_weapon_sno,
+            active_weapon,
             &hero_anims,
             hero_skin.as_mut(),
             hero_static.as_ref(),
@@ -746,6 +924,15 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         return Ok(());
     }
 
+    let mut audio = if opts.no_audio {
+        GameAudio::disabled()
+    } else {
+        GameAudio::open(&win, initial_muted)
+    };
+    if let WorldSource::Pack(pack) = &source {
+        audio.set_area_bgm(&world.area_id, pack.audio.as_ref());
+    }
+
     let mut input = InputHost::new();
     let start_time = Instant::now();
     let mut last = start_time;
@@ -758,13 +945,22 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     let mut prev_a = false;
     let mut prev_b = false;
     let mut prev_y = false;
+    let mut prev_l1 = false;
+    let mut prev_dpad = [false; 4];
     let mut frame_idx: u32 = 0;
 
     'main_loop: loop {
         let mut cleave_pressed = false;
         let mut dash_pressed = false;
         let mut potion_pressed = false;
+        let mut interact_pressed = false;
         let mut respawn_pressed = false;
+        let mut toggle_inv = false;
+        let mut ui_confirm = false;
+        let mut ui_tab = false;
+        let mut ui_salvage_bulk = false;
+        let mut ui_move = (0i32, 0i32);
+        let mut quick_save = false;
         let mut switch_area: Option<&str> = None;
 
         while let Some(ev) = win.poll_event() {
@@ -779,20 +975,52 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 }
                 SdlEvent::KeyDown { scancode, repeat } => {
                     if scancode == SCANCODE_ESCAPE {
+                        if ui.is_open() {
+                            ui.close();
+                            continue;
+                        }
                         break 'main_loop;
                     }
                     if !repeat {
-                        match scancode {
-                            SCANCODE_H => show_telemetry = !show_telemetry,
-                            SCANCODE_J => cleave_pressed = true,
-                            SCANCODE_SPACE | SCANCODE_L => dash_pressed = true,
-                            SCANCODE_F => potion_pressed = true,
-                            SCANCODE_R => respawn_pressed = true,
-                            SCANCODE_1 => switch_area = Some("tristram"),
-                            SCANCODE_2 => switch_area = Some("cathedral"),
-                            SCANCODE_3 => switch_area = Some("cain"),
-                            SCANCODE_4 => switch_area = Some("inn"),
-                            _ => {}
+                        if ui.is_open() {
+                            match scancode {
+                                SCANCODE_I => toggle_inv = true,
+                                SCANCODE_TAB => ui_tab = true,
+                                SCANCODE_RETURN | SCANCODE_SPACE | SCANCODE_J => ui_confirm = true,
+                                SCANCODE_Y => ui_salvage_bulk = true,
+                                SCANCODE_LEFT | SCANCODE_A => ui_move.0 -= 1,
+                                SCANCODE_RIGHT | SCANCODE_D => ui_move.0 += 1,
+                                SCANCODE_UP | SCANCODE_W => ui_move.1 -= 1,
+                                SCANCODE_DOWN | SCANCODE_S => ui_move.1 += 1,
+                                _ => {}
+                            }
+                        } else {
+                            match scancode {
+                                SCANCODE_H => show_telemetry = !show_telemetry,
+                                SCANCODE_I | SCANCODE_TAB => toggle_inv = true,
+                                SCANCODE_G => interact_pressed = true,
+                                SCANCODE_J => cleave_pressed = true,
+                                SCANCODE_SPACE | SCANCODE_L => dash_pressed = true,
+                                SCANCODE_F => potion_pressed = true,
+                                SCANCODE_R => respawn_pressed = true,
+                                SCANCODE_M => {
+                                    let muted = audio.toggle_mute(&win);
+                                    world.push_toast(
+                                        if muted {
+                                            "音频已静音"
+                                        } else {
+                                            "音频已开启"
+                                        },
+                                        [0.85, 0.85, 0.85, 1.0],
+                                    );
+                                }
+                                SCANCODE_F5 => quick_save = true,
+                                SCANCODE_1 => switch_area = Some("tristram"),
+                                SCANCODE_2 => switch_area = Some("cathedral"),
+                                SCANCODE_3 => switch_area = Some("cain"),
+                                SCANCODE_4 => switch_area = Some("inn"),
+                                _ => {}
+                            }
                         }
                     }
                     if scancode < keys.len() {
@@ -839,37 +1067,127 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             break 'main_loop;
         }
         if sel && !prev_select {
-            show_telemetry = !show_telemetry;
-        }
-        if start_btn && !prev_start {
-            if !world.hero.is_alive()
-                || (!world.is_town && world.alive_monsters() == 0 && !monster_stats.is_empty())
-            {
-                respawn_pressed = true;
-            } else {
-                let cur = canonical_area(&world.area_id);
-                let idx = AREA_CYCLE.iter().position(|&a| a == cur).unwrap_or(0);
-                switch_area = Some(AREA_CYCLE[(idx + 1) % AREA_CYCLE.len()]);
-            }
+            toggle_inv = true;
         }
         let btn_a = inp.mapped.down(Button::A);
         let btn_b = inp.mapped.down(Button::B);
         let btn_x = inp.mapped.down(Button::X);
         let btn_y = inp.mapped.down(Button::Y);
-        if btn_a && !prev_a {
-            cleave_pressed = true;
-        }
-        if btn_b && !prev_b {
-            dash_pressed = true;
-        }
-        if btn_y && !prev_y {
-            potion_pressed = true;
+        let btn_l1 = inp.mapped.down(Button::L1);
+        let dpad = [
+            inp.mapped.down(Button::Left),
+            inp.mapped.down(Button::Right),
+            inp.mapped.down(Button::Up),
+            inp.mapped.down(Button::Down),
+        ];
+        if ui.is_open() {
+            if btn_a && !prev_a {
+                ui_confirm = true;
+            }
+            if btn_b && !prev_b {
+                ui.close();
+            }
+            if btn_y && !prev_y {
+                ui_salvage_bulk = true;
+            }
+            if btn_l1 && !prev_l1 {
+                ui_tab = true;
+            }
+            if dpad[0] && !prev_dpad[0] {
+                ui_move.0 -= 1;
+            }
+            if dpad[1] && !prev_dpad[1] {
+                ui_move.0 += 1;
+            }
+            if dpad[2] && !prev_dpad[2] {
+                ui_move.1 -= 1;
+            }
+            if dpad[3] && !prev_dpad[3] {
+                ui_move.1 += 1;
+            }
+        } else {
+            if start_btn && !prev_start {
+                if !world.hero.is_alive()
+                    || (!world.is_town && world.alive_monsters() == 0 && !monster_stats.is_empty())
+                {
+                    respawn_pressed = true;
+                } else {
+                    let cur = canonical_area(&world.area_id);
+                    let idx = AREA_CYCLE.iter().position(|&a| a == cur).unwrap_or(0);
+                    switch_area = Some(AREA_CYCLE[(idx + 1) % AREA_CYCLE.len()]);
+                }
+            }
+            if btn_a && !prev_a {
+                let near_npc =
+                    find_nearby_npc(&town_npcs, &world.area_id, world.hero.pos, 18.0).is_some();
+                let near_drop = world.nearest_item_drop(world.hero.pos, 14.0).is_some();
+                let near_enemy = world
+                    .nearest_alive_monster(world.hero.pos, HERO_CLEAVE_RANGE + 2.0)
+                    .is_some();
+                if (near_npc || near_drop) && !near_enemy {
+                    interact_pressed = true;
+                } else {
+                    cleave_pressed = true;
+                }
+            }
+            if btn_b && !prev_b {
+                dash_pressed = true;
+            }
+            if btn_y && !prev_y {
+                potion_pressed = true;
+            }
         }
         prev_select = sel;
         prev_start = start_btn;
         prev_a = btn_a;
         prev_b = btn_b;
         prev_y = btn_y;
+        prev_l1 = btn_l1;
+        prev_dpad = dpad;
+
+        if toggle_inv {
+            if ui.is_open() {
+                ui.close();
+            } else {
+                ui.open(UiPanel::Inventory, &mut world);
+            }
+        }
+        if ui.is_open() {
+            if ui_move != (0, 0) {
+                ui.move_cursor(ui_move.0, ui_move.1, &world);
+                world.sound_events.push(SoundEvent::UiClick);
+            }
+            if ui_tab {
+                ui.toggle_tab(&mut world);
+            }
+            if ui_confirm {
+                ui.confirm(&mut world);
+            }
+            if ui_salvage_bulk {
+                ui.salvage_bulk(&mut world);
+            }
+        }
+        if interact_pressed && !ui.is_open() && !world.try_pickup_nearest_item(14.0) {
+            if let Some(npc) = find_nearby_npc(&town_npcs, &world.area_id, world.hero.pos, 18.0) {
+                match npc.role {
+                    npc_role::BLACKSMITH => ui.open(UiPanel::Blacksmith, &mut world),
+                    npc_role::MERCHANT => ui.open(UiPanel::Merchant, &mut world),
+                    _ => {}
+                }
+            }
+        }
+        if quick_save {
+            if let Some(ref sp) = save_path {
+                if write_hero_save(sp, &world, audio.is_muted()).is_ok() {
+                    world.push_toast("进度已保存", [0.55, 0.92, 0.65, 1.0]);
+                }
+            } else {
+                world.push_toast(
+                    "未指定 --save-dir / GIZLET_SAVE_DIR",
+                    [0.95, 0.72, 0.35, 1.0],
+                );
+            }
+        }
 
         if let Some(next_area) = switch_area {
             if canonical_area(next_area) != canonical_area(&world.area_id) {
@@ -888,6 +1206,9 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     Ok((new_world, new_gpu)) => {
                         area_gpu.destroy(&renderer, &mut gpu);
                         world = new_world;
+                        world.item_templates = item_templates.clone();
+                        world.exp_table = exp_table.clone();
+                        world.hero.recompute_stats(&world.exp_table);
                         area_gpu = new_gpu;
                         yaw = opts.yaw.unwrap_or(area_gpu.default_yaw);
                         pitch = opts.pitch.unwrap_or(area_gpu.default_pitch);
@@ -897,6 +1218,12 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                             area_gpu.default_dist
                         };
                         last_mm_tick = u32::MAX;
+                        if let WorldSource::Pack(pack) = &source {
+                            audio.set_area_bgm(&world.area_id, pack.audio.as_ref());
+                        }
+                        if let Some(ref sp) = save_path {
+                            let _ = write_hero_save(sp, &world, audio.is_muted());
+                        }
                     }
                     Err(e) => eprintln!("Area switch failed: {e}"),
                 }
@@ -948,16 +1275,37 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         let wx = right.0 * sx + fwd.0 * sy;
         let wy = right.1 * sx + fwd.1 * sy;
 
-        world.step(CombatInput {
-            move_x: wx,
-            move_y: wy,
-            cleave_pressed,
-            cleave_held: btn_a || keys[SCANCODE_J] || mouse_left,
-            whirlwind_held: btn_x || keys[SCANCODE_K] || mouse_right,
-            dash_pressed,
-            potion_pressed,
-            dt,
-        });
+        if !ui.is_open() {
+            world.step(CombatInput {
+                move_x: wx,
+                move_y: wy,
+                cleave_pressed,
+                cleave_held: (btn_a || keys[SCANCODE_J] || mouse_left) && !interact_pressed,
+                whirlwind_held: btn_x || keys[SCANCODE_K] || mouse_right,
+                dash_pressed,
+                potion_pressed,
+                pickup_pressed: false,
+                dt,
+            });
+        }
+
+        let sfx = world.drain_sound_events();
+        let aud_pack = match &source {
+            WorldSource::Pack(pack) => pack.audio.as_ref(),
+            WorldSource::Casc(_) => None,
+        };
+        audio.play_events(&sfx, aud_pack);
+        audio.pump(&win);
+
+        let active_weapon = ensure_weapon_loaded(
+            &source,
+            &mut renderer,
+            &mut gpu,
+            &mut weapon_apps,
+            world.hero.weapon_app_sno(),
+            hero_weapon_sno,
+            view_max_tex,
+        );
 
         if is_packed {
             sync_monster_skins(
@@ -975,11 +1323,13 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             &world,
             &mut area_gpu,
             &archetypes,
+            &town_npcs,
+            &ui,
             &skin_templates,
             &clips,
             &weapon_apps,
             hero_app_sno,
-            hero_weapon_sno,
+            active_weapon,
             &hero_anims,
             hero_skin.as_mut(),
             hero_static.as_ref(),
@@ -1007,6 +1357,9 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(1));
     }
 
+    if let Some(ref sp) = save_path {
+        let _ = write_hero_save(sp, &world, audio.is_muted());
+    }
     cleanup_gpu(
         renderer,
         &mut gpu,
@@ -1051,6 +1404,8 @@ fn render_frame(
     world: &CombatWorld,
     area_gpu: &mut LoadedAreaGpu,
     archetypes: &[PackedMonsterArchetype],
+    town_npcs: &[PackedTownNpc],
+    ui: &UiState,
     skin_templates: &HashMap<i32, SkinTemplate>,
     clips: &HashMap<(i32, i32), PackedAnimClip>,
     weapon_apps: &HashMap<i32, GpuAppearance>,
@@ -1326,7 +1681,64 @@ fn render_frame(
         fx_rings.push((r.pos, rad, [r.color[0], r.color[1], r.color[2], alpha]));
     }
 
-    let (rt, stats) = renderer.render_to_offscreen_fx(
+    let mut fx_beams = Vec::new();
+    let mut fx_orbs = Vec::new();
+    let pulse = (now_sec as f32 * 3.6).sin() * 0.5 + 0.5;
+    for npc in town_npcs {
+        if npc.area_id == world.area_id {
+            let col = if npc.role == npc_role::BLACKSMITH {
+                [1.0, 0.72, 0.25, 0.42 + pulse * 0.16]
+            } else {
+                [0.35, 0.90, 0.58, 0.42 + pulse * 0.16]
+            };
+            fx_rings.push((npc.pos, 3.8 + pulse * 0.35, col));
+        }
+    }
+    for d in &world.drops {
+        match &d.kind {
+            DropKind::Gold(_) => {
+                fx_orbs.push(FxOrb {
+                    pos: [d.pos[0], d.pos[1], d.pos[2] + 1.1 + pulse * 0.25],
+                    radius: 1.35,
+                    color: [1.0, 0.84, 0.24, 0.88],
+                });
+                fx_rings.push((d.pos, 1.5, [1.0, 0.82, 0.20, 0.45]));
+            }
+            DropKind::HealthGlobe(_) => {
+                fx_orbs.push(FxOrb {
+                    pos: [d.pos[0], d.pos[1], d.pos[2] + 1.9 + pulse * 0.35],
+                    radius: 2.1,
+                    color: [1.0, 0.18, 0.22, 0.95],
+                });
+                fx_rings.push((d.pos, 2.2 + pulse * 0.25, [1.0, 0.18, 0.22, 0.65]));
+            }
+            DropKind::Item(it) => {
+                let c = it.rarity.color_rgba();
+                let bh = it.rarity.beam_height();
+                if bh > 0.1 {
+                    let br = if it.rarity >= ItemRarity::Set {
+                        2.2
+                    } else {
+                        1.4
+                    };
+                    fx_beams.push(FxBeam {
+                        pos: d.pos,
+                        radius: br + pulse * 0.2,
+                        height: bh,
+                        color: [c[0], c[1], c[2], 0.82],
+                    });
+                }
+                fx_orbs.push(FxOrb {
+                    pos: [d.pos[0], d.pos[1], d.pos[2] + 1.2],
+                    radius: 1.6,
+                    color: [c[0], c[1], c[2], 0.9],
+                });
+                fx_rings.push((d.pos, 2.2 + pulse * 0.3, [c[0], c[1], c[2], 0.68]));
+            }
+        }
+    }
+
+    let (rt, stats) = renderer.render_to_offscreen_fx_ex(
         gpu,
         rw,
         rh,
@@ -1335,6 +1747,8 @@ fn render_frame(
         &draws,
         &shadows,
         &fx_rings,
+        &fx_beams,
+        &fx_orbs,
         Some(cull),
     )?;
 
@@ -1358,6 +1772,21 @@ fn render_frame(
         show_telemetry,
         is_packed,
     );
+    let ui_scale: f32 = if sh <= 480 { 0.95 } else { 1.25 };
+    draw_world_overlays(
+        &mut renderer.hud,
+        world,
+        town_npcs,
+        &frame.view_proj,
+        sw as f32,
+        sh as f32,
+        ui_scale,
+        ui.is_open(),
+    );
+    if ui.is_open() {
+        renderer.hud.clear_minimap();
+    }
+    draw_modal_panel(&mut renderer.hud, ui, world, sw as f32, sh as f32, ui_scale);
     renderer.compose(gpu, rt, compose_target, sw, sh, true);
     Ok(stats)
 }
@@ -1500,6 +1929,11 @@ fn build_hud(
                     scale * 1.45,
                     [255, 232, 92, alpha],
                 ),
+                PopupKind::Gold => (
+                    format!("+{}G", p.value),
+                    scale * 0.95,
+                    [255, 218, 72, alpha],
+                ),
             };
             let tw = hud.measure_text(&text, pscale);
             hud.text(
@@ -1516,14 +1950,17 @@ fn build_hud(
     // 3. Top-left telemetry & hero progress pill
     if show_telemetry {
         let line1 = if world.is_town {
-            format!("Lv.{} | 击杀 {}", world.hero.level, world.hero.kills)
+            format!(
+                "Lv.{} | 击杀 {} | {}G",
+                world.hero.level, world.hero.kills, world.hero.inventory.gold
+            )
         } else {
             format!(
-                "Lv.{} | 第{}波 | 剩余 {} | 击杀 {}",
+                "Lv.{} | 第{}波 | 剩余 {} | {}G",
                 world.hero.level,
                 world.wave,
                 world.alive_monsters(),
-                world.hero.kills
+                world.hero.inventory.gold
             )
         };
         let vram_mb = stats.vram_tex_bytes as f64 / 1_048_576.0;
@@ -1861,9 +2298,9 @@ fn build_hud(
     // 7. Compact bottom hint strip
     if show_telemetry {
         let hint = if sw <= 660 {
-            "WASD/摇杆 移动  A/J顺劈 X/K旋风 B/Spc冲锋 Y/F血瓶  1-4/Start切图  R刷怪"
+            "A顺劈/拾取 X旋风 B冲锋 Y血瓶  Sel背包 Start切图  R刷怪"
         } else {
-            "WASD/摇杆 移动  A/J/左键 顺劈  X/K/右键 旋风斩  B/Space 冲锋  Y/F 血瓶  1-4/Start 切图  R 刷怪/复活  Q/E 转角"
+            "WASD移动 J/左键顺劈 K/右键旋风 Spc冲锋 F血瓶 G拾取/交互 I背包 1-4切图 R刷怪 F5存档 M静音"
         };
         let hw = hud.measure_text(hint, scale * 0.72) + pad * 1.4;
         let hh = lh * 0.78 + 4.0;
@@ -1897,4 +2334,81 @@ fn draw_banner(
     hud.rect(bx, pad, bw, th + 8.0, [14, 14, 18, 195]);
     hud.rect_outline(bx, pad, bw, th + 8.0, 1.0, border);
     hud.text((swf - tw) * 0.5, pad + 3.0, ts, text, fg);
+}
+
+fn convert_item_templates(packed: &[PackedItemTemplate]) -> Vec<ItemTemplate> {
+    packed
+        .iter()
+        .map(|p| ItemTemplate {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            slot: EquipSlot::from_u8(p.slot).unwrap_or(EquipSlot::Weapon),
+            rarity_hint: ItemRarity::from_u8(p.rarity_hint),
+            item_level: p.item_level,
+            req_level: p.req_level,
+            base_gold: p.base_gold,
+            app_sno: p.app_sno,
+            dmg_min: p.dmg_min,
+            dmg_max: p.dmg_max,
+            aps: p.aps,
+            armor: p.armor,
+        })
+        .collect()
+}
+
+fn ensure_weapon_loaded(
+    source: &WorldSource,
+    renderer: &mut Renderer,
+    gpu: &mut GfxDevice,
+    weapon_apps: &mut HashMap<i32, GpuAppearance>,
+    desired_sno: i32,
+    fallback_sno: i32,
+    max_tex: u32,
+) -> i32 {
+    if desired_sno > 0 {
+        if weapon_apps.contains_key(&desired_sno) {
+            return desired_sno;
+        }
+        if let Ok(ga) = upload_static_app(source, renderer, gpu, desired_sno, max_tex.min(256)) {
+            weapon_apps.insert(desired_sno, ga);
+            return desired_sno;
+        }
+    }
+    fallback_sno
+}
+
+fn find_nearby_npc<'a>(
+    npcs: &'a [PackedTownNpc],
+    area_id: &str,
+    pos: [f32; 3],
+    max_dist: f32,
+) -> Option<&'a PackedTownNpc> {
+    let mut best = None;
+    let mut best_d2 = max_dist * max_dist;
+    for n in npcs {
+        if n.area_id != area_id {
+            continue;
+        }
+        let d2 = (n.pos[0] - pos[0]).powi(2) + (n.pos[1] - pos[1]).powi(2);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best = Some(n);
+        }
+    }
+    best
+}
+
+fn write_hero_save(path: &std::path::Path, world: &CombatWorld, muted: bool) -> Result<(), String> {
+    let sv = SaveData {
+        version: SAVE_FORMAT_VERSION,
+        hero_class: "Barbarian".into(),
+        area_id: world.area_id.clone(),
+        level: world.hero.level,
+        xp: world.hero.xp,
+        kills: world.hero.kills,
+        muted,
+        inventory: world.hero.inventory.clone(),
+        completed_quests: Vec::new(),
+    };
+    sv.write_atomic(path)
 }

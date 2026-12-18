@@ -174,6 +174,10 @@ impl HudRenderer {
         self.minimap_quad = Some((x, y, w, h));
     }
 
+    pub fn clear_minimap(&mut self) {
+        self.minimap_quad = None;
+    }
+
     pub fn measure_text(&self, text: &str, scale: f32) -> f32 {
         self.atlas.measure_text(text, scale)
     }
@@ -192,6 +196,26 @@ impl HudRenderer {
         self.rect(x, y + h - t, w, t, color);
         self.rect(x, y + t, t, (h - 2.0 * t).max(0.0), color);
         self.rect(x + w - t, y + t, t, (h - 2.0 * t).max(0.0), color);
+    }
+
+    /// Semi-transparent obsidian panel framed by a subtle beveled gold border.
+    pub fn panel(&mut self, x: f32, y: f32, w: f32, h: f32, title: &str, scale: f32) {
+        self.rect(x, y, w, h, [14, 11, 10, 232]);
+        self.rect_outline(x, y, w, h, 2.0, [156, 122, 62, 238]);
+        self.rect_outline(x + 3.0, y + 3.0, w - 6.0, h - 6.0, 1.0, [74, 56, 30, 190]);
+        if !title.is_empty() {
+            let hdr_h = 24.0 * scale;
+            self.rect(x + 2.0, y + 2.0, w - 4.0, hdr_h, [34, 22, 16, 235]);
+            self.rect(x + 2.0, y + hdr_h + 2.0, w - 4.0, 1.0, [132, 100, 48, 220]);
+            let tw = self.measure_text(title, scale * 0.95);
+            self.text(
+                x + (w - tw) * 0.5,
+                y + 5.0 * scale,
+                scale * 0.95,
+                title,
+                [242, 212, 138, 255],
+            );
+        }
     }
 
     /// Circular HP/Fury glass globe composed of horizontal quad slices (18 slices = ~37 quads).

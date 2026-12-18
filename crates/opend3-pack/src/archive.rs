@@ -16,11 +16,13 @@ use opend3_formats::scene::NavGridSquare;
 use crate::anim::{PackedAnimClip, PackedBone, PackedBoneTrack, ANIM_SLOT_COUNT};
 use crate::mesh::{PackedAppearance, PackedSkin, PackedSubMesh, PackedVertex};
 
-pub const PACK_FORMAT_VERSION: u32 = 2;
+pub const PACK_FORMAT_VERSION: u32 = 3;
 pub const PACK_DIR_NAME: &str = ".opend3";
 pub const PACK_MANIFEST_FILE: &str = "pack.json";
 pub const PACK_TEXTURES_FILE: &str = "textures.od3tex";
 pub const PACK_WORLD_FILE: &str = "world.od3pak";
+pub const PACK_CATALOG_FILE: &str = "catalog.od3cat";
+pub const PACK_AUDIO_FILE: &str = "audio.od3aud";
 
 pub const OD3TEX_SPEC: TexPackSpec = TexPackSpec {
     magic: *b"OD3TEX1\0",
@@ -736,7 +738,7 @@ fn decode_clip(buf: &[u8]) -> Result<PackedAnimClip> {
 }
 
 #[cfg(unix)]
-fn read_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
+pub(crate) fn read_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     while !buf.is_empty() {
         let n = file.read_at(buf, offset)?;
@@ -753,7 +755,7 @@ fn read_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<
 }
 
 #[cfg(not(unix))]
-fn read_at(mut file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+pub(crate) fn read_at(mut file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(buf)

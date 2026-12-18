@@ -10,6 +10,8 @@ pub use game_kit_pack as core;
 
 pub mod anim;
 pub mod archive;
+pub mod audio;
+pub mod catalog;
 pub mod floor;
 pub mod manifest;
 pub mod mesh;
@@ -22,8 +24,13 @@ pub use anim::{
 };
 pub use archive::{
     PackedArea, PackedMonsterArchetype, PackedProp, PackedTile, WorldPack, WorldPackInput,
-    OD3TEX_SPEC, PACK_DIR_NAME, PACK_FORMAT_VERSION, PACK_MANIFEST_FILE, PACK_TEXTURES_FILE,
-    PACK_WORLD_FILE,
+    OD3TEX_SPEC, PACK_AUDIO_FILE, PACK_CATALOG_FILE, PACK_DIR_NAME, PACK_FORMAT_VERSION,
+    PACK_MANIFEST_FILE, PACK_TEXTURES_FILE, PACK_WORLD_FILE,
+};
+pub use audio::{AudioAsset, AudioPack, AUDIO_CODEC_FSB5, AUDIO_CODEC_OGG, AUDIO_CODEC_WAV};
+pub use catalog::{
+    npc_role, CatalogPack, PackedHeroDef, PackedItemTemplate, PackedTownNpc, TAG_EXP, TAG_HANDICAP,
+    TAG_HEROES, TAG_ITEMS, TAG_MONSTER_LEVELS, TAG_TOWN_NPCS,
 };
 pub use manifest::{find_pack_dir, PackManifest};
 pub use mesh::{PackedAppearance, PackedSkin, PackedSubMesh, PackedVertex};

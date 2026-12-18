@@ -14,6 +14,7 @@ use opend3_formats::actor::Actor;
 use opend3_formats::anim::Anim;
 use opend3_formats::appearance::Appearance;
 use opend3_formats::casc::CascArchive;
+use opend3_formats::monster::Monster;
 use opend3_formats::scene::Scene;
 use opend3_formats::texture::decode_texture_sno;
 use opend3_formats::SnoGroup;
@@ -21,9 +22,11 @@ use opend3_formats::SnoGroup;
 use crate::anim::bake_anim_clip;
 use crate::archive::{
     write_world_pack, PackedArea, PackedMonsterArchetype, PackedProp, PackedTile, WorldPack,
-    WorldPackInput, OD3TEX_SPEC, PACK_DIR_NAME, PACK_FORMAT_VERSION, PACK_MANIFEST_FILE,
-    PACK_TEXTURES_FILE, PACK_WORLD_FILE,
+    WorldPackInput, OD3TEX_SPEC, PACK_AUDIO_FILE, PACK_CATALOG_FILE, PACK_DIR_NAME,
+    PACK_FORMAT_VERSION, PACK_MANIFEST_FILE, PACK_TEXTURES_FILE, PACK_WORLD_FILE,
 };
+use crate::audio::{collect_core_audio, write_audio_pack, AudioPack};
+use crate::catalog::{collect_game_catalog, CatalogPack};
 use crate::floor::bake_five_layer_floor;
 use crate::manifest::{find_pack_dir, PackManifest};
 use crate::mesh::{optimize_appearance, MeshOptParams, MeshOptStats, TextureQueue, TextureSource};
@@ -165,11 +168,14 @@ pub struct PackReport {
     pub skipped_textures: usize,
 }
 
-/// Opened runtime pack directory containing `pack.json`, `textures.od3tex`, and `world.od3pak`.
+/// Opened runtime pack directory containing `pack.json`, `textures.od3tex`, `world.od3pak`,
+/// and optional `catalog.od3cat` / `audio.od3aud` sidecars.
 pub struct PackRuntime {
     pub manifest: PackManifest,
     pub world: WorldPack,
     pub textures: TexturePack,
+    pub catalog: CatalogPack,
+    pub audio: Option<AudioPack>,
 }
 
 impl PackRuntime {
@@ -183,10 +189,28 @@ impl PackRuntime {
             .map_err(|e| format!("failed to open {PACK_WORLD_FILE}: {e}"))?;
         let textures = TexturePack::open_with_spec(pack_dir.join(PACK_TEXTURES_FILE), OD3TEX_SPEC)
             .map_err(|e| format!("failed to open {PACK_TEXTURES_FILE}: {e}"))?;
+        let cat_path = pack_dir.join(PACK_CATALOG_FILE);
+        let catalog = if cat_path.is_file() {
+            CatalogPack::open(&cat_path)
+                .map_err(|e| format!("failed to open {PACK_CATALOG_FILE}: {e}"))?
+        } else {
+            CatalogPack::default()
+        };
+        let aud_path = pack_dir.join(PACK_AUDIO_FILE);
+        let audio = if aud_path.is_file() {
+            Some(
+                AudioPack::open(&aud_path)
+                    .map_err(|e| format!("failed to open {PACK_AUDIO_FILE}: {e}"))?,
+            )
+        } else {
+            None
+        };
         Ok(Some(Self {
             manifest,
             world,
             textures,
+            catalog,
+            audio,
         }))
     }
 }
@@ -285,6 +309,28 @@ pub fn build_pack<P: AsRef<Path>>(
         }
     }
 
+    let t_cat = Instant::now();
+    let cat_summary = collect_game_catalog(
+        &arc,
+        hero_weapon_app_sno,
+        &areas,
+        &mut needed_apps,
+        &mut needed_clips,
+        &mut aset_cache,
+    );
+    eprintln!(
+        "Pack: catalog built ({} items, {} weapon models, {} town NPCs) in {:.2}s",
+        cat_summary.item_count,
+        cat_summary.packed_weapon_apps,
+        cat_summary.npc_count,
+        t_cat.elapsed().as_secs_f32()
+    );
+    let (lv1_hp, lv1_dmg) = cat_summary
+        .monster_levels
+        .first()
+        .copied()
+        .unwrap_or((3.26, 2.51));
+
     let monster_names = resolve_monster_names(&arc);
     let mut monsters = Vec::new();
     for def in MONSTER_DEFS {
@@ -321,19 +367,48 @@ pub fn build_pack<P: AsRef<Path>>(
             .get(&def.actor_name.to_ascii_lowercase())
             .cloned()
             .unwrap_or_else(|| def.fallback_name.to_string());
+        // Apply Monster v1492 scalars scaled by MonsterLevels (anchored to readable early-game HP).
+        let (max_hp, damage, xp, aggro_range, attack_range) = if actor.monster_sno > 0 {
+            arc.read_sno_base(actor.monster_sno)
+                .ok()
+                .and_then(|b| Monster::parse(&b).ok())
+                .map(|m| {
+                    let hp = (lv1_hp * 36.0 * m.hp_scalar).clamp(60.0, 260.0);
+                    let dmg = (lv1_dmg * 5.2 * m.damage_scalar).clamp(8.0, 32.0);
+                    let xp = ((def.xp as f32) * m.xp_scalar.clamp(0.5, 2.5)).round() as u32;
+                    let aggro = m.aggro_radius.clamp(42.0, 75.0);
+                    let atk = (m.attack_range + 2.8).clamp(6.8, 12.0);
+                    (hp, dmg, xp, aggro, atk)
+                })
+                .unwrap_or((
+                    def.max_hp,
+                    def.damage,
+                    def.xp,
+                    def.aggro_range,
+                    def.attack_range,
+                ))
+        } else {
+            (
+                def.max_hp,
+                def.damage,
+                def.xp,
+                def.aggro_range,
+                def.attack_range,
+            )
+        };
         monsters.push(PackedMonsterArchetype {
             id: def.id.to_string(),
             name: display_name,
             app_sno: actor.appearance_sno,
             weapon_app_sno,
             anims,
-            max_hp: def.max_hp,
-            damage: def.damage,
+            max_hp,
+            damage,
             move_speed: def.move_speed,
             radius: def.radius,
-            aggro_range: def.aggro_range,
-            attack_range: def.attack_range,
-            xp: def.xp,
+            aggro_range,
+            attack_range,
+            xp,
         });
     }
 
@@ -581,6 +656,22 @@ pub fn build_pack<P: AsRef<Path>>(
     )
     .map_err(|e| format!("failed to write {PACK_WORLD_FILE}: {e}"))?;
 
+    let catalog_bytes = cat_summary
+        .catalog
+        .write_to_file(pack_dir.join(PACK_CATALOG_FILE))
+        .map_err(|e| format!("failed to write {PACK_CATALOG_FILE}: {e}"))?;
+
+    let t_aud = Instant::now();
+    let audio_assets = collect_core_audio(&arc);
+    let audio_count = audio_assets.len();
+    let audio_bytes = write_audio_pack(pack_dir.join(PACK_AUDIO_FILE), &audio_assets)
+        .map_err(|e| format!("failed to write {PACK_AUDIO_FILE}: {e}"))?;
+    eprintln!(
+        "Pack: wrote {audio_count} audio clips ({:.2} MiB) in {:.2}s",
+        audio_bytes as f64 / (1024.0 * 1024.0),
+        t_aud.elapsed().as_secs_f32()
+    );
+
     let manifest_path = pack_dir.join(PACK_MANIFEST_FILE);
     let mut manifest = PackManifest {
         version: PACK_FORMAT_VERSION,
@@ -597,6 +688,8 @@ pub fn build_pack<P: AsRef<Path>>(
         appearance_count: packed_apps.len(),
         clip_count: packed_clips.len(),
         monster_count: monsters.len(),
+        item_count: cat_summary.item_count,
+        audio_count,
         texture_count: tex_count,
         baked_floor_count,
         tris_before: mesh_stats.tris_before,
@@ -605,10 +698,13 @@ pub fn build_pack<P: AsRef<Path>>(
         batches_after: mesh_stats.batches_after,
         textures_bytes,
         world_bytes,
-        total_bytes: textures_bytes + world_bytes,
+        catalog_bytes,
+        audio_bytes,
+        total_bytes: textures_bytes + world_bytes + catalog_bytes + audio_bytes,
     };
     let manifest_len = manifest.to_json().len() as u64;
-    manifest.total_bytes = textures_bytes + world_bytes + manifest_len;
+    manifest.total_bytes =
+        textures_bytes + world_bytes + catalog_bytes + audio_bytes + manifest_len;
     manifest.write_to_file(&manifest_path)?;
 
     let elapsed_secs = t0.elapsed().as_secs_f32();

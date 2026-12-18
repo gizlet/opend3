@@ -46,6 +46,7 @@ struct EncEntry {
 struct DirPackage {
     sno: HashMap<i32, [u8; 16]>,
     sub: Vec<(i32, u32, [u8; 16])>,
+    sub_map: HashMap<(i32, u32), [u8; 16]>,
     named: HashMap<String, [u8; 16]>,
 }
 
@@ -216,6 +217,58 @@ impl CascArchive {
         let mut out: Vec<&TocEntry> = self.toc.values().filter(|e| e.group == group).collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
+    }
+
+    pub fn all_toc_entries(&self) -> impl Iterator<Item = &TocEntry> {
+        self.toc.values()
+    }
+
+    /// Read an SNO payload directly from `Base` (skipping locale overrides).
+    pub fn read_sno_base(&self, sno_id: i32) -> Result<Vec<u8>> {
+        let base = &self.packages["Base"];
+        let ck = base
+            .sno
+            .get(&sno_id)
+            .ok_or_else(|| FormatError::NotFound(format!("SNO {sno_id} not in Base")))?;
+        self.read_ckey(ck)
+    }
+
+    /// Read a sub-entry `(sno_id, fid)` (e.g. a `SoundBank` sample), preferring active locale.
+    pub fn read_sub(&self, sno_id: i32, fid: u32) -> Result<Vec<u8>> {
+        if let Some(loc) = &self.active_locale {
+            if let Some(pkg) = self.packages.get(loc) {
+                if let Some(ck) = pkg.sub_map.get(&(sno_id, fid)) {
+                    if let Ok(bytes) = self.read_ckey(ck) {
+                        return Ok(bytes);
+                    }
+                }
+            }
+        }
+        self.read_sub_base(sno_id, fid)
+    }
+
+    pub fn read_sub_base(&self, sno_id: i32, fid: u32) -> Result<Vec<u8>> {
+        let base = &self.packages["Base"];
+        let ck = base
+            .sub_map
+            .get(&(sno_id, fid))
+            .ok_or_else(|| FormatError::NotFound(format!("sub ({sno_id}, {fid}) not in Base")))?;
+        self.read_ckey(ck)
+    }
+
+    pub fn has_sub(&self, sno_id: i32, fid: u32) -> bool {
+        if let Some(loc) = &self.active_locale {
+            if self
+                .packages
+                .get(loc)
+                .is_some_and(|p| p.sub_map.contains_key(&(sno_id, fid)))
+            {
+                return true;
+            }
+        }
+        self.packages
+            .get("Base")
+            .is_some_and(|p| p.sub_map.contains_key(&(sno_id, fid)))
     }
 
     /// Read an SNO payload, preferring the active locale package when present, else `Base`.
@@ -703,6 +756,7 @@ fn parse_d3_dir(raw: &[u8]) -> Result<DirPackage> {
     let n_sub = read_u32(raw, p)? as usize;
     p += 4;
     let mut sub = Vec::with_capacity(n_sub);
+    let mut sub_map = HashMap::with_capacity(n_sub);
     for _ in 0..n_sub {
         let mut ck = [0u8; 16];
         ck.copy_from_slice(
@@ -712,6 +766,7 @@ fn parse_d3_dir(raw: &[u8]) -> Result<DirPackage> {
         let sid = read_i32(raw, p + 16)?;
         let fid = read_u32(raw, p + 20)?;
         sub.push((sid, fid, ck));
+        sub_map.insert((sid, fid), ck);
         p += 24;
     }
     let n_named = read_u32(raw, p)? as usize;
@@ -732,7 +787,12 @@ fn parse_d3_dir(raw: &[u8]) -> Result<DirPackage> {
         p += nul + 1;
         named.insert(name, ck);
     }
-    Ok(DirPackage { sno, sub, named })
+    Ok(DirPackage {
+        sno,
+        sub,
+        sub_map,
+        named,
+    })
 }
 
 type ParsedToc = (HashMap<i32, TocEntry>, HashMap<(i32, String), i32>);

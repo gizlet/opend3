@@ -8,7 +8,8 @@ const FORBIDDEN_EXTENSIONS: &[&str] = &[
     "idx", "index", "mpq", "dat", "sno", "app", "scn", "tex", "ani", "wrl", "mrk", "act", "mon",
     "gmb", "pow", "stl", "mat", "sbk", "fsb", "ogv", "sbt", "bik", "dds", "exe", "dll", "so",
     "dylib", "wav", "mp3", "ogg", "ppm", "png", "jpg", "jpeg", "bmp", "webp", "gktex", "od3idx",
-    "od3tex", "od3scn", "od3msh", "od3pak", "nsp", "xci", "iso", "vol", "esm", "esp", "bsa",
+    "od3tex", "od3scn", "od3msh", "od3pak", "od3cat", "od3aud", "gzl", "gzla", "nsp", "xci", "iso",
+    "vol", "esm", "esp", "bsa",
 ];
 
 const FORBIDDEN_NAMES: &[&str] = &[".build.info", ".patch.result", ".product.db", "Launcher.db"];
