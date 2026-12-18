@@ -204,6 +204,19 @@ impl GameAudio {
             });
     }
 
+    pub fn play_voice_key(&mut self, key: &str, pack: Option<&AudioPack>) {
+        if key.is_empty() || !self.mixer.is_active() || self.mixer.is_muted() {
+            return;
+        }
+        let Some(pack) = pack else { return };
+        let Ok((codec, raw)) = pack.read(key) else {
+            return;
+        };
+        if let Ok(clip) = decode_packed_audio_clip(codec, &raw) {
+            self.mixer.play_voice_clip(clip, 0.95);
+        }
+    }
+
     pub fn play_events(&mut self, events: &[SoundEvent], pack: Option<&AudioPack>) {
         if !self.mixer.is_active() || self.mixer.is_muted() || events.is_empty() {
             return;
@@ -231,6 +244,9 @@ impl GameAudio {
                 SoundEvent::UiClick => ("sfx_ui_click", 0.55),
                 SoundEvent::SkillCast => ("sfx_cleave", 0.62),
                 SoundEvent::Summon => ("sfx_level_up", 0.58),
+                SoundEvent::BossRoar => ("sfx_boss_roar", 0.92),
+                SoundEvent::QuestUpdate => ("sfx_quest_update", 0.85),
+                SoundEvent::QuestComplete => ("sfx_quest_complete", 0.95),
             };
             self.mixer.play_cached_with(key, gain, || {
                 let (codec, raw) = pack.read(key).ok()?;

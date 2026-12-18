@@ -1,7 +1,7 @@
 //! Diablo-style modal overlays (Inventory & Stats, Blacksmith, Merchant) and
 //! world-projected ground drop labels, Town NPC badges, and toast notifications.
 
-use opend3_pack::{npc_role, PackedTownNpc};
+use opend3_pack::{npc_role, PackedGizmo, PackedTownNpc};
 use opend3_render::hud::HudRenderer;
 use opend3_render::math::{project_to_screen, Mat4};
 use opend3_sim::combat::{CombatWorld, SoundEvent};
@@ -9,6 +9,7 @@ use opend3_sim::items::{
     default_craft_recipes, roll_vendor_stock, CraftRecipe, DropKind, EquipSlot, ItemInstance,
     BACKPACK_CAPACITY, EQUIP_SLOT_COUNT,
 };
+use opend3_sim::quest::{LoreEntry, QuestLog};
 use opend3_sim::skills::{HeroClass, SkillSpec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +19,8 @@ pub enum UiPanel {
     Blacksmith,
     Merchant,
     Skills,
+    Quests,
+    Dialogue,
 }
 
 impl UiPanel {
@@ -27,6 +30,8 @@ impl UiPanel {
             "bs" | "blacksmith" | "smith" => Self::Blacksmith,
             "merch" | "merchant" | "shop" | "vendor" => Self::Merchant,
             "skills" | "skill" | "class" | "classes" | "hero" => Self::Skills,
+            "quests" | "quest" | "log" | "lore" => Self::Quests,
+            "dialogue" | "dialog" | "conv" => Self::Dialogue,
             _ => Self::None,
         }
     }
@@ -216,6 +221,8 @@ impl UiState {
             (UiPanel::Merchant, 0) => self.vendor_stock.len(),
             (UiPanel::Skills, 0) => 4,
             (UiPanel::Skills, 1) => HeroClass::ALL.len(),
+            (UiPanel::Quests, 0) => 6,
+            (UiPanel::Quests, 1) => 5,
             _ => 0,
         }
     }
@@ -225,7 +232,9 @@ impl UiState {
 pub fn draw_world_overlays(
     hud: &mut HudRenderer,
     world: &CombatWorld,
+    qlog: &QuestLog,
     town_npcs: &[PackedTownNpc],
+    gizmos: &[PackedGizmo],
     vp: &Mat4,
     sw: f32,
     sh: f32,
@@ -264,6 +273,59 @@ pub fn draw_world_overlays(
                 };
                 hud.rect(bx, by, tw + 10.0, th + 6.0, [14, 12, 10, 210]);
                 hud.rect_outline(bx, by, tw + 10.0, th + 6.0, 1.0, col);
+                hud.text(bx + 5.0, by + 3.0, sc, &label, col);
+                if let Some(mark) = qlog.npc_marker(&npc.id) {
+                    let ms = mark.to_string();
+                    let msc = scale * 1.45;
+                    let mw = hud.measure_text(&ms, msc);
+                    let mh = hud.text_height(msc);
+                    hud.text(
+                        sx - mw * 0.5 + 1.0,
+                        by - mh - 1.0,
+                        msc,
+                        &ms,
+                        [12, 8, 4, 240],
+                    );
+                    hud.text(sx - mw * 0.5, by - mh - 2.0, msc, &ms, [255, 224, 62, 255]);
+                }
+            }
+        }
+
+        // Interactive quest gizmos
+        for gz in gizmos {
+            if gz.area_id != world.area_id {
+                continue;
+            }
+            let active = qlog.wants_gizmo(&gz.id);
+            let done = qlog.activated_gizmos.iter().any(|g| g == &gz.id);
+            if !active && done {
+                continue;
+            }
+            if let Some([sx, sy]) = project_to_screen(
+                vp,
+                [gz.pos[0], gz.pos[1], gz.pos[2] + 9.5],
+                sw as u32,
+                sh as u32,
+            ) {
+                let d2 = (gz.pos[0] - hpos[0]).powi(2) + (gz.pos[1] - hpos[1]).powi(2);
+                let near = d2 <= 18.0 * 18.0;
+                let label = if near {
+                    format!("[G/A 激活] {}", gz.name)
+                } else {
+                    gz.name.clone()
+                };
+                let sc = scale * 0.72;
+                let tw = hud.measure_text(&label, sc);
+                let th = hud.text_height(sc);
+                let bx = sx - tw * 0.5 - 5.0;
+                let by = sy - th - 4.0;
+                let col = if active {
+                    [255, 224, 78, 255]
+                } else {
+                    [118, 212, 255, 255]
+                };
+                hud.rect(bx, by, tw + 10.0, th + 6.0, [14, 12, 10, 215]);
+                hud.rect_outline(bx, by, tw + 10.0, th + 6.0, 1.2, col);
                 hud.text(bx + 5.0, by + 3.0, sc, &label, col);
             }
         }
@@ -321,8 +383,12 @@ pub fn draw_world_overlays(
         }
     }
 
-    // Compact toast stack on mid-left above bottom bar
-    let mut ty = sh - 102.0 * scale;
+    // Compact toast stack on mid-left above bottom bar (and above dialogue box when open)
+    let mut ty = if qlog.dialogue.is_empty() {
+        sh - 102.0 * scale
+    } else {
+        sh - 224.0 * scale
+    };
     let sc = scale * 0.72;
     for toast in world.toasts.iter().rev() {
         let fade = (1.0 - (toast.age / toast.max_age - 0.7).max(0.0) / 0.3).clamp(0.0, 1.0);
@@ -336,17 +402,119 @@ pub fn draw_world_overlays(
         hud.text(x + 5.0, ty - th - 1.0, sc, &toast.text, c);
         ty -= th + 9.0;
     }
+
+    // Compact right-side Quest Tracker beneath the minimap
+    if !hide_labels {
+        if let Some(ref q) = qlog.active {
+            if let Some(step) = q.current_step() {
+                let pad = (9.0 * scale).round();
+                let mm_px = (90.0 * scale).round();
+                let lh = hud.text_height(scale);
+                let title_h = lh * 1.2 + pad * 0.65;
+                let qx_w = (152.0 * scale).min(sw * 0.28);
+                let qx = sw - pad - qx_w;
+                let qy = pad + title_h + mm_px + pad * 1.2;
+                let qsc = scale * 0.68;
+                let header = format!("◆ {} ({}/{})", q.title, q.step_idx + 1, q.steps.len());
+                let body = step.progress_label();
+                let hint = format!("提示: {}", step.hint_area);
+                let bh = 56.0 * scale;
+                hud.rect(qx, qy, qx_w, bh, [12, 13, 18, 178]);
+                hud.rect_outline(qx, qy, qx_w, bh, 1.0, [215, 178, 78, 215]);
+                hud.text(qx + 6.0, qy + 4.0, qsc * 1.02, &header, [255, 224, 96, 255]);
+                draw_wrapped_text(
+                    hud,
+                    qx + 6.0,
+                    qy + 19.0 * scale,
+                    qx_w - 12.0,
+                    qsc * 0.94,
+                    &body,
+                    [242, 238, 226, 255],
+                );
+                hud.text(
+                    qx + 6.0,
+                    qy + bh - 13.0 * scale,
+                    qsc * 0.80,
+                    &hint,
+                    [156, 206, 240, 225],
+                );
+            }
+        }
+    }
 }
 
 pub fn draw_modal_panel(
     hud: &mut HudRenderer,
     ui: &UiState,
     world: &CombatWorld,
+    qlog: &QuestLog,
     sw: f32,
     sh: f32,
     scale: f32,
 ) {
     if ui.panel == UiPanel::None {
+        return;
+    }
+    if ui.panel == UiPanel::Dialogue {
+        if let Some(line) = qlog.current_dialogue_line() {
+            let bw = (sw * 0.78).min(680.0);
+            let bh = (118.0 * scale).min(sh * 0.30);
+            let bx = (sw - bw) * 0.5;
+            let by = sh - bh - 92.0 * scale;
+            hud.rect(bx, by, bw, bh, [14, 12, 16, 236]);
+            hud.rect_outline(bx, by, bw, bh, 2.0, [224, 186, 92, 245]);
+            let badge_w = hud.measure_text(&line.speaker, scale * 0.92) + 20.0;
+            let badge_h = 24.0 * scale;
+            hud.rect(
+                bx + 14.0,
+                by - badge_h * 0.55,
+                badge_w,
+                badge_h,
+                [36, 22, 16, 248],
+            );
+            hud.rect_outline(
+                bx + 14.0,
+                by - badge_h * 0.55,
+                badge_w,
+                badge_h,
+                1.2,
+                [242, 206, 102, 255],
+            );
+            hud.text(
+                bx + 24.0,
+                by - badge_h * 0.55 + 4.0 * scale,
+                scale * 0.92,
+                &line.speaker,
+                [255, 228, 128, 255],
+            );
+            draw_wrapped_text(
+                hud,
+                bx + 18.0,
+                by + 20.0 * scale,
+                bw - 36.0,
+                scale * 0.90,
+                &line.text,
+                [246, 240, 226, 255],
+            );
+            let voice_tag = if !line.voice_key.is_empty() {
+                "♪ "
+            } else {
+                ""
+            };
+            let foot = format!(
+                "{voice_tag}({}/{})  Enter/A:下一句  Esc/B:跳过",
+                qlog.dialogue_idx + 1,
+                qlog.dialogue.len().max(1)
+            );
+            let fw = hud.measure_text(&foot, scale * 0.68);
+            hud.text(
+                bx + bw - fw - 14.0,
+                by + bh - 18.0 * scale,
+                scale * 0.68,
+                &foot,
+                [196, 188, 166, 235],
+            );
+        }
         return;
     }
     hud.rect(0.0, 0.0, sw, sh, [4, 3, 3, 140]);
@@ -356,10 +524,11 @@ pub fn draw_modal_panel(
     let py = (sh - ph) * 0.5 - 8.0 * scale;
     let title = match ui.panel {
         UiPanel::Inventory => "角色与背包",
-        UiPanel::Blacksmith => "铁匠铺 · 海德格",
-        UiPanel::Merchant => "商人 · 塔什",
+        UiPanel::Blacksmith => "铁匠铺 · 黑德里格",
+        UiPanel::Merchant => "商人 · 黑心商拉德克",
         UiPanel::Skills => "技能与职业",
-        UiPanel::None => "",
+        UiPanel::Quests => "任务日志与典籍",
+        UiPanel::Dialogue | UiPanel::None => "",
     };
     hud.panel(px, py, pw, ph, title, scale);
 
@@ -393,7 +562,8 @@ pub fn draw_modal_panel(
         UiPanel::Blacksmith => ("分解", "锻造"),
         UiPanel::Merchant => ("购买", "出售"),
         UiPanel::Skills => ("技能", "职业(7)"),
-        UiPanel::None => ("", ""),
+        UiPanel::Quests => ("主线任务", "典籍"),
+        UiPanel::Dialogue | UiPanel::None => ("", ""),
     };
     let tab_y = body_y + 18.0 * scale;
     draw_tab(
@@ -481,6 +651,14 @@ pub fn draw_modal_panel(
                 ui.cursor,
                 sc,
             );
+            None
+        }
+        (UiPanel::Quests, 0) => {
+            draw_quest_steps_list(hud, left_x, content_y, left_w, qlog, ui.cursor, sc);
+            None
+        }
+        (UiPanel::Quests, 1) => {
+            draw_lore_list(hud, left_x, content_y, left_w, &qlog.lore, ui.cursor, sc);
             None
         }
         _ => None,
@@ -748,6 +926,65 @@ pub fn draw_modal_panel(
             status,
             [248, 220, 118, 255],
         );
+    } else if ui.panel == UiPanel::Quests && ui.tab == 0 {
+        if let Some(ref q) = qlog.active {
+            hud.text(
+                right_x + 8.0 * scale,
+                iy,
+                sc * 0.96,
+                &q.title,
+                [255, 224, 96, 255],
+            );
+            iy += 17.0 * scale;
+            hud.text(
+                right_x + 8.0 * scale,
+                iy,
+                sc * 0.80,
+                &format!("奖励: +{} XP · {}G · 传奇装备", q.reward.xp, q.reward.gold),
+                [255, 168, 68, 255],
+            );
+            iy += 16.0 * scale;
+            if let Some(step) = q.steps.get(ui.cursor).or_else(|| q.current_step()) {
+                draw_wrapped_text(
+                    hud,
+                    right_x + 8.0 * scale,
+                    iy,
+                    right_w - 16.0 * scale,
+                    sc * 0.82,
+                    &format!("目标: {}\n位置: {}", step.progress_label(), step.hint_area),
+                    [232, 226, 212, 255],
+                );
+            }
+        } else {
+            hud.text(
+                right_x + 8.0 * scale,
+                iy,
+                sc * 0.90,
+                "第一幕主线已全部完成！",
+                [132, 236, 158, 255],
+            );
+        }
+    } else if ui.panel == UiPanel::Quests && ui.tab == 1 {
+        if let Some(entry) = qlog.lore.get(ui.cursor) {
+            hud.text(
+                right_x + 8.0 * scale,
+                iy,
+                sc * 0.92,
+                &entry.title,
+                [248, 216, 118, 255],
+            );
+            iy += 16.0 * scale;
+            let excerpt = truncate_chars(&entry.body, 115);
+            draw_wrapped_text(
+                hud,
+                right_x + 8.0 * scale,
+                iy,
+                right_w - 16.0 * scale,
+                sc * 0.74,
+                &excerpt,
+                [218, 212, 198, 255],
+            );
+        }
     } else {
         hud.text(
             right_x + 8.0 * scale,
@@ -764,7 +1001,8 @@ pub fn draw_modal_panel(
         UiPanel::Blacksmith => "方向:选 Enter/A:分解/锻造 Tab/L1:切页 Y:全拆白蓝 Esc:关",
         UiPanel::Merchant => "方向:选 Enter/A:买卖 Tab/L1:切页 Esc:关",
         UiPanel::Skills => "方向:选 Enter/A:切换职业 Tab/L1:切页 Esc/P:关",
-        UiPanel::None => "",
+        UiPanel::Quests => "方向:选 Tab/L1:切换任务/典籍 Esc/L:关",
+        UiPanel::Dialogue | UiPanel::None => "",
     };
     let hw = hud.measure_text(hint, sc * 0.82);
     hud.text(
@@ -1003,6 +1241,111 @@ fn draw_vendor_list(
             &price,
             [242, 206, 98, 255],
         );
+    }
+}
+
+fn draw_quest_steps_list(
+    hud: &mut HudRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    qlog: &QuestLog,
+    cursor: usize,
+    sc: f32,
+) {
+    let unit = sc / 0.72;
+    let rh = 28.0 * unit;
+    if let Some(ref q) = qlog.active {
+        for (i, step) in q.steps.iter().enumerate() {
+            let ry = y + i as f32 * (rh + 4.0);
+            let sel = i == cursor;
+            let done = i < q.step_idx;
+            let cur = i == q.step_idx;
+            let col = if done {
+                [128, 224, 148, 255]
+            } else if cur {
+                [255, 224, 96, 255]
+            } else {
+                [150, 144, 134, 255]
+            };
+            hud.rect(
+                x,
+                ry,
+                w,
+                rh,
+                if sel {
+                    [54, 38, 22, 235]
+                } else {
+                    [20, 17, 15, 210]
+                },
+            );
+            hud.rect_outline(
+                x,
+                ry,
+                w,
+                rh,
+                if sel { 1.6 } else { 1.0 },
+                if sel { [255, 236, 158, 255] } else { col },
+            );
+            let mark = if done {
+                "✓"
+            } else if cur {
+                "▶"
+            } else {
+                "·"
+            };
+            let txt = format!("{mark} {}", truncate_chars(&step.progress_label(), 16));
+            hud.text(x + 8.0, ry + 6.0, sc * 0.78, &txt, col);
+        }
+    } else {
+        hud.text(
+            x + 8.0,
+            y + 8.0,
+            sc * 0.86,
+            "✓ 陨落之星（已完成）",
+            [132, 236, 158, 255],
+        );
+    }
+}
+
+fn draw_lore_list(
+    hud: &mut HudRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    lore: &[LoreEntry],
+    cursor: usize,
+    sc: f32,
+) {
+    let unit = sc / 0.72;
+    let rh = 32.0 * unit;
+    for (i, l) in lore.iter().enumerate() {
+        let ry = y + i as f32 * (rh + 5.0);
+        let sel = i == cursor;
+        hud.rect(
+            x,
+            ry,
+            w,
+            rh,
+            if sel {
+                [54, 38, 22, 235]
+            } else {
+                [20, 17, 15, 210]
+            },
+        );
+        hud.rect_outline(
+            x,
+            ry,
+            w,
+            rh,
+            if sel { 1.6 } else { 1.0 },
+            if sel {
+                [255, 236, 158, 255]
+            } else {
+                [176, 148, 92, 210]
+            },
+        );
+        hud.text(x + 8.0, ry + 7.0, sc * 0.84, &l.title, [242, 216, 138, 255]);
     }
 }
 

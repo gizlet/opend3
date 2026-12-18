@@ -212,6 +212,26 @@ pub fn collect_core_audio(arc: &CascArchive) -> Vec<AudioAsset> {
             "UI",
             &["interface_select", "interface_pointdrop"],
         ),
+        (
+            "sfx_quest_update",
+            "UI",
+            &["quest_update", "quest_accept", "magic_1"],
+        ),
+        (
+            "sfx_quest_complete",
+            "UI",
+            &["quest_complete", "quest_accept", "levelup"],
+        ),
+        (
+            "sfx_boss_roar",
+            "Monster_SkeletonKing",
+            &["laugh", "roar", "taunt", "summon", "attack"],
+        ),
+        (
+            "sfx_boss_cleave",
+            "Monster_SkeletonKing",
+            &["cleave", "swing", "attack", "impact"],
+        ),
         // Compact Act I Ogg Vorbis tracks (~0.7 MiB dungeon + ~1.8 MiB town)
         (
             "bgm_cathedral",
@@ -274,6 +294,24 @@ pub fn collect_core_audio(arc: &CascArchive) -> Vec<AudioAsset> {
             codec,
             bytes,
         });
+    }
+
+    // Compact localized OggS voice lines for M4 Act I campaign (~290 KiB total).
+    let voices: &[(&str, i32, u32)] = &[
+        ("voice_cain_greet", 81329, 0), // D_A1C1CainIntro
+        ("voice_cain_gasp", 81331, 0),  // D_A1C1SkeletonKingTauntCain
+        ("voice_sk_taunt", 81331, 1),   // D_A1C1SkeletonKingTauntCain
+    ];
+    for &(key, sbid, fid) in voices {
+        if let Ok(bytes) = arc.read_sub(sbid, fid) {
+            if bytes.starts_with(b"OggS") && bytes.len() <= 512 * 1024 {
+                out.push(AudioAsset {
+                    key: key.to_string(),
+                    codec: AUDIO_CODEC_OGG,
+                    bytes,
+                });
+            }
+        }
     }
     out
 }

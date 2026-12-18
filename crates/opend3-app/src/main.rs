@@ -68,12 +68,14 @@ fn usage() -> ! {
            --test-combat         Run headless combat/AI smoke test on a packed area and exit\n\
            --test-loot           Run headless loot/equip/blacksmith/vendor/save smoke test and exit\n\
            --test-skills         Run headless 7-class skill/affix smoke test and exit\n\
+           --test-quest          Run headless Act I quest chain + 3-phase Skeleton King smoke test\n\
            --test-audio          Decode every packed SFX/BGM clip and verify non-silent PCM\n\
            --class <name>        Hero class: barbarian|demonhunter|wizard|witchdoctor|monk|crusader|necromancer\n\
+           --spawn-boss          Spawn the Skeleton King boss immediately in the current area\n\
            --no-audio            Disable runtime audio playback\n\
            --save-dir <dir>      Directory for save.json (defaults to $GIZLET_SAVE_DIR)\n\
            --sim-ticks <n>       Advance deterministic combat AI for N ticks before --screenshot\n\
-           --ui-panel <name>     Open modal panel before --screenshot (inv|blacksmith|merchant|skills)\n\
+           --ui-panel <name>     Open modal panel before --screenshot (inv|blacksmith|merchant|skills|quests|dialogue)\n\
            --demo-loot           Spawn sample dropped gear near hero before --screenshot\n\
            --backend <mode>      auto | gl | vk (default: auto)\n\
            --locale <code>       Preferred locale package (e.g. zhCN, enUS)\n\
@@ -112,8 +114,10 @@ pub(crate) struct Opts {
     pub(crate) test_combat: bool,
     pub(crate) test_loot: bool,
     pub(crate) test_skills: bool,
+    pub(crate) test_quest: bool,
     pub(crate) test_audio: bool,
     pub(crate) hero_class: Option<String>,
+    pub(crate) spawn_boss: bool,
     pub(crate) no_audio: bool,
     pub(crate) demo_loot: bool,
     pub(crate) save_dir: Option<String>,
@@ -170,8 +174,10 @@ fn parse_opts(args: &[String]) -> Opts {
             "--test-combat" => o.test_combat = true,
             "--test-loot" => o.test_loot = true,
             "--test-skills" => o.test_skills = true,
+            "--test-quest" => o.test_quest = true,
             "--test-audio" => o.test_audio = true,
             "--class" => o.hero_class = Some(next(&mut i).to_string()),
+            "--spawn-boss" => o.spawn_boss = true,
             "--no-audio" => o.no_audio = true,
             "--demo-loot" => o.demo_loot = true,
             "--save-dir" => o.save_dir = Some(next(&mut i).to_string()),
