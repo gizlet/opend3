@@ -12,8 +12,10 @@ use game_kit_pack::{PackError, Result};
 use opend3_formats::actor::Actor;
 use opend3_formats::animset::{stance, AnimSet};
 use opend3_formats::casc::CascArchive;
+use opend3_formats::conversation::Lore;
 use opend3_formats::gamebalance::{GameBalance, GameBalanceTable, ItemRow, ItemTypeRow};
 use opend3_formats::power::Power;
+use opend3_formats::quest::Quest;
 use opend3_formats::skillkit::SkillKit;
 use opend3_formats::stringlist::StringList;
 use opend3_formats::SnoGroup;
@@ -28,6 +30,7 @@ const ITEMS_STRINGLIST_SNO: i32 = 52008;
 const MONSTERS_STRINGLIST_SNO: i32 = 52021;
 const POWERS_STRINGLIST_SNO: i32 = 52026;
 const MONSTER_AFFIX_STRINGLIST_SNO: i32 = 52018;
+const LORE_STRINGLIST_SNO: i32 = 52015;
 const MAX_PACKED_WEAPON_APPS: usize = 12;
 
 pub const TAG_ITEMS: [u8; 4] = *b"ITEM";
@@ -40,6 +43,11 @@ pub const TAG_HERO_ANIMS: [u8; 4] = *b"HANI";
 pub const TAG_SKILLKITS: [u8; 4] = *b"SKIT";
 pub const TAG_POWERS: [u8; 4] = *b"POWR";
 pub const TAG_MONSTER_AFFIXES: [u8; 4] = *b"MAFX";
+pub const TAG_QUESTS: [u8; 4] = *b"QEST";
+pub const TAG_CONVERSATIONS: [u8; 4] = *b"CONV";
+pub const TAG_LORE: [u8; 4] = *b"LORE";
+pub const TAG_BOSSES: [u8; 4] = *b"BOSS";
+pub const TAG_GIZMOS: [u8; 4] = *b"GZMO";
 
 pub mod npc_role {
     pub const BLACKSMITH: u8 = 1;
@@ -125,6 +133,60 @@ pub struct PackedPowerInfo {
 pub struct PackedMonsterAffix {
     pub id: String,
     pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedQuestSummary {
+    pub sno_id: i32,
+    pub id: String,
+    pub step_count: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedDialogueLine {
+    pub speaker: String,
+    /// Empty string matches all classes; otherwise `"Barbarian"`, `"Wizard"`, etc.
+    pub class_filter: String,
+    pub text: String,
+    pub voice_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedDialogue {
+    pub id: String,
+    pub lines: Vec<PackedDialogueLine>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedLore {
+    pub id: String,
+    pub sno_id: i32,
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedBossDef {
+    pub id: String,
+    pub name: String,
+    pub actor_sno: i32,
+    pub app_sno: i32,
+    pub weapon_app_sno: i32,
+    pub anims: [i32; ANIM_SLOT_COUNT],
+    pub max_hp: f32,
+    pub damage: f32,
+    pub radius: f32,
+    pub scale: f32,
+    pub xp: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedGizmo {
+    pub id: String,
+    pub area_id: String,
+    pub name: String,
+    pub pos: [f32; 3],
+    pub app_sno: i32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -618,6 +680,228 @@ impl CatalogPack {
         }
         out
     }
+
+    pub fn set_quests(&mut self, rows: &[PackedQuestSummary]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 32);
+        w.write_u32(rows.len() as u32);
+        for q in rows {
+            w.write_i32(q.sno_id);
+            w.write_str(&q.id);
+            w.write_u16(q.step_count);
+        }
+        self.set_section(TAG_QUESTS, w.into_bytes());
+    }
+
+    pub fn set_dialogues(&mut self, rows: &[PackedDialogue]) {
+        let mut w = BinWriter::with_capacity(4096);
+        w.write_u32(rows.len() as u32);
+        for d in rows {
+            w.write_str(&d.id);
+            w.write_u32(d.lines.len() as u32);
+            for l in &d.lines {
+                w.write_str(&l.speaker);
+                w.write_str(&l.class_filter);
+                w.write_str(&l.text);
+                w.write_str(&l.voice_key);
+            }
+        }
+        self.set_section(TAG_CONVERSATIONS, w.into_bytes());
+    }
+
+    pub fn dialogues(&self) -> Vec<PackedDialogue> {
+        let Some(buf) = self.section(TAG_CONVERSATIONS) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let Ok(id) = r.read_str() else { break };
+            let Ok(nl) = r.read_u32() else { break };
+            let mut lines = Vec::with_capacity(nl as usize);
+            for _ in 0..nl {
+                let (Ok(speaker), Ok(class_filter), Ok(text), Ok(voice_key)) =
+                    (r.read_str(), r.read_str(), r.read_str(), r.read_str())
+                else {
+                    break;
+                };
+                lines.push(PackedDialogueLine {
+                    speaker,
+                    class_filter,
+                    text,
+                    voice_key,
+                });
+            }
+            out.push(PackedDialogue { id, lines });
+        }
+        out
+    }
+
+    pub fn set_lore(&mut self, rows: &[PackedLore]) {
+        let mut w = BinWriter::with_capacity(4096);
+        w.write_u32(rows.len() as u32);
+        for l in rows {
+            w.write_str(&l.id);
+            w.write_i32(l.sno_id);
+            w.write_str(&l.title);
+            w.write_str(&l.body);
+        }
+        self.set_section(TAG_LORE, w.into_bytes());
+    }
+
+    pub fn lore(&self) -> Vec<PackedLore> {
+        let Some(buf) = self.section(TAG_LORE) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let (Ok(id), Ok(sno_id), Ok(title), Ok(body)) =
+                (r.read_str(), r.read_i32(), r.read_str(), r.read_str())
+            else {
+                break;
+            };
+            out.push(PackedLore {
+                id,
+                sno_id,
+                title,
+                body,
+            });
+        }
+        out
+    }
+
+    pub fn set_bosses(&mut self, rows: &[PackedBossDef]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 96);
+        w.write_u32(rows.len() as u32);
+        for b in rows {
+            w.write_str(&b.id);
+            w.write_str(&b.name);
+            w.write_i32(b.actor_sno);
+            w.write_i32(b.app_sno);
+            w.write_i32(b.weapon_app_sno);
+            for &a in &b.anims {
+                w.write_i32(a);
+            }
+            w.write_f32(b.max_hp);
+            w.write_f32(b.damage);
+            w.write_f32(b.radius);
+            w.write_f32(b.scale);
+            w.write_u32(b.xp);
+        }
+        self.set_section(TAG_BOSSES, w.into_bytes());
+    }
+
+    pub fn bosses(&self) -> Vec<PackedBossDef> {
+        let Some(buf) = self.section(TAG_BOSSES) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let (Ok(id), Ok(name), Ok(actor_sno), Ok(app_sno), Ok(weapon_app_sno)) = (
+                r.read_str(),
+                r.read_str(),
+                r.read_i32(),
+                r.read_i32(),
+                r.read_i32(),
+            ) else {
+                break;
+            };
+            let mut anims = [-1i32; ANIM_SLOT_COUNT];
+            let mut ok = true;
+            for slot in &mut anims {
+                match r.read_i32() {
+                    Ok(v) => *slot = v,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+            let (Ok(max_hp), Ok(damage), Ok(radius), Ok(scale), Ok(xp)) = (
+                r.read_f32(),
+                r.read_f32(),
+                r.read_f32(),
+                r.read_f32(),
+                r.read_u32(),
+            ) else {
+                break;
+            };
+            out.push(PackedBossDef {
+                id,
+                name,
+                actor_sno,
+                app_sno,
+                weapon_app_sno,
+                anims,
+                max_hp,
+                damage,
+                radius,
+                scale,
+                xp,
+            });
+        }
+        out
+    }
+
+    pub fn set_gizmos(&mut self, rows: &[PackedGizmo]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 64);
+        w.write_u32(rows.len() as u32);
+        for g in rows {
+            w.write_str(&g.id);
+            w.write_str(&g.area_id);
+            w.write_str(&g.name);
+            for &p in &g.pos {
+                w.write_f32(p);
+            }
+            w.write_i32(g.app_sno);
+        }
+        self.set_section(TAG_GIZMOS, w.into_bytes());
+    }
+
+    pub fn gizmos(&self) -> Vec<PackedGizmo> {
+        let Some(buf) = self.section(TAG_GIZMOS) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let (Ok(id), Ok(area_id), Ok(name), Ok(px), Ok(py), Ok(pz), Ok(app_sno)) = (
+                r.read_str(),
+                r.read_str(),
+                r.read_str(),
+                r.read_f32(),
+                r.read_f32(),
+                r.read_f32(),
+                r.read_i32(),
+            ) else {
+                break;
+            };
+            out.push(PackedGizmo {
+                id,
+                area_id,
+                name,
+                pos: [px, py, pz],
+                app_sno,
+            });
+        }
+        out
+    }
 }
 
 pub struct CatalogBuildSummary {
@@ -628,6 +912,8 @@ pub struct CatalogBuildSummary {
     pub hero_count: usize,
     pub power_count: usize,
     pub affix_count: usize,
+    pub lore_count: usize,
+    pub boss_count: usize,
     pub monster_levels: Vec<(f32, f32)>,
 }
 
@@ -954,6 +1240,15 @@ pub fn collect_game_catalog(
                 [146.0, 88.0],
                 -0.7,
             ),
+            (
+                "leah",
+                "Leah",
+                "莉娅",
+                "主线任务",
+                npc_role::QUEST_GIVER,
+                [160.0, 92.0],
+                -1.4,
+            ),
         ];
         for (id, actor_name, fallback_name, title, role, hint, yaw) in specs {
             let actor_sno = arc
@@ -999,6 +1294,121 @@ pub fn collect_game_catalog(
         }
     }
 
+    // Place Deckard Cain inside Cain's House (`cain`).
+    if let Some(cain_area) = areas.iter().find(|a| a.id == "cain") {
+        if let Some(actor_sno) = arc.find_sno(SnoGroup::Actor as i32, "Cain") {
+            if let Ok(ab) = arc.read_sno_base(actor_sno) {
+                if let Ok(actor) = Actor::parse(&ab) {
+                    if actor.appearance_sno > 0 {
+                        let anims = resolve_actor_combat_anims(arc, aset_cache, actor.anim_set_sno);
+                        let idle = anims[ANIM_IDLE];
+                        needed_apps
+                            .entry(actor.appearance_sno)
+                            .or_insert((false, false));
+                        if idle > 0 {
+                            needed_clips.insert((actor.appearance_sno, idle));
+                        }
+                        let pos = snap_to_area_walkable(cain_area, [132.0, 102.0]);
+                        town_npcs.push(PackedTownNpc {
+                            id: "cain".into(),
+                            area_id: "cain".into(),
+                            name: "迪卡德·凯恩".into(),
+                            title: "主线任务".into(),
+                            role: npc_role::QUEST_GIVER,
+                            pos,
+                            yaw: 1.5,
+                            app_sno: actor.appearance_sno,
+                            idle_anim_sno: idle,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Place interactive shrine gizmo in Cathedral (`cathedral`).
+    let mut gizmos = Vec::new();
+    if let Some(cath) = areas.iter().find(|a| a.id == "cathedral") {
+        let shrine_app = arc
+            .read_sno_base(176074)
+            .ok()
+            .and_then(|b| Actor::parse(&b).ok())
+            .map_or(-1, |a| a.appearance_sno);
+        if shrine_app > 0 && arc.read_sno_base(shrine_app).is_ok() {
+            needed_apps.entry(shrine_app).or_insert((false, false));
+            gizmos.push(PackedGizmo {
+                id: "cath_seal".into(),
+                area_id: "cathedral".into(),
+                name: "古代封印祭坛".into(),
+                pos: snap_to_area_walkable(cath, [129.0, 236.0]),
+                app_sno: shrine_app,
+            });
+        }
+    }
+
+    // Pack Skeleton King boss (`actor=5350`, `app=15356`, `aset=11906`).
+    let mut bosses = Vec::new();
+    if let Ok(ab) = arc.read_sno_base(5350) {
+        if let Ok(actor) = Actor::parse(&ab) {
+            if actor.appearance_sno > 0 && arc.read_sno_base(actor.appearance_sno).is_ok() {
+                needed_apps
+                    .entry(actor.appearance_sno)
+                    .or_insert((false, false));
+                let anims = resolve_hero_anims_for_actor(
+                    arc,
+                    aset_cache,
+                    5350,
+                    stance::DEFAULT,
+                    [
+                        Some("SkeletonKing_Attack_01"),
+                        Some("SkeletonKing_Attack_02"),
+                        Some("SkeletonKing_cast_summon"),
+                        Some("SkeletonKing_Walk_01"),
+                    ],
+                );
+                for a in anims {
+                    if a > 0 {
+                        needed_clips.insert((actor.appearance_sno, a));
+                    }
+                }
+                bosses.push(PackedBossDef {
+                    id: "skeleton_king".into(),
+                    name: monster_strings
+                        .get("skeletonking")
+                        .cloned()
+                        .unwrap_or_else(|| "骷髅王".into()),
+                    actor_sno: 5350,
+                    app_sno: actor.appearance_sno,
+                    weapon_app_sno: -1,
+                    anims,
+                    max_hp: 920.0,
+                    damage: 24.0,
+                    radius: 3.4,
+                    scale: 1.38,
+                    xp: 480,
+                });
+            }
+        }
+    }
+
+    // Parse real Quest summaries.
+    let mut quests = Vec::new();
+    for (sno_id, id) in [(72061, "SkeletonKing"), (87700, "ProtectorOfTristram")] {
+        if let Ok(qb) = arc.read_sno_base(sno_id) {
+            if let Ok(q) = Quest::parse(&qb) {
+                quests.push(PackedQuestSummary {
+                    sno_id,
+                    id: id.into(),
+                    step_count: q.parsed_step_count.min(u16::MAX as usize) as u16,
+                });
+            }
+        }
+    }
+
+    // Extract real localized Act I dialogues.
+    let dialogues = collect_act1_dialogues(arc);
+    let lore = collect_act1_lore(arc);
+
     let mut powers = Vec::with_capacity(power_snos.len());
     for psno in power_snos {
         let toc_name = arc.sno_name(psno).unwrap_or("").to_string();
@@ -1040,6 +1450,8 @@ pub fn collect_game_catalog(
     let hero_count = hero_anims_list.len();
     let power_count = powers.len();
     let affix_count = monster_affixes.len();
+    let lore_count = lore.len();
+    let boss_count = bosses.len();
     let packed_weapon_apps = weapon_app_set.len();
     catalog.set_items(&items);
     catalog.set_exp_table(&exp_table);
@@ -1051,6 +1463,11 @@ pub fn collect_game_catalog(
     catalog.set_skillkits(&skillkits);
     catalog.set_powers(&powers);
     catalog.set_monster_affixes(&monster_affixes);
+    catalog.set_quests(&quests);
+    catalog.set_dialogues(&dialogues);
+    catalog.set_lore(&lore);
+    catalog.set_bosses(&bosses);
+    catalog.set_gizmos(&gizmos);
 
     CatalogBuildSummary {
         catalog,
@@ -1060,6 +1477,8 @@ pub fn collect_game_catalog(
         hero_count,
         power_count,
         affix_count,
+        lore_count,
+        boss_count,
         monster_levels,
     }
 }
@@ -1186,6 +1605,182 @@ fn hero_visual_preset(
         ),
         _ => (false, default_weapon, stance::ONE_HAND_SLASH, [None; 4]),
     }
+}
+
+fn read_sl_map(arc: &CascArchive, sno_id: i32) -> HashMap<String, String> {
+    arc.read_sno(sno_id)
+        .ok()
+        .and_then(|b| StringList::parse(&b).ok())
+        .map(|sl| sl.to_map())
+        .unwrap_or_default()
+}
+
+fn collect_act1_dialogues(arc: &CascArchive) -> Vec<PackedDialogue> {
+    let mut out = Vec::new();
+    let cain_sl = read_sl_map(arc, 51499); // Conv_A1C1CainIntro
+    let mut cain_lines = Vec::new();
+    let greet = cain_sl
+        .get("line6")
+        .cloned()
+        .unwrap_or_else(|| "谢谢，但你为什么要冒险前来救我呢？".into());
+    cain_lines.push(PackedDialogueLine {
+        speaker: "迪卡德·凯恩".into(),
+        class_filter: String::new(),
+        text: greet,
+        voice_key: "voice_cain_greet".into(),
+    });
+    let class_keys = [
+        ("Barbarian", "line25", "野蛮人"),
+        ("DemonHunter", "line25dhunter", "猎魔人"),
+        ("Wizard", "line25wiz", "魔法师"),
+        ("WitchDoctor", "line25witchdoc", "巫医"),
+        ("Monk", "line25monk", "武僧"),
+        ("Crusader", "line25crusader", "圣教军"),
+        ("Necromancer", "line25necromancer", "死灵法师"),
+    ];
+    for (cls_id, key, speaker) in class_keys {
+        if let Some(txt) = cain_sl.get(key) {
+            cain_lines.push(PackedDialogueLine {
+                speaker: speaker.into(),
+                class_filter: cls_id.into(),
+                text: txt.clone(),
+                voice_key: String::new(),
+            });
+        }
+    }
+    out.push(PackedDialogue {
+        id: "cain_intro".into(),
+        lines: cain_lines,
+    });
+
+    let sk_sl = read_sl_map(arc, 51525); // Conv_A1C1SkeletonKingTauntCain
+    out.push(PackedDialogue {
+        id: "sk_taunt".into(),
+        lines: vec![
+            PackedDialogueLine {
+                speaker: "骷髅王".into(),
+                class_filter: String::new(),
+                text: sk_sl.get("line2").cloned().unwrap_or_else(|| {
+                    "陨星的力量唤醒了我，很快，所有人都将遭受我所经历的痛苦。卫兵！拿他的首级来见我。"
+                        .into()
+                }),
+                voice_key: "voice_sk_taunt".into(),
+            },
+            PackedDialogueLine {
+                speaker: "迪卡德·凯恩".into(),
+                class_filter: String::new(),
+                text: sk_sl
+                    .get("line8")
+                    .cloned()
+                    .unwrap_or_else(|| "骷髅王？".into()),
+                voice_key: "voice_cain_gasp".into(),
+            },
+        ],
+    });
+
+    let leah_sl = read_sl_map(arc, 198542); // conv_leah_cainrescueintro_new
+    let mut leah_lines = Vec::new();
+    let mut keys: Vec<&String> = leah_sl
+        .keys()
+        .filter(|k| !k.ends_with('f') && !k.ends_with('m') && k.starts_with("line"))
+        .collect();
+    keys.sort();
+    for k in keys.into_iter().take(2) {
+        if let Some(v) = leah_sl.get(k) {
+            if !v.trim().is_empty() {
+                leah_lines.push(PackedDialogueLine {
+                    speaker: "莉娅".into(),
+                    class_filter: String::new(),
+                    text: v.clone(),
+                    voice_key: String::new(),
+                });
+            }
+        }
+    }
+    if leah_lines.is_empty() {
+        leah_lines.push(PackedDialogueLine {
+            speaker: "莉娅".into(),
+            class_filter: String::new(),
+            text: "陨星坠落在大教堂里，迪卡德叔叔仍在等我们。请先去凯恩的房子找他，再前往李奥瑞克的密道。"
+                .into(),
+            voice_key: String::new(),
+        });
+    }
+    out.push(PackedDialogue {
+        id: "leah_intro".into(),
+        lines: leah_lines,
+    });
+    out.push(PackedDialogue {
+        id: "leah_turnin".into(),
+        lines: vec![PackedDialogueLine {
+            speaker: "莉娅".into(),
+            class_filter: String::new(),
+            text: "你击败了骷髅王，救下了新崔斯特姆！这件传奇遗物与赏金请你收下，我们的旅程才刚刚开始。"
+                .into(),
+            voice_key: String::new(),
+        }],
+    });
+    out
+}
+
+fn collect_act1_lore(arc: &CascArchive) -> Vec<PackedLore> {
+    let lore_titles = read_sl_map(arc, LORE_STRINGLIST_SNO);
+    let specs = [
+        (211570, "lore_skeletonking", "lore_skeletonking", "骷髅王"),
+        (115115, "cainjournal", "cainjournal", "凯恩的日志"),
+        (211567, "lore_newtristram", "lore_newtristram", "新崔斯特姆"),
+        (
+            84556,
+            "leoricjournal_part1",
+            "leoricjournal_part1",
+            "李奥瑞克的日志一",
+        ),
+        (
+            86639,
+            "leahjournal_partone",
+            "leahjournal_partone",
+            "莉娅的日志一",
+        ),
+    ];
+    let mut out = Vec::new();
+    for (sno_id, id, title_key, fallback_title) in specs {
+        let title = lore_titles
+            .get(title_key)
+            .cloned()
+            .unwrap_or_else(|| fallback_title.into());
+        let mut body = String::new();
+        if let Ok(lb) = arc.read_sno_base(sno_id) {
+            if let Ok(lore) = Lore::parse(&lb) {
+                if let Some(conv_name) = arc.sno_name(lore.conversation_sno) {
+                    let sl_name = format!("Conv_{conv_name}");
+                    if let Some(sl_sno) = arc.find_sno(SnoGroup::StringList as i32, &sl_name) {
+                        let sl = read_sl_map(arc, sl_sno);
+                        let mut parts: Vec<(&String, &String)> = sl
+                            .iter()
+                            .filter(|(k, v)| {
+                                !k.ends_with('f') && !k.ends_with('m') && !v.trim().is_empty()
+                            })
+                            .collect();
+                        parts.sort_by_key(|(k, _)| *k);
+                        body = parts
+                            .into_iter()
+                            .map(|(_, v)| v.trim())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                    }
+                }
+            }
+        }
+        if !body.is_empty() {
+            out.push(PackedLore {
+                id: id.into(),
+                sno_id,
+                title,
+                body,
+            });
+        }
+    }
+    out
 }
 
 fn hero_display_zh(name: &str) -> &'static str {

@@ -15,8 +15,9 @@ use opend3_pack::preset::{
     collect_scene_props, load_area_preset, resolve_area_title, resolve_hero_appearance_sno,
 };
 use opend3_pack::{
-    npc_role, PackRuntime, PackedAnimClip, PackedHeroAnims, PackedItemTemplate,
-    PackedMonsterArchetype, PackedTownNpc, ANIM_IDLE, ANIM_SLOT_COUNT,
+    npc_role, PackRuntime, PackedAnimClip, PackedBossDef, PackedDialogue, PackedGizmo,
+    PackedHeroAnims, PackedItemTemplate, PackedMonsterArchetype, PackedTownNpc, ANIM_IDLE,
+    ANIM_SLOT_COUNT,
 };
 use opend3_render::hud::MINIMAP_SIZE;
 use opend3_render::math::{
@@ -29,6 +30,7 @@ use opend3_sim::combat::{
     HERO_CLEAVE_RANGE,
 };
 use opend3_sim::items::{DropKind, EquipSlot, ItemRarity, ItemTemplate};
+use opend3_sim::quest::{filter_dialogue_for_class, LoreEntry, QuestEvent, QuestLog};
 use opend3_sim::save::{SaveData, DEFAULT_SAVE_FILE, SAVE_FORMAT_VERSION};
 use opend3_sim::skills::{HeroClass, SkillEffect};
 use opend3_sim::{NavTile, NavWorld};
@@ -48,6 +50,7 @@ const SCANCODE_G: usize = 10;
 const SCANCODE_I: usize = 12;
 const SCANCODE_J: usize = 13;
 const SCANCODE_K: usize = 14;
+const SCANCODE_L: usize = 15;
 const SCANCODE_M: usize = 16;
 const SCANCODE_P: usize = 19;
 const SCANCODE_R: usize = 21;
@@ -193,6 +196,18 @@ fn prepare_area(source: &WorldSource, area_name: &str, no_props: bool) -> Result
                         has_shadow: true,
                         idle_anim_sno: npc.idle_anim_sno,
                         phase_offset: (ni as f32) * 0.9,
+                    });
+                }
+            }
+            for gz in pack.catalog.gizmos() {
+                if gz.area_id == area.id && gz.app_sno > 0 {
+                    props.push(PropInstance {
+                        app_sno: gz.app_sno,
+                        model: from_quat_pos_scale(rotation_z(0.0), gz.pos, 1.0),
+                        pos: gz.pos,
+                        has_shadow: true,
+                        idle_anim_sno: -1,
+                        phase_offset: 0.0,
                     });
                 }
             }
@@ -395,6 +410,7 @@ fn load_area_state(
             gpu,
             &world,
             archetypes,
+            None,
             skin_templates,
             &mut area_gpu.monster_skins,
         );
@@ -407,6 +423,7 @@ fn sync_monster_skins(
     gpu: &mut GfxDevice,
     world: &CombatWorld,
     archetypes: &[PackedMonsterArchetype],
+    boss_def: Option<&PackedBossDef>,
     skin_templates: &HashMap<i32, SkinTemplate>,
     monster_skins: &mut HashMap<u32, SkinInstance>,
 ) {
@@ -425,10 +442,12 @@ fn sync_monster_skins(
         if monster_skins.contains_key(&m.id) {
             continue;
         }
-        let Some(arch) = archetypes.get(m.kind_idx) else {
-            continue;
+        let app_sno = if m.is_boss {
+            boss_def.map_or(-1, |b| b.app_sno)
+        } else {
+            archetypes.get(m.kind_idx).map_or(-1, |a| a.app_sno)
         };
-        if let Some(tmpl) = skin_templates.get(&arch.app_sno) {
+        if let Some(tmpl) = skin_templates.get(&app_sno) {
             if let Ok(inst) = SkinInstance::new(gpu, tmpl, m.id) {
                 monster_skins.insert(m.id, inst);
             }
@@ -476,7 +495,17 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         WorldSource::Casc(_) => Vec::new(),
     };
 
-    let (item_templates, exp_table, town_npcs, hero_anims_map, power_names) = match &source {
+    let (
+        item_templates,
+        exp_table,
+        town_npcs,
+        hero_anims_map,
+        power_names,
+        dialogues,
+        lore_entries,
+        boss_def,
+        gizmos,
+    ) = match &source {
         WorldSource::Pack(pack) => (
             convert_item_templates(&pack.catalog.items()),
             pack.catalog.exp_table(),
@@ -491,6 +520,23 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 .into_iter()
                 .map(|p| (p.sno_id, p.display_name))
                 .collect::<HashMap<i32, String>>(),
+            pack.catalog
+                .dialogues()
+                .into_iter()
+                .map(|d| (d.id.clone(), d))
+                .collect::<HashMap<String, PackedDialogue>>(),
+            pack.catalog
+                .lore()
+                .into_iter()
+                .map(|l| LoreEntry {
+                    id: l.id,
+                    sno_id: l.sno_id,
+                    title: l.title,
+                    body: l.body,
+                })
+                .collect::<Vec<LoreEntry>>(),
+            pack.catalog.bosses().into_iter().next(),
+            pack.catalog.gizmos(),
         ),
         WorldSource::Casc(_) => (
             Vec::new(),
@@ -498,6 +544,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             Vec::new(),
             HashMap::new(),
             HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            None,
+            Vec::new(),
         ),
     };
 
@@ -510,6 +560,32 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         };
         let n = verify_audio_pack(aud)?;
         println!("PASS --test-audio | verified {n} SFX/BGM clips");
+        return Ok(());
+    }
+
+    if opts.test_quest {
+        if monster_stats.is_empty() {
+            return Err("--test-quest requires a packed `.opend3/` dataset".into());
+        }
+        let spawn = initial_meta
+            .nav
+            .find_spawn(initial_meta.spawn_hint)
+            .ok_or_else(|| "no walkable spawn square".to_string())?;
+        let mut world = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
+        world.item_templates = item_templates;
+        world.exp_table = exp_table;
+        world.hero.refresh_skill_names(&power_names);
+        let r = world.run_quest_boss_smoke(&monster_stats)?;
+        println!(
+            "PASS --test-quest | kills={} boss_phases=0b{:03b} reward=`{}` gold={} completed={} dialogues={} lore={}",
+            r.kills,
+            r.boss_phases_mask,
+            r.reward_name,
+            r.gold,
+            r.completed_count,
+            dialogues.len(),
+            lore_entries.len()
+        );
         return Ok(());
     }
 
@@ -786,6 +862,38 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     world.hero.default_weapon_app_sno = hero_weapon_sno;
     world.hero.recompute_stats(&world.exp_table);
     world.hero.hp = world.hero.max_hp;
+    let mut qlog = QuestLog::new();
+    qlog.lore = lore_entries;
+    if let Some(ref sv) = loaded_save {
+        qlog.restore_completed(&sv.completed_quests);
+    }
+    if let (WorldSource::Pack(pack), Some(ref bd)) = (&source, &boss_def) {
+        if load_skin_template(
+            pack,
+            &mut renderer,
+            &mut gpu,
+            &mut skin_templates,
+            bd.app_sno,
+        ) {
+            for a in bd.anims {
+                load_clip(pack, &mut clips, bd.app_sno, a);
+            }
+        }
+    }
+    if opts.spawn_boss {
+        spawn_configured_boss(&mut world, boss_def.as_ref());
+        sync_monster_skins(
+            &mut gpu,
+            &world,
+            &match &source {
+                WorldSource::Pack(pack) => pack.world.monsters().to_vec(),
+                WorldSource::Casc(_) => Vec::new(),
+            },
+            boss_def.as_ref(),
+            &skin_templates,
+            &mut area_gpu.monster_skins,
+        );
+    }
     let initial_muted = loaded_save.as_ref().is_some_and(|s| s.muted);
 
     eprintln!(
@@ -856,6 +964,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             &mut gpu,
             &world,
             &archetypes,
+            boss_def.as_ref(),
             &skin_templates,
             &mut area_gpu.monster_skins,
         );
@@ -935,6 +1044,20 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 ui.tab = 1;
                 ui.cursor = world.hero.class as usize;
             }
+            if pname.eq_ignore_ascii_case("lore") {
+                ui.tab = 1;
+            }
+            if p == UiPanel::Dialogue {
+                let cid = if opts.spawn_boss {
+                    "sk_taunt"
+                } else if world.area_id == "cain" {
+                    "cain_intro"
+                } else {
+                    "leah_intro"
+                };
+                let lines = build_dialogue_lines(&dialogues, cid, world.hero.class);
+                qlog.start_dialogue(lines, None);
+            }
         }
     }
 
@@ -953,9 +1076,12 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             &mut renderer,
             &mut gpu,
             &world,
+            &qlog,
             &mut area_gpu,
             &archetypes,
+            boss_def.as_ref(),
             &town_npcs,
+            &gizmos,
             &ui,
             &skin_templates,
             &clips,
@@ -1062,6 +1188,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         let mut respawn_pressed = false;
         let mut toggle_inv = false;
         let mut toggle_skills = false;
+        let mut toggle_quests = false;
         let mut open_classes = false;
         let mut ui_confirm = false;
         let mut ui_tab = false;
@@ -1083,6 +1210,14 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 SdlEvent::KeyDown { scancode, repeat } => {
                     if scancode == SCANCODE_ESCAPE {
                         if ui.is_open() {
+                            if ui.panel == UiPanel::Dialogue {
+                                qlog.close_dialogue();
+                                if let Some(npc_id) = qlog.pending_talk_npc.take() {
+                                    if let Some(ev) = qlog.on_talk_npc(&npc_id) {
+                                        handle_quest_event(&mut world, ev, boss_def.as_ref());
+                                    }
+                                }
+                            }
                             ui.close();
                             continue;
                         }
@@ -1093,6 +1228,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                             match scancode {
                                 SCANCODE_I => toggle_inv = true,
                                 SCANCODE_P => toggle_skills = true,
+                                SCANCODE_L => toggle_quests = true,
                                 SCANCODE_TAB => ui_tab = true,
                                 SCANCODE_RETURN | SCANCODE_SPACE | SCANCODE_J => ui_confirm = true,
                                 SCANCODE_Y => ui_salvage_bulk = true,
@@ -1107,6 +1243,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                                 SCANCODE_H => show_telemetry = !show_telemetry,
                                 SCANCODE_I | SCANCODE_TAB => toggle_inv = true,
                                 SCANCODE_P => toggle_skills = true,
+                                SCANCODE_L => toggle_quests = true,
                                 SCANCODE_C => open_classes = true,
                                 SCANCODE_G => interact_pressed = true,
                                 SCANCODE_J => cleave_pressed = true,
@@ -1230,8 +1367,9 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 }
             }
             if btn_a && !prev_a {
-                let near_npc =
-                    find_nearby_npc(&town_npcs, &world.area_id, world.hero.pos, 18.0).is_some();
+                let near_npc = find_nearby_npc(&town_npcs, &world.area_id, world.hero.pos, 18.0)
+                    .is_some()
+                    || find_nearby_gizmo(&gizmos, &world.area_id, world.hero.pos, 18.0).is_some();
                 let near_drop = world.nearest_item_drop(world.hero.pos, 14.0).is_some();
                 let near_enemy = world
                     .nearest_alive_monster(world.hero.pos, HERO_CLEAVE_RANGE + 2.0)
@@ -1275,6 +1413,13 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 ui.open(UiPanel::Skills, &mut world);
             }
         }
+        if toggle_quests {
+            if ui.panel == UiPanel::Quests {
+                ui.close();
+            } else {
+                ui.open(UiPanel::Quests, &mut world);
+            }
+        }
         if open_classes {
             ui.open(UiPanel::Skills, &mut world);
             ui.tab = 1;
@@ -1289,7 +1434,26 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 ui.toggle_tab(&mut world);
             }
             if ui_confirm {
-                ui.confirm(&mut world);
+                if ui.panel == UiPanel::Dialogue {
+                    let (more, voice_key) = qlog.advance_dialogue();
+                    let aud_pack = match &source {
+                        WorldSource::Pack(pack) => pack.audio.as_ref(),
+                        WorldSource::Casc(_) => None,
+                    };
+                    if let Some(vk) = voice_key {
+                        audio.play_voice_key(&vk, aud_pack);
+                    }
+                    if !more {
+                        ui.close();
+                        if let Some(npc_id) = qlog.pending_talk_npc.take() {
+                            if let Some(ev) = qlog.on_talk_npc(&npc_id) {
+                                handle_quest_event(&mut world, ev, boss_def.as_ref());
+                            }
+                        }
+                    }
+                } else {
+                    ui.confirm(&mut world);
+                }
             }
             if ui_salvage_bulk {
                 ui.salvage_bulk(&mut world);
@@ -1329,13 +1493,42 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 match npc.role {
                     npc_role::BLACKSMITH => ui.open(UiPanel::Blacksmith, &mut world),
                     npc_role::MERCHANT => ui.open(UiPanel::Merchant, &mut world),
+                    npc_role::QUEST_GIVER => {
+                        let cid = qlog.dialogue_id_for_npc(&npc.id);
+                        let lines = build_dialogue_lines(&dialogues, cid, world.hero.class);
+                        let aud_pack = match &source {
+                            WorldSource::Pack(pack) => pack.audio.as_ref(),
+                            WorldSource::Casc(_) => None,
+                        };
+                        if let Some(vk) = qlog
+                            .start_dialogue(lines, Some(npc.id.clone()))
+                            .map(str::to_string)
+                        {
+                            audio.play_voice_key(&vk, aud_pack);
+                        }
+                        ui.open(UiPanel::Dialogue, &mut world);
+                    }
                     _ => {}
+                }
+            } else if let Some(gz) =
+                find_nearby_gizmo(&gizmos, &world.area_id, world.hero.pos, 18.0)
+            {
+                let gid = gz.id.clone();
+                let gname = gz.name.clone();
+                world.hero.full_heal();
+                world.spawn_ring(gz.pos, 1.5, 14.0, [1.0, 0.88, 0.36, 0.92], 0.55);
+                world.push_toast(
+                    format!("已激活：{gname}（生命与资源已恢复）"),
+                    [1.0, 0.88, 0.42, 1.0],
+                );
+                if let Some(ev) = qlog.on_interact_gizmo(&gid) {
+                    handle_quest_event(&mut world, ev, boss_def.as_ref());
                 }
             }
         }
         if quick_save {
             if let Some(ref sp) = save_path {
-                if write_hero_save(sp, &world, audio.is_muted()).is_ok() {
+                if write_hero_save(sp, &world, &qlog, audio.is_muted()).is_ok() {
                     world.push_toast("进度已保存", [0.55, 0.92, 0.65, 1.0]);
                 }
             } else {
@@ -1379,7 +1572,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                             audio.set_area_bgm(&world.area_id, pack.audio.as_ref());
                         }
                         if let Some(ref sp) = save_path {
-                            let _ = write_hero_save(sp, &world, audio.is_muted());
+                            let _ = write_hero_save(sp, &world, &qlog, audio.is_muted());
+                        }
+                        if qlog.wants_boss_in_area(&world.area_id).is_some() {
+                            spawn_configured_boss(&mut world, boss_def.as_ref());
                         }
                     }
                     Err(e) => eprintln!("Area switch failed: {e}"),
@@ -1447,6 +1643,28 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             });
         }
 
+        let rk = std::mem::take(&mut world.recent_kills);
+        if let Some(ev) = qlog.on_kill_monster(rk) {
+            handle_quest_event(&mut world, ev, boss_def.as_ref());
+        }
+        let defeated = std::mem::take(&mut world.boss_defeated_ids);
+        for bid in defeated {
+            if let Some(ev) = qlog.on_defeat_boss(&bid) {
+                handle_quest_event(&mut world, ev, boss_def.as_ref());
+            }
+        }
+        if world.pending_boss_phase_event.take() == Some(1) {
+            let lines = build_dialogue_lines(&dialogues, "sk_taunt", world.hero.class);
+            if let Some(vk) = qlog.start_dialogue(lines, None).map(str::to_string) {
+                let aud_pack = match &source {
+                    WorldSource::Pack(pack) => pack.audio.as_ref(),
+                    WorldSource::Casc(_) => None,
+                };
+                audio.play_voice_key(&vk, aud_pack);
+            }
+            ui.open(UiPanel::Dialogue, &mut world);
+        }
+
         let sfx = world.drain_sound_events();
         let aud_pack = match &source {
             WorldSource::Pack(pack) => pack.audio.as_ref(),
@@ -1470,6 +1688,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 &mut gpu,
                 &world,
                 &archetypes,
+                boss_def.as_ref(),
                 &skin_templates,
                 &mut area_gpu.monster_skins,
             );
@@ -1486,9 +1705,12 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             &mut renderer,
             &mut gpu,
             &world,
+            &qlog,
             &mut area_gpu,
             &archetypes,
+            boss_def.as_ref(),
             &town_npcs,
+            &gizmos,
             &ui,
             &skin_templates,
             &clips,
@@ -1523,7 +1745,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     }
 
     if let Some(ref sp) = save_path {
-        let _ = write_hero_save(sp, &world, audio.is_muted());
+        let _ = write_hero_save(sp, &world, &qlog, audio.is_muted());
     }
     cleanup_gpu(
         renderer,
@@ -1567,9 +1789,12 @@ fn render_frame(
     renderer: &mut Renderer,
     gpu: &mut GfxDevice,
     world: &CombatWorld,
+    qlog: &QuestLog,
     area_gpu: &mut LoadedAreaGpu,
     archetypes: &[PackedMonsterArchetype],
+    boss_def: Option<&PackedBossDef>,
     town_npcs: &[PackedTownNpc],
+    gizmos: &[PackedGizmo],
     ui: &UiState,
     skin_templates: &HashMap<i32, SkinTemplate>,
     clips: &HashMap<(i32, i32), PackedAnimClip>,
@@ -1667,17 +1892,23 @@ fn render_frame(
     for m in &world.monsters {
         let dx = m.pos[0] - target[0];
         let dy = m.pos[1] - target[1];
-        if !force_skin && dx * dx + dy * dy > c2 {
+        if !force_skin && !m.is_boss && dx * dx + dy * dy > c2 {
             continue;
         }
-        let Some(arch) = archetypes.get(m.kind_idx) else {
-            continue;
+        let (app_sno, anims_arr) = if m.is_boss {
+            let Some(bd) = boss_def else { continue };
+            (bd.app_sno, &bd.anims)
+        } else {
+            let Some(arch) = archetypes.get(m.kind_idx) else {
+                continue;
+            };
+            (arch.app_sno, &arch.anims)
         };
         if let (Some(inst), Some(tmpl)) = (
             area_gpu.monster_skins.get_mut(&m.id),
-            skin_templates.get(&arch.app_sno),
+            skin_templates.get(&app_sno),
         ) {
-            if let Some(clip) = pick_clip(clips, arch.app_sno, &arch.anims, m.state) {
+            if let Some(clip) = pick_clip(clips, app_sno, anims_arr, m.state) {
                 let speed = if m.state == AnimState::Attack1 || m.state == AnimState::Attack2 {
                     1.15
                 } else {
@@ -1691,7 +1922,7 @@ fn render_frame(
                     m.state.is_looping(),
                     now_sec,
                     frame_idx,
-                    force_skin,
+                    force_skin || m.is_boss,
                 );
             }
         }
@@ -1750,8 +1981,10 @@ fn render_frame(
     }
 
     for m in &world.monsters {
-        let Some(arch) = archetypes.get(m.kind_idx) else {
-            continue;
+        let weapon_sno = if m.is_boss {
+            boss_def.map_or(-1, |b| b.weapon_app_sno)
+        } else {
+            archetypes.get(m.kind_idx).map_or(-1, |a| a.weapon_app_sno)
         };
         let model = from_quat_pos_scale(rotation_z(m.yaw), m.pos, m.scale());
         let tint = if m.hit_flash > 0.0 {
@@ -1777,11 +2010,10 @@ fn render_frame(
                 use_lightmap: false,
                 lm_gain: 1.0,
             });
-            if arch.weapon_app_sno > 0 {
-                if let (Some(wlocal), Some(wgpu)) = (
-                    inst.right_weapon_local,
-                    weapon_apps.get(&arch.weapon_app_sno),
-                ) {
+            if weapon_sno > 0 {
+                if let (Some(wlocal), Some(wgpu)) =
+                    (inst.right_weapon_local, weapon_apps.get(&weapon_sno))
+                {
                     draws.push(DrawCall {
                         appearance: wgpu,
                         model: mul_mat4(model, wlocal),
@@ -1793,7 +2025,22 @@ fn render_frame(
             }
             if m.is_alive() {
                 shadows.push((m.pos, 2.1 * m.scale()));
-                if m.is_elite {
+                if m.is_boss {
+                    let pulse = (now_sec as f32 * 3.4).sin() * 0.5 + 0.5;
+                    let col = if m.boss_phase >= 3 {
+                        [1.0, 0.22, 0.16, 0.72 + pulse * 0.2]
+                    } else if m.boss_phase == 2 {
+                        [0.32, 0.92, 0.84, 0.65 + pulse * 0.2]
+                    } else {
+                        [1.0, 0.42, 0.20, 0.62 + pulse * 0.2]
+                    };
+                    fx_rings.push((m.pos, 5.2 + pulse * 0.5, col));
+                    if let Some(tg) = m.boss_telegraph {
+                        let frac = 1.0 - (tg.timer / tg.max_timer.max(0.01)).clamp(0.0, 1.0);
+                        fx_rings.push((tg.pos, tg.radius, [1.0, 0.22, 0.18, 0.85]));
+                        fx_rings.push((tg.pos, tg.radius * frac, [1.0, 0.88, 0.42, 0.72]));
+                    }
+                } else if m.is_elite {
                     let pulse = (now_sec as f32 * 3.0).sin() * 0.5 + 0.5;
                     fx_rings.push((
                         m.pos,
@@ -1952,10 +2199,23 @@ fn render_frame(
         if npc.area_id == world.area_id {
             let col = if npc.role == npc_role::BLACKSMITH {
                 [1.0, 0.72, 0.25, 0.42 + pulse * 0.16]
+            } else if npc.role == npc_role::QUEST_GIVER {
+                [1.0, 0.88, 0.32, 0.56 + pulse * 0.20]
             } else {
                 [0.35, 0.90, 0.58, 0.42 + pulse * 0.16]
             };
             fx_rings.push((npc.pos, 3.8 + pulse * 0.35, col));
+        }
+    }
+    for gz in gizmos {
+        if gz.area_id == world.area_id && qlog.wants_gizmo(&gz.id) {
+            fx_rings.push((gz.pos, 4.4 + pulse * 0.5, [1.0, 0.88, 0.32, 0.68]));
+            fx_beams.push(FxBeam {
+                pos: gz.pos,
+                radius: 1.6,
+                height: 22.0,
+                color: [1.0, 0.88, 0.42, 0.55],
+            });
         }
     }
     for d in &world.drops {
@@ -2040,17 +2300,27 @@ fn render_frame(
     draw_world_overlays(
         &mut renderer.hud,
         world,
+        qlog,
         town_npcs,
+        gizmos,
         &frame.view_proj,
         sw as f32,
         sh as f32,
         ui_scale,
-        ui.is_open(),
+        ui.is_open() && ui.panel != UiPanel::Dialogue,
     );
-    if ui.is_open() {
+    if ui.is_open() && ui.panel != UiPanel::Dialogue {
         renderer.hud.clear_minimap();
     }
-    draw_modal_panel(&mut renderer.hud, ui, world, sw as f32, sh as f32, ui_scale);
+    draw_modal_panel(
+        &mut renderer.hud,
+        ui,
+        world,
+        qlog,
+        sw as f32,
+        sh as f32,
+        ui_scale,
+    );
     renderer.compose(gpu, rt, compose_target, sw, sh, true);
     Ok(stats)
 }
@@ -2272,7 +2542,8 @@ fn build_hud(
         );
     }
 
-    // 4. Top-center target HP bar OR area banner
+    // 4. Top-center Boss HP bar OR target HP bar OR area banner
+    let active_boss = world.active_boss();
     let target_m = world
         .target_monster_id
         .and_then(|id| world.monsters.iter().find(|m| m.id == id && m.is_alive()));
@@ -2285,6 +2556,62 @@ fn build_hud(
             "你已阵亡 — 按 R / Start 复活",
             [255, 110, 100, 255],
             [185, 42, 42, 225],
+        );
+    } else if let Some(b) = active_boss {
+        let bname = b.boss_name.as_deref().unwrap_or("骷髅王");
+        let title = format!("◆ {bname} [P{}/3] ◆", b.boss_phase);
+        let bw = if sw <= 660 {
+            (208.0 * scale).min(swf * 0.34)
+        } else {
+            (280.0 * scale).min(swf * 0.44)
+        };
+        let bh = (15.0 * scale).round();
+        let bx = (swf - bw) * 0.5;
+        let by = pad + lh * 1.05 + 4.0;
+        let tw = hud.measure_text(&title, scale * 1.02);
+        hud.rect(
+            bx - 8.0,
+            pad,
+            bw + 16.0,
+            lh * 1.05 + bh + 12.0,
+            [16, 10, 12, 215],
+        );
+        hud.rect_outline(
+            bx - 8.0,
+            pad,
+            bw + 16.0,
+            lh * 1.05 + bh + 12.0,
+            1.8,
+            [238, 178, 72, 245],
+        );
+        hud.text(
+            (swf - tw) * 0.5,
+            pad + 2.0,
+            scale * 1.02,
+            &title,
+            [255, 196, 118, 255],
+        );
+        hud.rect(bx, by, bw, bh, [38, 12, 14, 235]);
+        let frac = (b.hp / b.max_hp.max(1.0)).clamp(0.0, 1.0);
+        let bar_col = if b.boss_phase >= 3 {
+            [232, 34, 28, 250]
+        } else if b.boss_phase == 2 {
+            [196, 48, 112, 250]
+        } else {
+            [198, 28, 36, 250]
+        };
+        hud.rect(bx, by, bw * frac, bh, bar_col);
+        // Phase tick markers at 30% and 65%
+        hud.rect(bx + bw * 0.30, by, 1.5, bh, [255, 224, 140, 210]);
+        hud.rect(bx + bw * 0.65, by, 1.5, bh, [255, 224, 140, 210]);
+        let hp_txt = format!("{:.0} / {:.0}", b.hp, b.max_hp);
+        let hw = hud.measure_text(&hp_txt, scale * 0.78);
+        hud.text(
+            (swf - hw) * 0.5,
+            by + 1.0,
+            scale * 0.78,
+            &hp_txt,
+            [255, 248, 242, 250],
         );
     } else if let Some(m) = target_m {
         let base_name = archetypes
@@ -2623,7 +2950,7 @@ fn build_hud(
         let hint = if sw <= 660 {
             "A/X/B/R1技能 Y血瓶  Sel背包 Start切图  R刷怪"
         } else {
-            "WASD移动 J/K/Spc/U技能 F血瓶 G拾取/交互 I背包 P技能/C换职 1-4切图 R刷怪 F5存档 M静音"
+            "WASD移动 J/K/Spc/U技能 F血瓶 G拾取/交互 I背包 P技能/C换职 L任务/典籍 1-4切图 R刷怪 F5存档 M静音"
         };
         let hw = hud.measure_text(hint, scale * 0.72) + pad * 1.4;
         let hh = lh * 0.78 + 4.0;
@@ -2811,7 +3138,107 @@ fn switch_hero_visuals(
     }
 }
 
-fn write_hero_save(path: &std::path::Path, world: &CombatWorld, muted: bool) -> Result<(), String> {
+fn find_nearby_gizmo<'a>(
+    gizmos: &'a [PackedGizmo],
+    area_id: &str,
+    pos: [f32; 3],
+    max_dist: f32,
+) -> Option<&'a PackedGizmo> {
+    let mut best = None;
+    let mut best_d2 = max_dist * max_dist;
+    for g in gizmos {
+        if g.area_id != area_id {
+            continue;
+        }
+        let d2 = (g.pos[0] - pos[0]).powi(2) + (g.pos[1] - pos[1]).powi(2);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best = Some(g);
+        }
+    }
+    best
+}
+
+fn build_dialogue_lines(
+    dialogues: &HashMap<String, PackedDialogue>,
+    conv_id: &str,
+    class: HeroClass,
+) -> Vec<opend3_sim::quest::DialogueLine> {
+    if let Some(d) = dialogues.get(conv_id) {
+        let lines = filter_dialogue_for_class(
+            d.lines.iter().map(|l| {
+                (
+                    l.speaker.as_str(),
+                    l.class_filter.as_str(),
+                    l.text.as_str(),
+                    l.voice_key.as_str(),
+                )
+            }),
+            class,
+            || {},
+        );
+        if !lines.is_empty() {
+            return lines;
+        }
+    }
+    vec![opend3_sim::quest::DialogueLine {
+        speaker: "向导".into(),
+        text: "请依照右侧任务追踪继续推进。".into(),
+        voice_key: String::new(),
+    }]
+}
+
+fn spawn_configured_boss(world: &mut CombatWorld, boss_def: Option<&PackedBossDef>) {
+    if let Some(bd) = boss_def {
+        world.spawn_boss(
+            &bd.id, &bd.name, bd.max_hp, bd.damage, bd.radius, bd.scale, bd.xp, None,
+        );
+    } else {
+        world.spawn_boss("skeleton_king", "骷髅王", 920.0, 24.0, 3.4, 1.38, 480, None);
+    }
+}
+
+fn handle_quest_event(world: &mut CombatWorld, ev: QuestEvent, boss_def: Option<&PackedBossDef>) {
+    match ev {
+        QuestEvent::StepAdvanced {
+            next_step_title,
+            should_spawn_boss,
+            ..
+        } => {
+            world.sound_events.push(SoundEvent::QuestUpdate);
+            world.push_toast(
+                format!("任务更新：{next_step_title}"),
+                [1.0, 0.88, 0.38, 1.0],
+            );
+            if should_spawn_boss.is_some() && world.area_id == "cathedral" {
+                spawn_configured_boss(world, boss_def);
+            }
+        }
+        QuestEvent::QuestCompleted {
+            quest_title,
+            xp,
+            gold,
+            item_rarity,
+            ..
+        } => {
+            let item = world.grant_quest_reward(xp, gold, item_rarity);
+            world.push_toast(
+                format!(
+                    "任务完成：{quest_title}！+{xp}XP +{gold}G {}",
+                    item.display_name()
+                ),
+                [1.0, 0.68, 0.24, 1.0],
+            );
+        }
+    }
+}
+
+fn write_hero_save(
+    path: &std::path::Path,
+    world: &CombatWorld,
+    qlog: &QuestLog,
+    muted: bool,
+) -> Result<(), String> {
     let sv = SaveData {
         version: SAVE_FORMAT_VERSION,
         hero_class: world.hero.class.id().into(),
@@ -2821,7 +3248,7 @@ fn write_hero_save(path: &std::path::Path, world: &CombatWorld, muted: bool) -> 
         kills: world.hero.kills,
         muted,
         inventory: world.hero.inventory.clone(),
-        completed_quests: Vec::new(),
+        completed_quests: qlog.completed.clone(),
     };
     sv.write_atomic(path)
 }
