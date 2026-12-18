@@ -176,6 +176,7 @@ dependencies = [
  "game-kit-host",
  "opend3-formats",
  "opend3-render",
+ "opend3-sim",
 ]
 
 [[package]]

@@ -23,3 +23,4 @@ game-kit-gfx = { workspace = true, features = ["font"] }
 game-kit-host = { workspace = true, features = ["input", "font"] }
 opend3-formats.workspace = true
 opend3-render.workspace = true
+opend3-sim.workspace = true

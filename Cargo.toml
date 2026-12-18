@@ -26,6 +26,7 @@ game-kit-pack = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1" }
 opend3-formats = { path = "crates/opend3-formats" }
 opend3-net = { path = "crates/opend3-net" }
 opend3-render = { path = "crates/opend3-render" }
+opend3-sim = { path = "crates/opend3-sim" }
 
 [profile.release]
 opt-level = 3

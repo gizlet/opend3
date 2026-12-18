@@ -175,3 +175,36 @@ impl Scene {
         best
     }
 }
+
+/// Parse trailing `_E{east}_S{south}` grid coordinates from a D3 exterior scene name.
+/// In D3 world coordinates, South (`S`) maps to `+X` and East (`E`) maps to `+Y`.
+pub fn parse_grid_coords(name: &str) -> Option<(i32, i32)> {
+    let parts: Vec<&str> = name.split('_').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let e_part = parts[parts.len() - 2];
+    let s_part = parts[parts.len() - 1];
+    let e_rest = e_part
+        .strip_prefix('E')
+        .or_else(|| e_part.strip_prefix('e'))?;
+    let s_rest = s_part
+        .strip_prefix('S')
+        .or_else(|| s_part.strip_prefix('s'))?;
+    let east: i32 = e_rest.parse().ok()?;
+    let south: i32 = s_rest.parse().ok()?;
+    Some((east, south))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_exterior_grid_coords() {
+        assert_eq!(parse_grid_coords("trOut_Tristram_E10_S15"), Some((10, 15)));
+        assert_eq!(parse_grid_coords("trOut_Tristram_E08_S14"), Some((8, 14)));
+        assert_eq!(parse_grid_coords("trOut_Tristram_E10_S15_mb313"), None);
+        assert_eq!(parse_grid_coords("trOut_Tristram_CainsHouse"), None);
+    }
+}
