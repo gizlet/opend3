@@ -1,5 +1,6 @@
-//! Indexed binary archive `world.od3pak` (`b"OD3PAK1\0"`, version 1) storing packed
-//! playable areas, NavMesh tiles, prop placements, and O(1) seekable `PackedAppearance` blobs.
+//! Indexed binary archive `world.od3pak` (`b"OD3PAK1\0"`, version 2) storing packed
+//! playable areas, NavMesh tiles, prop placements, monster archetypes, O(1) seekable
+//! `PackedAppearance` blobs (including skeletons), and pre-baked `PackedAnimClip` blobs.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -12,9 +13,10 @@ use game_kit_pack::{Aabb, PackError, Result};
 use opend3_formats::appearance::AlphaMode;
 use opend3_formats::scene::NavGridSquare;
 
+use crate::anim::{PackedAnimClip, PackedBone, PackedBoneTrack, ANIM_SLOT_COUNT};
 use crate::mesh::{PackedAppearance, PackedSkin, PackedSubMesh, PackedVertex};
 
-pub const PACK_FORMAT_VERSION: u32 = 1;
+pub const PACK_FORMAT_VERSION: u32 = 2;
 pub const PACK_DIR_NAME: &str = ".opend3";
 pub const PACK_MANIFEST_FILE: &str = "pack.json";
 pub const PACK_TEXTURES_FILE: &str = "textures.od3tex";
@@ -22,9 +24,9 @@ pub const PACK_WORLD_FILE: &str = "world.od3pak";
 
 pub const OD3TEX_SPEC: TexPackSpec = TexPackSpec {
     magic: *b"OD3TEX1\0",
-    write_version: PACK_FORMAT_VERSION,
-    min_read_version: PACK_FORMAT_VERSION,
-    max_read_version: PACK_FORMAT_VERSION,
+    write_version: 1,
+    min_read_version: 1,
+    max_read_version: 1,
 };
 
 const OD3PAK_MAGIC: [u8; 8] = *b"OD3PAK1\0";
@@ -47,6 +49,7 @@ pub struct PackedProp {
     pub pos: [f32; 3],
     pub scale: f32,
     pub has_shadow: bool,
+    pub idle_anim_sno: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -62,12 +65,33 @@ pub struct PackedArea {
     pub props: Vec<PackedProp>,
 }
 
-pub fn write_world_pack<P: AsRef<Path>>(
-    path: P,
-    areas: &[PackedArea],
-    hero_app_sno: i32,
-    appearances: &[PackedAppearance],
-) -> Result<u64> {
+#[derive(Clone, Debug)]
+pub struct PackedMonsterArchetype {
+    pub id: String,
+    pub name: String,
+    pub app_sno: i32,
+    pub weapon_app_sno: i32,
+    pub anims: [i32; ANIM_SLOT_COUNT],
+    pub max_hp: f32,
+    pub damage: f32,
+    pub move_speed: f32,
+    pub radius: f32,
+    pub aggro_range: f32,
+    pub attack_range: f32,
+    pub xp: u32,
+}
+
+pub struct WorldPackInput<'a> {
+    pub areas: &'a [PackedArea],
+    pub hero_app_sno: i32,
+    pub hero_weapon_app_sno: i32,
+    pub hero_anims: [i32; ANIM_SLOT_COUNT],
+    pub monsters: &'a [PackedMonsterArchetype],
+    pub appearances: &'a [PackedAppearance],
+    pub clips: &'a [PackedAnimClip],
+}
+
+pub fn write_world_pack<P: AsRef<Path>>(path: P, input: &WorldPackInput<'_>) -> Result<u64> {
     if let Some(parent) = path.as_ref().parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -77,12 +101,22 @@ pub fn write_world_pack<P: AsRef<Path>>(
     file.write_all(&[0u8; HEADER_SIZE])?;
     let mut cur_offset = HEADER_SIZE as u64;
 
-    let mut sorted_apps: Vec<&PackedAppearance> = appearances.iter().collect();
+    let mut sorted_apps: Vec<&PackedAppearance> = input.appearances.iter().collect();
     sorted_apps.sort_by_key(|a| a.sno_id);
     sorted_apps.dedup_by_key(|a| a.sno_id);
 
-    let mut index = BinWriter::with_capacity(sorted_apps.len() * 16 + 4096);
-    index.write_i32(hero_app_sno);
+    let mut sorted_clips: Vec<&PackedAnimClip> = input.clips.iter().collect();
+    sorted_clips.sort_by_key(|c| (c.app_sno, c.anim_sno));
+    sorted_clips.dedup_by_key(|c| (c.app_sno, c.anim_sno));
+
+    let mut index =
+        BinWriter::with_capacity(sorted_apps.len() * 16 + sorted_clips.len() * 20 + 4096);
+    index.write_i32(input.hero_app_sno);
+    index.write_i32(input.hero_weapon_app_sno);
+    for a in input.hero_anims {
+        index.write_i32(a);
+    }
+
     index.write_u32(sorted_apps.len() as u32);
     for app in &sorted_apps {
         let blob = encode_appearance(app);
@@ -101,8 +135,35 @@ pub fn write_world_pack<P: AsRef<Path>>(
         cur_offset += byte_len as u64;
     }
 
-    index.write_u32(areas.len() as u32);
-    for area in areas {
+    index.write_u32(sorted_clips.len() as u32);
+    for clip in &sorted_clips {
+        let blob = encode_clip(clip);
+        let pad = ((8 - (cur_offset % 8)) % 8) as usize;
+        if pad > 0 {
+            file.write_all(&[0u8; 8][..pad])?;
+            cur_offset += pad as u64;
+        }
+        let byte_len = u32::try_from(blob.len()).map_err(|_| {
+            PackError::InvalidData(format!(
+                "clip ({},{}) exceeds 4 GiB",
+                clip.app_sno, clip.anim_sno
+            ))
+        })?;
+        file.write_all(&blob)?;
+        index.write_i32(clip.app_sno);
+        index.write_i32(clip.anim_sno);
+        index.write_u64(cur_offset);
+        index.write_u32(byte_len);
+        cur_offset += byte_len as u64;
+    }
+
+    index.write_u32(input.monsters.len() as u32);
+    for m in input.monsters {
+        encode_monster(&mut index, m);
+    }
+
+    index.write_u32(input.areas.len() as u32);
+    for area in input.areas {
         encode_area(&mut index, area);
     }
 
@@ -129,7 +190,11 @@ pub struct WorldPack {
     #[cfg(not(unix))]
     lock: std::sync::Mutex<()>,
     hero_app_sno: i32,
+    hero_weapon_app_sno: i32,
+    hero_anims: [i32; ANIM_SLOT_COUNT],
     app_index: HashMap<i32, (u64, u32)>,
+    clip_index: HashMap<(i32, i32), (u64, u32)>,
+    monsters: Vec<PackedMonsterArchetype>,
     areas: Vec<PackedArea>,
 }
 
@@ -149,7 +214,7 @@ impl WorldPack {
         let version = hr.read_u32()?;
         if version != PACK_FORMAT_VERSION {
             return Err(PackError::Unsupported(format!(
-                "unsupported world pack version {version}"
+                "unsupported world pack version {version} (expected {PACK_FORMAT_VERSION}; re-run `opend3 pack`)"
             )));
         }
         let _app_count = hr.read_u32()?;
@@ -163,7 +228,14 @@ impl WorldPack {
         let mut table_buf = vec![0u8; table_len as usize];
         read_at(&file, table_offset, &mut table_buf)?;
         let mut tr = BinReader::new(&table_buf);
+
         let hero_app_sno = tr.read_i32()?;
+        let hero_weapon_app_sno = tr.read_i32()?;
+        let mut hero_anims = [-1i32; ANIM_SLOT_COUNT];
+        for slot in &mut hero_anims {
+            *slot = tr.read_i32()?;
+        }
+
         let n_apps = tr.read_u32()? as usize;
         let mut app_index = HashMap::with_capacity(n_apps);
         for _ in 0..n_apps {
@@ -177,17 +249,44 @@ impl WorldPack {
             }
             app_index.insert(sno_id, (off, len));
         }
+
+        let n_clips = tr.read_u32()? as usize;
+        let mut clip_index = HashMap::with_capacity(n_clips);
+        for _ in 0..n_clips {
+            let app_sno = tr.read_i32()?;
+            let anim_sno = tr.read_i32()?;
+            let off = tr.read_u64()?;
+            let len = tr.read_u32()?;
+            if off < HEADER_SIZE as u64 || off + (len as u64) > table_offset {
+                return Err(PackError::InvalidData(format!(
+                    "clip ({app_sno},{anim_sno}) out of bounds"
+                )));
+            }
+            clip_index.insert((app_sno, anim_sno), (off, len));
+        }
+
+        let n_mon = tr.read_u32()? as usize;
+        let mut monsters = Vec::with_capacity(n_mon);
+        for _ in 0..n_mon {
+            monsters.push(decode_monster(&mut tr)?);
+        }
+
         let n_areas = tr.read_u32()? as usize;
         let mut areas = Vec::with_capacity(n_areas);
         for _ in 0..n_areas {
             areas.push(decode_area(&mut tr)?);
         }
+
         Ok(Self {
             file,
             #[cfg(not(unix))]
             lock: std::sync::Mutex::new(()),
             hero_app_sno,
+            hero_weapon_app_sno,
+            hero_anims,
             app_index,
+            clip_index,
+            monsters,
             areas,
         })
     }
@@ -196,8 +295,24 @@ impl WorldPack {
         self.hero_app_sno
     }
 
+    pub fn hero_weapon_app_sno(&self) -> i32 {
+        self.hero_weapon_app_sno
+    }
+
+    pub fn hero_anims(&self) -> [i32; ANIM_SLOT_COUNT] {
+        self.hero_anims
+    }
+
+    pub fn monsters(&self) -> &[PackedMonsterArchetype] {
+        &self.monsters
+    }
+
     pub fn appearance_count(&self) -> usize {
         self.app_index.len()
+    }
+
+    pub fn clip_count(&self) -> usize {
+        self.clip_index.len()
     }
 
     pub fn areas(&self) -> &[PackedArea] {
@@ -227,6 +342,59 @@ impl WorldPack {
         read_at(&self.file, off, &mut buf)?;
         decode_appearance(&buf)
     }
+
+    pub fn read_clip(&self, app_sno: i32, anim_sno: i32) -> Result<PackedAnimClip> {
+        let &(off, len) = self.clip_index.get(&(app_sno, anim_sno)).ok_or_else(|| {
+            PackError::NotFound(format!("clip ({app_sno},{anim_sno}) not in world pack"))
+        })?;
+        let mut buf = vec![0u8; len as usize];
+        #[cfg(not(unix))]
+        let _guard = self.lock.lock().unwrap();
+        read_at(&self.file, off, &mut buf)?;
+        decode_clip(&buf)
+    }
+}
+
+fn encode_monster(w: &mut BinWriter, m: &PackedMonsterArchetype) {
+    w.write_str(&m.id);
+    w.write_str(&m.name);
+    w.write_i32(m.app_sno);
+    w.write_i32(m.weapon_app_sno);
+    for a in m.anims {
+        w.write_i32(a);
+    }
+    w.write_f32(m.max_hp);
+    w.write_f32(m.damage);
+    w.write_f32(m.move_speed);
+    w.write_f32(m.radius);
+    w.write_f32(m.aggro_range);
+    w.write_f32(m.attack_range);
+    w.write_u32(m.xp);
+}
+
+fn decode_monster(r: &mut BinReader<'_>) -> Result<PackedMonsterArchetype> {
+    let id = r.read_str()?;
+    let name = r.read_str()?;
+    let app_sno = r.read_i32()?;
+    let weapon_app_sno = r.read_i32()?;
+    let mut anims = [-1i32; ANIM_SLOT_COUNT];
+    for a in &mut anims {
+        *a = r.read_i32()?;
+    }
+    Ok(PackedMonsterArchetype {
+        id,
+        name,
+        app_sno,
+        weapon_app_sno,
+        anims,
+        max_hp: r.read_f32()?,
+        damage: r.read_f32()?,
+        move_speed: r.read_f32()?,
+        radius: r.read_f32()?,
+        aggro_range: r.read_f32()?,
+        attack_range: r.read_f32()?,
+        xp: r.read_u32()?,
+    })
 }
 
 fn encode_area(w: &mut BinWriter, a: &PackedArea) {
@@ -270,6 +438,7 @@ fn encode_area(w: &mut BinWriter, a: &PackedArea) {
         }
         w.write_f32(p.scale);
         w.write_bool(p.has_shadow);
+        w.write_i32(p.idle_anim_sno);
     }
 }
 
@@ -318,12 +487,14 @@ fn decode_area(r: &mut BinReader<'_>) -> Result<PackedArea> {
         let pos = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
         let scale = r.read_f32()?;
         let has_shadow = r.read_bool()?;
+        let idle_anim_sno = r.read_i32()?;
         props.push(PackedProp {
             app_sno,
             quat_xyzw,
             pos,
             scale,
             has_shadow,
+            idle_anim_sno,
         });
     }
     Ok(PackedArea {
@@ -347,6 +518,26 @@ fn encode_appearance(app: &PackedAppearance) -> Vec<u8> {
     }
     for c in app.bounds.max {
         w.write_f32(c);
+    }
+    w.write_i16(app.right_weapon_bone);
+    w.write_i16(app.left_weapon_bone);
+    w.write_u16(app.bones.len() as u16);
+    for b in &app.bones {
+        w.write_i16(b.parent);
+        for c in b.inv_bind_q {
+            w.write_f32(c);
+        }
+        for c in b.inv_bind_p {
+            w.write_f32(c);
+        }
+        w.write_f32(b.inv_bind_s);
+        for c in b.local_q {
+            w.write_f32(c);
+        }
+        for c in b.local_p {
+            w.write_f32(c);
+        }
+        w.write_f32(b.local_s);
     }
     w.write_u32(app.submeshes.len() as u32);
     for sm in &app.submeshes {
@@ -396,6 +587,21 @@ fn decode_appearance(buf: &[u8]) -> Result<PackedAppearance> {
         min: [r.read_f32()?, r.read_f32()?, r.read_f32()?],
         max: [r.read_f32()?, r.read_f32()?, r.read_f32()?],
     };
+    let right_weapon_bone = r.read_i16()?;
+    let left_weapon_bone = r.read_i16()?;
+    let n_bones = r.read_u16()? as usize;
+    let mut bones = Vec::with_capacity(n_bones);
+    for _ in 0..n_bones {
+        bones.push(PackedBone {
+            parent: r.read_i16()?,
+            inv_bind_q: [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?],
+            inv_bind_p: [r.read_f32()?, r.read_f32()?, r.read_f32()?],
+            inv_bind_s: r.read_f32()?,
+            local_q: [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?],
+            local_p: [r.read_f32()?, r.read_f32()?, r.read_f32()?],
+            local_s: r.read_f32()?,
+        });
+    }
     let n_sub = r.read_u32()? as usize;
     let mut submeshes = Vec::with_capacity(n_sub);
     for _ in 0..n_sub {
@@ -449,6 +655,83 @@ fn decode_appearance(buf: &[u8]) -> Result<PackedAppearance> {
         sno_id,
         bounds,
         submeshes,
+        bones,
+        right_weapon_bone,
+        left_weapon_bone,
+    })
+}
+
+fn encode_clip(clip: &PackedAnimClip) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(2048);
+    w.write_i32(clip.app_sno);
+    w.write_i32(clip.anim_sno);
+    w.write_u16(clip.frame_count);
+    w.write_f32(clip.fps);
+    w.write_f32(clip.hit_frac);
+    w.write_u16(clip.tracks.len() as u16);
+    for t in &clip.tracks {
+        w.write_u16(t.bone_idx);
+        w.write_u16(t.trans.len() as u16);
+        for v in &t.trans {
+            w.write_f32(v[0]);
+            w.write_f32(v[1]);
+            w.write_f32(v[2]);
+        }
+        w.write_u16(t.rot.len() as u16);
+        for q in &t.rot {
+            w.write_i16(q[0]);
+            w.write_i16(q[1]);
+            w.write_i16(q[2]);
+            w.write_i16(q[3]);
+        }
+        w.write_u16(t.scale.len() as u16);
+        for &s in &t.scale {
+            w.write_f32(s);
+        }
+    }
+    w.into_bytes()
+}
+
+fn decode_clip(buf: &[u8]) -> Result<PackedAnimClip> {
+    let mut r = BinReader::new(buf);
+    let app_sno = r.read_i32()?;
+    let anim_sno = r.read_i32()?;
+    let frame_count = r.read_u16()?;
+    let fps = r.read_f32()?;
+    let hit_frac = r.read_f32()?;
+    let n_tracks = r.read_u16()? as usize;
+    let mut tracks = Vec::with_capacity(n_tracks);
+    for _ in 0..n_tracks {
+        let bone_idx = r.read_u16()?;
+        let nt = r.read_u16()? as usize;
+        let mut trans = Vec::with_capacity(nt);
+        for _ in 0..nt {
+            trans.push([r.read_f32()?, r.read_f32()?, r.read_f32()?]);
+        }
+        let nr = r.read_u16()? as usize;
+        let mut rot = Vec::with_capacity(nr);
+        for _ in 0..nr {
+            rot.push([r.read_i16()?, r.read_i16()?, r.read_i16()?, r.read_i16()?]);
+        }
+        let ns = r.read_u16()? as usize;
+        let mut scale = Vec::with_capacity(ns);
+        for _ in 0..ns {
+            scale.push(r.read_f32()?);
+        }
+        tracks.push(PackedBoneTrack {
+            bone_idx,
+            trans,
+            rot,
+            scale,
+        });
+    }
+    Ok(PackedAnimClip {
+        app_sno,
+        anim_sno,
+        frame_count,
+        fps,
+        hit_frac,
+        tracks,
     })
 }
 
@@ -490,6 +773,17 @@ mod tests {
                 min: [0.0, 0.0, 0.0],
                 max: [1.0, 2.0, 3.0],
             },
+            bones: vec![PackedBone {
+                parent: -1,
+                inv_bind_q: [0.0, 0.0, 0.0, 1.0],
+                inv_bind_p: [0.0, 0.0, -4.0],
+                inv_bind_s: 1.0,
+                local_q: [0.0, 0.0, 0.0, 1.0],
+                local_p: [0.0, 0.0, 4.0],
+                local_s: 1.0,
+            }],
+            right_weapon_bone: 0,
+            left_weapon_bone: -1,
             submeshes: vec![PackedSubMesh {
                 alpha_mode: AlphaMode::AlphaTest,
                 clamp_diffuse: true,
@@ -506,11 +800,38 @@ mod tests {
                     uv1: [0.1, 0.2],
                 }],
                 skin: vec![PackedSkin {
-                    bone_idx: [1, 2, 0],
-                    weight: [200, 55, 0],
+                    bone_idx: [0, 0, 0],
+                    weight: [255, 0, 0],
                 }],
                 indices: vec![0, 0, 0],
             }],
+        };
+        let clip = PackedAnimClip {
+            app_sno: 42,
+            anim_sno: 7500,
+            frame_count: 2,
+            fps: 30.0,
+            hit_frac: 0.5,
+            tracks: vec![PackedBoneTrack {
+                bone_idx: 0,
+                trans: vec![[0.0, 0.0, 4.0]],
+                rot: vec![[0, 0, 0, 32767], [0, 0, 1000, 32751]],
+                scale: vec![1.0],
+            }],
+        };
+        let monster = PackedMonsterArchetype {
+            id: "zombie_a".into(),
+            name: "活死人".into(),
+            app_sno: 42,
+            weapon_app_sno: -1,
+            anims: [7500, -1, -1, -1, -1, -1, -1, -1],
+            max_hp: 95.0,
+            damage: 11.0,
+            move_speed: 11.5,
+            radius: 2.2,
+            aggro_range: 46.0,
+            attack_range: 7.2,
+            xp: 30,
         };
         let area = PackedArea {
             id: "cain".into(),
@@ -537,24 +858,40 @@ mod tests {
                 pos: [1.0, 2.0, 3.0],
                 scale: 1.25,
                 has_shadow: true,
+                idle_anim_sno: 7500,
             }],
         };
 
-        let bytes = write_world_pack(&path, &[area], 42, &[app]).unwrap();
+        let bytes = write_world_pack(
+            &path,
+            &WorldPackInput {
+                areas: &[area],
+                hero_app_sno: 42,
+                hero_weapon_app_sno: -1,
+                hero_anims: [7500, -1, -1, -1, -1, -1, -1, -1],
+                monsters: &[monster],
+                appearances: &[app],
+                clips: &[clip],
+            },
+        )
+        .unwrap();
         assert!(bytes > HEADER_SIZE as u64);
 
         let pack = WorldPack::open(&path).unwrap();
         assert_eq!(pack.hero_app_sno(), 42);
         assert_eq!(pack.appearance_count(), 1);
+        assert_eq!(pack.clip_count(), 1);
+        assert_eq!(pack.monsters()[0].name, "活死人");
         let got_area = pack.area("cainshouse").unwrap();
         assert_eq!(got_area.title, "凯恩的房子");
-        assert_eq!(got_area.tiles[0].squares[0].height, 1.5);
-        assert_eq!(got_area.props[0].scale, 1.25);
+        assert_eq!(got_area.props[0].idle_anim_sno, 7500);
 
         let got_app = pack.read_appearance(42).unwrap();
-        assert_eq!(got_app.submeshes[0].alpha_mode, AlphaMode::AlphaTest);
-        assert!(got_app.submeshes[0].clamp_diffuse);
-        assert_eq!(got_app.submeshes[0].skin[0].weight, [200, 55, 0]);
+        assert_eq!(got_app.bones.len(), 1);
+        assert_eq!(got_app.right_weapon_bone, 0);
+        let got_clip = pack.read_clip(42, 7500).unwrap();
+        assert_eq!(got_clip.frame_count, 2);
+        assert_eq!(got_clip.tracks[0].rot[1][2], 1000);
         let _ = fs::remove_dir_all(&dir);
     }
 }

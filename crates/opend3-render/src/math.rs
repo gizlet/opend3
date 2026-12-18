@@ -192,6 +192,25 @@ pub fn transform_aabb(m: &Mat4, min: [f32; 3], max: [f32; 3]) -> ([f32; 3], [f32
     (wmin, wmax)
 }
 
+/// Project a world-space point into top-left screen pixels `(x, y)` (returns `None` behind camera).
+#[inline]
+pub fn project_to_screen(vp: &Mat4, p: [f32; 3], sw: u32, sh: u32) -> Option<[f32; 2]> {
+    let cx = vp[0][0] * p[0] + vp[1][0] * p[1] + vp[2][0] * p[2] + vp[3][0];
+    let cy = vp[0][1] * p[0] + vp[1][1] * p[1] + vp[2][1] * p[2] + vp[3][1];
+    let cz = vp[0][2] * p[0] + vp[1][2] * p[1] + vp[2][2] * p[2] + vp[3][2];
+    let cw = vp[0][3] * p[0] + vp[1][3] * p[1] + vp[2][3] * p[2] + vp[3][3];
+    if cw <= 1e-4 || cz < 0.0 || cz > cw {
+        return None;
+    }
+    let inv_w = 1.0 / cw;
+    let ndc_x = cx * inv_w;
+    let ndc_y = cy * inv_w;
+    Some([
+        (ndc_x * 0.5 + 0.5) * sw as f32,
+        (0.5 - ndc_y * 0.5) * sh as f32,
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

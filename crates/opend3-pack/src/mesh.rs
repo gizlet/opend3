@@ -13,6 +13,7 @@ use game_kit_pack::Aabb;
 use opend3_formats::appearance::{AlphaMode, Appearance};
 use opend3_formats::casc::CascArchive;
 
+use crate::anim::{extract_skeleton, PackedBone};
 use crate::floor::FiveLayerRecipe;
 
 const MAX_U16_VERTS: usize = 65_535;
@@ -49,6 +50,9 @@ pub struct PackedAppearance {
     pub sno_id: i32,
     pub bounds: Aabb,
     pub submeshes: Vec<PackedSubMesh>,
+    pub bones: Vec<PackedBone>,
+    pub right_weapon_bone: i16,
+    pub left_weapon_bone: i16,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -365,10 +369,20 @@ pub fn optimize_appearance(
         app_bounds.expand([1.0, 1.0, 1.0]);
     }
 
+    let (bones, right_weapon_bone, left_weapon_bone) =
+        if !params.is_scene && submeshes.iter().any(|s| !s.skin.is_empty()) {
+            extract_skeleton(app)
+        } else {
+            (Vec::new(), -1, -1)
+        };
+
     PackedAppearance {
         sno_id: app.sno_id,
         bounds: app_bounds,
         submeshes,
+        bones,
+        right_weapon_bone,
+        left_weapon_bone,
     }
 }
 

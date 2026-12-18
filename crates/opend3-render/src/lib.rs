@@ -5,6 +5,7 @@ pub mod hud;
 pub mod math;
 #[rustfmt::skip]
 mod shaders_gen;
+pub mod skin;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -127,6 +128,7 @@ pub struct Renderer {
     pipe_blit: PipelineId,
     white_tex: TextureId,
     shadow_tex: TextureId,
+    ring_tex: TextureId,
     shadow_vbo: BufferId,
     shadow_ibo: BufferId,
     tex_cache: HashMap<(i32, u32), TextureId>,
@@ -277,6 +279,34 @@ impl Renderer {
             label: "blob_shadow",
         })?;
 
+        let mut r_rgba = vec![0u8; SD * SD * 4];
+        for y in 0..SD {
+            for x in 0..SD {
+                let u = (x as f32 + 0.5) / SD as f32 * 2.0 - 1.0;
+                let v = (y as f32 + 0.5) / SD as f32 * 2.0 - 1.0;
+                let r = (u * u + v * v).sqrt().min(1.0);
+                // Crisp glowing shockwave ring around r = 0.78 with faint inner aura
+                let ring = (1.0 - ((r - 0.78).abs() / 0.22).min(1.0)).powi(2);
+                let inner = (1.0 - r).powi(3) * 0.28;
+                let v8 = ((ring + inner).min(1.0) * 255.0) as u8;
+                let i = (y * SD + x) * 4;
+                r_rgba[i..i + 4].copy_from_slice(&[v8, v8, v8, v8]);
+            }
+        }
+        let ring_tex = gpu.create_texture(&TextureDesc {
+            width: SD as u32,
+            height: SD as u32,
+            format: TextureFormat::Rgba8,
+            sampler: SamplerDesc::linear_clamp(),
+            mips: &[TextureMip {
+                width: SD as u32,
+                height: SD as u32,
+                data: &r_rgba,
+            }],
+            generate_mipmaps: false,
+            label: "fx_ring",
+        })?;
+
         let s_verts = [
             MeshVertex {
                 pos: [-1.0, -1.0, 0.0],
@@ -335,6 +365,7 @@ impl Renderer {
             pipe_blit,
             white_tex,
             shadow_tex,
+            ring_tex,
             shadow_vbo,
             shadow_ibo,
             tex_cache: HashMap::new(),
@@ -347,6 +378,10 @@ impl Renderer {
             compose_rt: None,
             hud,
         })
+    }
+
+    pub fn white_tex(&self) -> TextureId {
+        self.white_tex
     }
 
     pub fn ensure_offscreen(
@@ -714,9 +749,10 @@ impl Renderer {
         }
     }
 
-    /// Render 3D draw calls plus optional `(world_pos, radius)` soft blob shadows into the offscreen target.
+    /// Render 3D draw calls, soft blob shadows `(pos, radius)`, and optional additive ground
+    /// VFX rings `(pos, radius, rgba)` into the offscreen target.
     #[allow(clippy::too_many_arguments)]
-    pub fn render_to_offscreen(
+    pub fn render_to_offscreen_fx(
         &mut self,
         gpu: &mut GfxDevice,
         width: u32,
@@ -725,6 +761,7 @@ impl Renderer {
         frame: &FrameParams,
         draws: &[DrawCall<'_>],
         shadows: &[([f32; 3], f32)],
+        fx_rings: &[([f32; 3], f32, [f32; 4])],
         cull: Option<CullSphere>,
     ) -> Result<(RenderTargetId, FrameStats), String> {
         let rt = self.ensure_offscreen(gpu, width, height)?;
@@ -854,8 +891,78 @@ impl Renderer {
                 }
             }
         }
+        if !fx_rings.is_empty() {
+            pass.set_pipeline(self.pipe_additive);
+            pass.set_uniform(0, frame);
+            pass.set_bindings(&Bindings {
+                vertex_buffers: &[self.shadow_vbo],
+                vertex_offsets: &[],
+                index_buffer: Some((self.shadow_ibo, IndexType::U16, 0)),
+                textures: &[self.ring_tex, self.white_tex],
+            });
+            for &(pos, radius, tint) in fx_rings {
+                if radius <= 0.05 || tint[3] <= 0.01 {
+                    continue;
+                }
+                let rmin = [pos[0] - radius, pos[1] - radius, pos[2] - 1.5];
+                let rmax = [pos[0] + radius, pos[1] + radius, pos[2] + 1.5];
+                if !frustum.intersects_aabb(rmin, rmax) {
+                    continue;
+                }
+                let model = mul_mat4(
+                    [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [pos[0], pos[1], pos[2] + 0.32, 1.0],
+                    ],
+                    [
+                        [radius, 0.0, 0.0, 0.0],
+                        [0.0, radius, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
+                );
+                pass.set_uniform(
+                    1,
+                    &DrawParams {
+                        model,
+                        tint,
+                        flags: [0.0, 0.01, 0.0, 1.0],
+                    },
+                );
+                pass.draw_indexed(0, 6, 1);
+                stats.draws += 1;
+                stats.triangles += 2;
+            }
+        }
         pass.end();
         Ok((rt, stats))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_offscreen(
+        &mut self,
+        gpu: &mut GfxDevice,
+        width: u32,
+        height: u32,
+        clear_rgba: [f32; 4],
+        frame: &FrameParams,
+        draws: &[DrawCall<'_>],
+        shadows: &[([f32; 3], f32)],
+        cull: Option<CullSphere>,
+    ) -> Result<(RenderTargetId, FrameStats), String> {
+        self.render_to_offscreen_fx(
+            gpu,
+            width,
+            height,
+            clear_rgba,
+            frame,
+            draws,
+            shadows,
+            &[],
+            cull,
+        )
     }
 
     /// Blit `scene_rt` and overlay the queued HUD into either the swapchain (`target = None`)
@@ -925,6 +1032,7 @@ impl Renderer {
         }
         gpu.destroy_texture(self.white_tex);
         gpu.destroy_texture(self.shadow_tex);
+        gpu.destroy_texture(self.ring_tex);
         gpu.destroy_buffer(self.shadow_vbo);
         gpu.destroy_buffer(self.shadow_ibo);
         gpu.destroy_pipeline(self.pipe_opaque);

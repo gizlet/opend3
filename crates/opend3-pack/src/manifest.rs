@@ -19,6 +19,8 @@ pub struct PackManifest {
     pub qem_ratio: f32,
     pub areas: Vec<String>,
     pub appearance_count: usize,
+    pub clip_count: usize,
+    pub monster_count: usize,
     pub texture_count: usize,
     pub baked_floor_count: usize,
     pub tris_before: usize,
@@ -61,6 +63,8 @@ impl PackManifest {
                \"qem_ratio\": {:.4},\n  \
                \"areas\": [{}],\n  \
                \"appearance_count\": {},\n  \
+               \"clip_count\": {},\n  \
+               \"monster_count\": {},\n  \
                \"texture_count\": {},\n  \
                \"baked_floor_count\": {},\n  \
                \"tris_before\": {},\n  \
@@ -83,6 +87,8 @@ impl PackManifest {
             self.qem_ratio,
             areas_json.join(", "),
             self.appearance_count,
+            self.clip_count,
+            self.monster_count,
             self.texture_count,
             self.baked_floor_count,
             self.tris_before,
@@ -124,6 +130,8 @@ impl PackManifest {
             qem_ratio: parse_f32_field(text, "qem_ratio").unwrap_or(1.0),
             areas: parse_str_array_field(text, "areas").unwrap_or_default(),
             appearance_count: parse_u64_field(text, "appearance_count").unwrap_or(0) as usize,
+            clip_count: parse_u64_field(text, "clip_count").unwrap_or(0) as usize,
+            monster_count: parse_u64_field(text, "monster_count").unwrap_or(0) as usize,
             texture_count: parse_u64_field(text, "texture_count").unwrap_or(0) as usize,
             baked_floor_count: parse_u64_field(text, "baked_floor_count").unwrap_or(0) as usize,
             tris_before: parse_u64_field(text, "tris_before").unwrap_or(0) as usize,
@@ -257,6 +265,8 @@ mod tests {
             qem_ratio: 0.55,
             areas: vec!["tristram".into(), "cain".into()],
             appearance_count: 42,
+            clip_count: 24,
+            monster_count: 4,
             texture_count: 120,
             baked_floor_count: 16,
             tris_before: 500_000,

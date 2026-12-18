@@ -5,6 +5,8 @@
 //! after the 16-byte `0xDEADBEEF` file header).
 
 pub mod actor;
+pub mod anim;
+pub mod animset;
 pub mod appearance;
 pub mod casc;
 pub mod markerset;
