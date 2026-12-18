@@ -15,13 +15,16 @@ use opend3_pack::preset::{
     collect_scene_props, load_area_preset, resolve_area_title, resolve_hero_appearance_sno,
 };
 use opend3_pack::{
-    npc_role, PackRuntime, PackedAnimClip, PackedBossDef, PackedDialogue, PackedGizmo,
-    PackedHeroAnims, PackedItemTemplate, PackedMonsterArchetype, PackedTownNpc, ANIM_IDLE,
-    ANIM_SLOT_COUNT,
+    npc_role, PackRuntime, PackedAnimClip, PackedAreaLight, PackedAreaWeather, PackedBossDef,
+    PackedDialogue, PackedGizmo, PackedHeroAnims, PackedItemTemplate, PackedMonsterArchetype,
+    PackedTownNpc, ANIM_IDLE, ANIM_SLOT_COUNT,
 };
 use opend3_render::hud::MINIMAP_SIZE;
 use opend3_render::math::{
     from_quat_pos_scale, mul_mat4, project_to_screen, rotation_z, translation, Mat4,
+};
+use opend3_render::particles::{
+    ParticleQuad, ParticleSystem, MAX_PARTICLES_DESKTOP, MAX_PARTICLES_HANDHELD,
 };
 use opend3_render::skin::{SkinInstance, SkinTemplate};
 use opend3_render::{CullSphere, DrawCall, FrameStats, FxBeam, FxOrb, GpuAppearance, Renderer};
@@ -52,6 +55,7 @@ const SCANCODE_J: usize = 13;
 const SCANCODE_K: usize = 14;
 const SCANCODE_L: usize = 15;
 const SCANCODE_M: usize = 16;
+const SCANCODE_O: usize = 18;
 const SCANCODE_P: usize = 19;
 const SCANCODE_R: usize = 21;
 const SCANCODE_U: usize = 24;
@@ -505,6 +509,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         lore_entries,
         boss_def,
         gizmos,
+        area_lights,
+        area_weather,
     ) = match &source {
         WorldSource::Pack(pack) => (
             convert_item_templates(&pack.catalog.items()),
@@ -537,6 +543,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 .collect::<Vec<LoreEntry>>(),
             pack.catalog.bosses().into_iter().next(),
             pack.catalog.gizmos(),
+            pack.catalog.area_lights(),
+            pack.catalog.area_weather(),
         ),
         WorldSource::Casc(_) => (
             Vec::new(),
@@ -547,6 +555,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             HashMap::new(),
             Vec::new(),
             None,
+            Vec::new(),
+            Vec::new(),
             Vec::new(),
         ),
     };
@@ -979,6 +989,45 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
 
     let is_packed = matches!(source, WorldSource::Pack(_));
     let mut ui = UiState::new();
+    ui.has_save = loaded_save.is_some();
+    let mut particles = ParticleSystem::new(if rw <= 480 {
+        MAX_PARTICLES_HANDHELD
+    } else {
+        MAX_PARTICLES_DESKTOP
+    });
+    let mut particle_quads: Vec<ParticleQuad> = Vec::with_capacity(particles.max_particles());
+    // Pre-warm ambient rain/motes & brazier embers for instant atmosphere (and screenshots).
+    prewarm_particles(
+        &mut particles,
+        &world,
+        &area_weather,
+        &area_lights,
+        opts.sim_ticks > 0,
+    );
+    if opts.demo_gear {
+        let hp = world.hero.pos;
+        for (slot, rarity) in [
+            (EquipSlot::Weapon, ItemRarity::Legendary),
+            (EquipSlot::Offhand, ItemRarity::Rare),
+            (EquipSlot::Helm, ItemRarity::Set),
+            (EquipSlot::Chest, ItemRarity::Legendary),
+            (EquipSlot::Shoulders, ItemRarity::Set),
+            (EquipSlot::Gloves, ItemRarity::Rare),
+            (EquipSlot::Boots, ItemRarity::Magic),
+        ] {
+            let it = world.spawn_forced_item(hp, slot, rarity);
+            world.hero.inventory.add_to_bag(it);
+            let last_idx = world.hero.inventory.bag.len() - 1;
+            let _ = world.hero.inventory.equip_from_bag(last_idx);
+        }
+        world.drops.clear();
+        world.hero.recompute_stats(&world.exp_table.clone());
+        world.hero.hp = world.hero.max_hp;
+    }
+    if opts.start_title && opts.ui_panel.is_none() {
+        ui.open(UiPanel::Title, &mut world);
+        ui.cursor = world.hero.class as usize;
+    }
     if opts.demo_loot {
         let hp = world.hero.pos;
         let offsets = [
@@ -1025,7 +1074,9 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     if let Some(ref pname) = opts.ui_panel {
         let p = UiPanel::parse(pname);
         if p != UiPanel::None {
-            if world.hero.inventory.bag.is_empty() && p != UiPanel::Skills {
+            if world.hero.inventory.bag.is_empty()
+                && !matches!(p, UiPanel::Skills | UiPanel::Title | UiPanel::WorldMap)
+            {
                 let hp = world.hero.pos;
                 for (slot, r) in [
                     (EquipSlot::Weapon, ItemRarity::Legendary),
@@ -1046,6 +1097,15 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             }
             if pname.eq_ignore_ascii_case("lore") {
                 ui.tab = 1;
+            }
+            if p == UiPanel::Title {
+                ui.cursor = world.hero.class as usize;
+            }
+            if p == UiPanel::WorldMap {
+                ui.cursor = AREA_CYCLE
+                    .iter()
+                    .position(|&a| a == canonical_area(&world.area_id))
+                    .unwrap_or(0);
             }
             if p == UiPanel::Dialogue {
                 let cid = if opts.spawn_boss {
@@ -1071,7 +1131,25 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             hero_weapon_sno,
             view_max_tex,
         );
+        let active_offhand = resolve_offhand_loaded(
+            &source,
+            &mut renderer,
+            &mut gpu,
+            &mut weapon_apps,
+            &world,
+            view_max_tex,
+        );
+        if let Some(hs) = hero_skin.as_mut() {
+            apply_paperdoll_dye(hs, &world);
+        }
         let crt = renderer.ensure_compose_rt(&mut gpu, opts.width, opts.height)?;
+        let (eff_yaw, eff_pitch, eff_dist) = if ui.panel == UiPanel::Title {
+            (225.0, 22.0, 28.0)
+        } else {
+            (yaw, pitch, dist)
+        };
+        particles.fill_quads(&mut particle_quads);
+        renderer.upload_particles(&mut gpu, &particle_quads, eff_yaw, eff_pitch);
         let stats = render_frame(
             &mut renderer,
             &mut gpu,
@@ -1082,20 +1160,23 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             boss_def.as_ref(),
             &town_npcs,
             &gizmos,
+            &area_lights,
+            &area_weather,
             &ui,
             &skin_templates,
             &clips,
             &weapon_apps,
             hero_app_sno,
             active_weapon,
+            active_offhand,
             &hero_anims,
             hero_skin.as_mut(),
             hero_static.as_ref(),
             &mut mm_rgba,
             &mut last_mm_tick,
-            yaw,
-            pitch,
-            dist,
+            eff_yaw,
+            eff_pitch,
+            eff_dist,
             rw,
             rh,
             opts.width,
@@ -1120,7 +1201,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             String::new()
         };
         println!(
-            "Saved {out_ppm} ({}x{}, 3D {}x{}) | draws={} culled={} tris={} hud_verts={} textures={} vram={:.1} MiB{etc2_note} | monsters={} kills={} hp={:.0}/{:.0} pos=({:.1},{:.1},{:.1})",
+            "Saved {out_ppm} ({}x{}, 3D {}x{}) | draws={} culled={} tris={} particles={} lights={} hud_verts={} textures={} vram={:.1} MiB{etc2_note} | monsters={} kills={} hp={:.0}/{:.0} pos=({:.1},{:.1},{:.1})",
             opts.width,
             opts.height,
             rw,
@@ -1128,6 +1209,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             stats.draws,
             stats.culled,
             stats.triangles,
+            stats.particles,
+            stats.point_lights,
             renderer.hud.vertex_count(),
             stats.textures_cached,
             stats.vram_tex_bytes as f64 / 1_048_576.0,
@@ -1189,6 +1272,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         let mut toggle_inv = false;
         let mut toggle_skills = false;
         let mut toggle_quests = false;
+        let mut toggle_map = false;
         let mut open_classes = false;
         let mut ui_confirm = false;
         let mut ui_tab = false;
@@ -1229,6 +1313,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                                 SCANCODE_I => toggle_inv = true,
                                 SCANCODE_P => toggle_skills = true,
                                 SCANCODE_L => toggle_quests = true,
+                                SCANCODE_M => toggle_map = true,
                                 SCANCODE_TAB => ui_tab = true,
                                 SCANCODE_RETURN | SCANCODE_SPACE | SCANCODE_J => ui_confirm = true,
                                 SCANCODE_Y => ui_salvage_bulk = true,
@@ -1251,7 +1336,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                                 SCANCODE_U => skill3_pressed = true,
                                 SCANCODE_F => potion_pressed = true,
                                 SCANCODE_R => respawn_pressed = true,
-                                SCANCODE_M => {
+                                SCANCODE_M => toggle_map = true,
+                                SCANCODE_O => {
                                     let muted = audio.toggle_mute(&win);
                                     world.push_toast(
                                         if muted {
@@ -1420,6 +1506,17 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 ui.open(UiPanel::Quests, &mut world);
             }
         }
+        if toggle_map {
+            if ui.panel == UiPanel::WorldMap {
+                ui.close();
+            } else {
+                ui.open(UiPanel::WorldMap, &mut world);
+                ui.cursor = AREA_CYCLE
+                    .iter()
+                    .position(|&a| a == canonical_area(&world.area_id))
+                    .unwrap_or(0);
+            }
+        }
         if open_classes {
             ui.open(UiPanel::Skills, &mut world);
             ui.tab = 1;
@@ -1483,10 +1580,12 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             world.hero.default_weapon_app_sno = hero_weapon_sno;
             world.hero.recompute_stats(&world.exp_table);
             world.hero.hp = world.hero.max_hp;
-            world.push_toast(
-                format!("已切换职业：{}", next_cls.name_zh()),
-                next_cls.accent_rgba(),
-            );
+            if ui.panel != UiPanel::Title {
+                world.push_toast(
+                    format!("已切换职业：{}", next_cls.name_zh()),
+                    next_cls.accent_rgba(),
+                );
+            }
         }
         if interact_pressed && !ui.is_open() && !world.try_pickup_nearest_item(14.0) {
             if let Some(npc) = find_nearby_npc(&town_npcs, &world.area_id, world.hero.pos, 18.0) {
@@ -1539,6 +1638,9 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             }
         }
 
+        if let Some(tp) = ui.pending_area_teleport.take() {
+            switch_area = Some(tp);
+        }
         if let Some(next_area) = switch_area {
             if canonical_area(next_area) != canonical_area(&world.area_id) {
                 let keep_hero = world.hero.clone();
@@ -1577,6 +1679,14 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                         if qlog.wants_boss_in_area(&world.area_id).is_some() {
                             spawn_configured_boss(&mut world, boss_def.as_ref());
                         }
+                        particles.clear();
+                        prewarm_particles(
+                            &mut particles,
+                            &world,
+                            &area_weather,
+                            &area_lights,
+                            false,
+                        );
                     }
                     Err(e) => eprintln!("Area switch failed: {e}"),
                 }
@@ -1666,6 +1776,15 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         }
 
         let sfx = world.drain_sound_events();
+        emit_combat_particles(
+            &mut particles,
+            &world,
+            &sfx,
+            &area_weather,
+            &area_lights,
+            dt,
+        );
+        particles.step(dt);
         let aud_pack = match &source {
             WorldSource::Pack(pack) => pack.audio.as_ref(),
             WorldSource::Casc(_) => None,
@@ -1701,6 +1820,24 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             );
         }
 
+        let active_offhand = resolve_offhand_loaded(
+            &source,
+            &mut renderer,
+            &mut gpu,
+            &mut weapon_apps,
+            &world,
+            view_max_tex,
+        );
+        if let Some(hs) = hero_skin.as_mut() {
+            apply_paperdoll_dye(hs, &world);
+        }
+        let (eff_yaw, eff_pitch, eff_dist) = if ui.panel == UiPanel::Title {
+            ((210.0 + now_sec as f32 * 18.0) % 360.0, 22.0, 28.0)
+        } else {
+            (yaw, pitch, dist)
+        };
+        particles.fill_quads(&mut particle_quads);
+        renderer.upload_particles(&mut gpu, &particle_quads, eff_yaw, eff_pitch);
         render_frame(
             &mut renderer,
             &mut gpu,
@@ -1711,20 +1848,23 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             boss_def.as_ref(),
             &town_npcs,
             &gizmos,
+            &area_lights,
+            &area_weather,
             &ui,
             &skin_templates,
             &clips,
             &weapon_apps,
             hero_app_sno,
             active_weapon,
+            active_offhand,
             &hero_anims,
             hero_skin.as_mut(),
             hero_static.as_ref(),
             &mut mm_rgba,
             &mut last_mm_tick,
-            yaw,
-            pitch,
-            dist,
+            eff_yaw,
+            eff_pitch,
+            eff_dist,
             rw,
             rh,
             win_w,
@@ -1795,12 +1935,15 @@ fn render_frame(
     boss_def: Option<&PackedBossDef>,
     town_npcs: &[PackedTownNpc],
     gizmos: &[PackedGizmo],
+    area_lights: &[PackedAreaLight],
+    area_weather: &[PackedAreaWeather],
     ui: &UiState,
     skin_templates: &HashMap<i32, SkinTemplate>,
     clips: &HashMap<(i32, i32), PackedAnimClip>,
     weapon_apps: &HashMap<i32, GpuAppearance>,
     hero_app_sno: i32,
     hero_weapon_sno: i32,
+    hero_offhand_sno: i32,
     hero_anims: &[i32; ANIM_SLOT_COUNT],
     mut hero_skin: Option<&mut SkinInstance>,
     hero_static: Option<&GpuAppearance>,
@@ -1827,7 +1970,7 @@ fn render_frame(
         world.hero.pos[1],
         world.hero.pos[2] + 3.2,
     ];
-    let frame = make_frame(
+    let mut frame = make_frame(
         target,
         yaw_deg,
         pitch_deg,
@@ -1836,6 +1979,82 @@ fn render_frame(
         true,
         320.0,
     );
+    if let Some(wt) = area_weather.iter().find(|w| w.area_id == world.area_id) {
+        frame.sun_color = [wt.sun_color[0], wt.sun_color[1], wt.sun_color[2], 0.0];
+        frame.hemi_sky = [wt.hemi_sky[0], wt.hemi_sky[1], wt.hemi_sky[2], 0.0];
+        frame.hemi_ground = [wt.hemi_ground[0], wt.hemi_ground[1], wt.hemi_ground[2], 0.0];
+        frame.fog_color = [
+            wt.fog_color[0],
+            wt.fog_color[1],
+            wt.fog_color[2],
+            wt.fog_start,
+        ];
+        frame.fog_params[0] = 1.0 / wt.fog_range.max(10.0);
+    }
+    let mut pt_lights: Vec<([f32; 3], f32, [f32; 3])> = Vec::with_capacity(8);
+    // Soft hero personal lantern light
+    let h_col = world.hero.class.accent_rgba();
+    pt_lights.push((
+        [
+            world.hero.pos[0],
+            world.hero.pos[1],
+            world.hero.pos[2] + 6.0,
+        ],
+        22.0,
+        [
+            0.45 + h_col[0] * 0.35,
+            0.45 + h_col[1] * 0.35,
+            0.45 + h_col[2] * 0.35,
+        ],
+    ));
+    let t_f = now_sec as f32;
+    for (li, al) in area_lights
+        .iter()
+        .filter(|l| l.area_id == world.area_id)
+        .enumerate()
+    {
+        if pt_lights.len() >= 6 {
+            break;
+        }
+        let wave = (t_f * (5.5 + li as f32 * 1.7) + li as f32 * 2.1).sin();
+        let inten = al.intensity * (1.0 + wave * al.flicker);
+        pt_lights.push((
+            al.pos,
+            al.radius,
+            [
+                al.color[0] * inten,
+                al.color[1] * inten,
+                al.color[2] * inten,
+            ],
+        ));
+    }
+    // Dynamic combat flash lights from hazards, projectiles, or active boss
+    for hz in world.hazards.iter().take(2) {
+        if pt_lights.len() >= 8 {
+            break;
+        }
+        pt_lights.push((
+            [hz.pos[0], hz.pos[1], hz.pos[2] + 4.5],
+            hz.radius * 1.4,
+            [hz.color[0] * 1.25, hz.color[1] * 1.25, hz.color[2] * 1.25],
+        ));
+    }
+    if pt_lights.len() < 8 {
+        if let Some(p) = world.projectiles.first() {
+            pt_lights.push((
+                p.pos,
+                16.0,
+                [p.color[0] * 1.2, p.color[1] * 1.2, p.color[2] * 1.2],
+            ));
+        } else if let Some(b) = world.active_boss() {
+            pt_lights.push((
+                [b.pos[0], b.pos[1], b.pos[2] + 7.5],
+                26.0,
+                [1.1, 0.28, 0.20],
+            ));
+        }
+    }
+    frame.set_point_lights(&pt_lights);
     let cull_r = dist * 1.45 + 20.0;
     let cull = CullSphere {
         center: target,
@@ -2103,12 +2322,17 @@ fn render_frame(
         [1.0, 1.0, 1.0, 1.0]
     };
     if let Some(hs) = hero_skin.as_deref() {
+        let dye_flag = if hs.submesh_colors.is_empty() {
+            1.0
+        } else {
+            -1.0
+        };
         draws.push(DrawCall {
             appearance: &hs.appearance,
             model: hero_model,
             tint: hero_tint,
             use_lightmap: false,
-            lm_gain: 1.0,
+            lm_gain: dye_flag,
         });
         if hero_weapon_sno > 0 {
             if let (Some(wlocal), Some(wgpu)) =
@@ -2117,6 +2341,19 @@ fn render_frame(
                 draws.push(DrawCall {
                     appearance: wgpu,
                     model: mul_mat4(hero_model, wlocal),
+                    tint: hero_tint,
+                    use_lightmap: false,
+                    lm_gain: 1.0,
+                });
+            }
+        }
+        if hero_offhand_sno > 0 {
+            if let (Some(olocal), Some(ogpu)) =
+                (hs.left_weapon_local, weapon_apps.get(&hero_offhand_sno))
+            {
+                draws.push(DrawCall {
+                    appearance: ogpu,
+                    model: mul_mat4(hero_model, olocal),
                     tint: hero_tint,
                     use_lightmap: false,
                     lm_gain: 1.0,
@@ -2281,6 +2518,23 @@ fn render_frame(
     if force_skin || *last_mm_tick != mm_tick {
         *last_mm_tick = mm_tick;
         update_minimap(renderer, gpu, world, area_gpu, yaw_deg, mm_rgba);
+    }
+
+    if ui.panel == UiPanel::Title {
+        renderer.hud.begin();
+        renderer.hud.clear_minimap();
+        let ui_scale: f32 = if sh <= 480 { 0.95 } else { 1.25 };
+        draw_modal_panel(
+            &mut renderer.hud,
+            ui,
+            world,
+            qlog,
+            sw as f32,
+            sh as f32,
+            ui_scale,
+        );
+        renderer.compose(gpu, rt, compose_target, sw, sh, true);
+        return Ok(stats);
     }
 
     build_hud(
@@ -2504,18 +2758,20 @@ fn build_hud(
         let vram_mb = stats.vram_tex_bytes as f64 / 1_048_576.0;
         let line2 = if stats.etc2_vram_bytes > 0 && !stats.native_etc2 {
             format!(
-                "FPS {:3.0} | D {} | {}k | ETC2 {:.0}M",
+                "FPS {:3.0} | D {} | {}k | P {} | ETC2 {:.0}M",
                 fps,
                 stats.draws,
                 stats.triangles / 1000,
+                stats.particles,
                 stats.etc2_vram_bytes as f64 / 1_048_576.0
             )
         } else {
             format!(
-                "FPS {:3.0} | D {} | {}k | {:.0}M",
+                "FPS {:3.0} | D {} | {}k | P {} | {:.0}M",
                 fps,
                 stats.draws,
                 stats.triangles / 1000,
+                stats.particles,
                 vram_mb
             )
         };
@@ -2950,7 +3206,7 @@ fn build_hud(
         let hint = if sw <= 660 {
             "A/X/B/R1技能 Y血瓶  Sel背包 Start切图  R刷怪"
         } else {
-            "WASD移动 J/K/Spc/U技能 F血瓶 G拾取/交互 I背包 P技能/C换职 L任务/典籍 1-4切图 R刷怪 F5存档 M静音"
+            "WASD移动 J/K/Spc/U技能 F血瓶 G拾取/交互 I背包 P技能/C换职 L任务 M地图 1-4切图 F5存档 O静音"
         };
         let hw = hud.measure_text(hint, scale * 0.72) + pad * 1.4;
         let hh = lh * 0.78 + 4.0;
@@ -3134,6 +3390,195 @@ fn switch_hero_visuals(
             *hero_app_sno = info.app_sno;
             *hero_anims = info.anims;
             *hero_skin = Some(inst);
+        }
+    }
+}
+
+fn apply_paperdoll_dye(hs: &mut SkinInstance, world: &CombatWorld) {
+    let n = hs.appearance.submeshes.len();
+    if n == 0 {
+        return;
+    }
+    let slots = [
+        EquipSlot::Chest,
+        EquipSlot::Helm,
+        EquipSlot::Shoulders,
+        EquipSlot::Gloves,
+        EquipSlot::Boots,
+    ];
+    let mut tints: Vec<[u8; 4]> = Vec::new();
+    for s in slots {
+        if let Some(it) = world.hero.inventory.equipped_at(s) {
+            if it.rarity >= ItemRarity::Magic {
+                let c = it.rarity.color_rgba();
+                // Blend dye gracefully toward white so original armor details remain readable.
+                tints.push([
+                    ((0.52 + c[0] * 0.48) * 255.0) as u8,
+                    ((0.52 + c[1] * 0.48) * 255.0) as u8,
+                    ((0.52 + c[2] * 0.48) * 255.0) as u8,
+                    255,
+                ]);
+            }
+        }
+    }
+    if tints.is_empty() {
+        hs.submesh_colors.clear();
+        return;
+    }
+    hs.submesh_colors.resize(n, [255, 255, 255, 255]);
+    for i in 0..n {
+        hs.submesh_colors[i] = tints[i % tints.len()];
+    }
+}
+
+fn resolve_offhand_loaded(
+    source: &WorldSource,
+    renderer: &mut Renderer,
+    gpu: &mut GfxDevice,
+    weapon_apps: &mut HashMap<i32, GpuAppearance>,
+    world: &CombatWorld,
+    max_tex: u32,
+) -> i32 {
+    if world
+        .hero
+        .inventory
+        .equipped_at(EquipSlot::Offhand)
+        .is_none()
+    {
+        return -1;
+    }
+    let desired = match world.hero.class {
+        HeroClass::Wizard => 14841,       // orb_norm_base_01
+        HeroClass::WitchDoctor => 141547, // mojo_norm_base_01
+        _ => 405428,                      // p1_crushield_norm_unique_01
+    };
+    ensure_weapon_loaded(source, renderer, gpu, weapon_apps, desired, -1, max_tex)
+}
+
+fn prewarm_particles(
+    ps: &mut ParticleSystem,
+    world: &CombatWorld,
+    weathers: &[PackedAreaWeather],
+    lights: &[PackedAreaLight],
+    combat_burst: bool,
+) {
+    let wt = weathers.iter().find(|w| w.area_id == world.area_id);
+    for _ in 0..24 {
+        if let Some(w) = wt {
+            ps.emit_weather(
+                world.hero.pos,
+                w.rain_rate,
+                w.mote_rate,
+                w.mote_color,
+                1.0 / 30.0,
+            );
+        }
+        for l in lights.iter().filter(|l| l.area_id == world.area_id).take(4) {
+            if l.flicker >= 0.16 {
+                ps.emit_trail(l.pos, 0.9, 0.7, [l.color[0], l.color[1], l.color[2], 0.55]);
+            }
+        }
+        ps.step(1.0 / 30.0);
+    }
+    if combat_burst {
+        let ac = world.hero.class.accent_rgba();
+        ps.emit_burst(
+            [
+                world.hero.pos[0],
+                world.hero.pos[1],
+                world.hero.pos[2] + 4.5,
+            ],
+            28,
+            14.0,
+            1.1,
+            0.55,
+            [ac[0], ac[1], ac[2], 0.92],
+            6.0,
+        );
+        for hz in &world.hazards {
+            ps.emit_burst(
+                [hz.pos[0], hz.pos[1], hz.pos[2] + 2.5],
+                20,
+                10.0,
+                1.2,
+                0.6,
+                hz.color,
+                -2.0,
+            );
+        }
+        ps.step(0.12);
+    }
+}
+
+fn emit_combat_particles(
+    ps: &mut ParticleSystem,
+    world: &CombatWorld,
+    sfx: &[SoundEvent],
+    weathers: &[PackedAreaWeather],
+    lights: &[PackedAreaLight],
+    dt: f32,
+) {
+    if let Some(w) = weathers.iter().find(|w| w.area_id == world.area_id) {
+        ps.emit_weather(world.hero.pos, w.rain_rate, w.mote_rate, w.mote_color, dt);
+    }
+    let hpos = world.hero.pos;
+    let ac = world.hero.class.accent_rgba();
+    if matches!(world.hero.state, AnimState::Dash | AnimState::Whirlwind) {
+        ps.emit_trail([hpos[0], hpos[1], hpos[2] + 2.8], 1.15, 0.35, ac);
+    }
+    for l in lights.iter().filter(|l| l.area_id == world.area_id).take(4) {
+        if l.flicker >= 0.16 {
+            ps.emit_trail(
+                l.pos,
+                0.85,
+                0.65,
+                [l.color[0], l.color[1], l.color[2], 0.45],
+            );
+        }
+    }
+    for ev in sfx {
+        match ev {
+            SoundEvent::Cleave | SoundEvent::SkillCast => {
+                let fx = world.hero.yaw.cos();
+                let fy = world.hero.yaw.sin();
+                ps.emit_burst(
+                    [hpos[0] + fx * 5.0, hpos[1] + fy * 5.0, hpos[2] + 4.0],
+                    10,
+                    14.0,
+                    0.95,
+                    0.36,
+                    ac,
+                    10.0,
+                );
+            }
+            SoundEvent::MonsterDeath { is_skeleton } => {
+                let col = if *is_skeleton {
+                    [0.86, 0.84, 0.72, 0.88]
+                } else {
+                    [0.88, 0.16, 0.16, 0.90]
+                };
+                ps.emit_burst(
+                    [hpos[0], hpos[1], hpos[2] + 4.0],
+                    14,
+                    16.0,
+                    0.9,
+                    0.45,
+                    col,
+                    14.0,
+                );
+            }
+            SoundEvent::LevelUp | SoundEvent::QuestComplete => {
+                ps.emit_burst(
+                    [hpos[0], hpos[1], hpos[2] + 3.0],
+                    32,
+                    18.0,
+                    1.2,
+                    0.75,
+                    [1.0, 0.90, 0.34, 0.96],
+                    -4.0,
+                );
+            }
+            _ => {}
         }
     }
 }

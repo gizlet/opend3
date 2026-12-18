@@ -3,6 +3,7 @@
 
 pub mod hud;
 pub mod math;
+pub mod particles;
 #[rustfmt::skip]
 mod shaders_gen;
 pub mod skin;
@@ -26,7 +27,10 @@ use opend3_formats::texture::decode_texture_sno;
 use opend3_pack::PackedAppearance;
 
 use crate::hud::HudRenderer;
-use crate::math::{mul_mat4, transform_aabb, Frustum, Mat4};
+use crate::math::{mul_mat4, normalize3, transform_aabb, Frustum, Mat4, MAT4_IDENTITY};
+use crate::particles::{ParticleQuad, MAX_PARTICLES_DESKTOP};
+
+pub const MAX_POINT_LIGHTS: usize = 8;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -49,8 +53,27 @@ pub struct FrameParams {
     pub hemi_ground: [f32; 4],
     pub fog_color: [f32; 4],
     pub fog_params: [f32; 4],
+    pub light_pos: [[f32; 4]; MAX_POINT_LIGHTS],
+    pub light_color: [[f32; 4]; MAX_POINT_LIGHTS],
 }
 impl_gfx_pod!(FrameParams);
+
+impl FrameParams {
+    pub fn set_point_lights(&mut self, lights: &[([f32; 3], f32, [f32; 3])]) {
+        let n = lights.len().min(MAX_POINT_LIGHTS);
+        self.sun_dir[3] = n as f32;
+        for i in 0..MAX_POINT_LIGHTS {
+            if i < n {
+                let (pos, radius, col) = lights[i];
+                self.light_pos[i] = [pos[0], pos[1], pos[2], 1.0 / radius.max(0.5)];
+                self.light_color[i] = [col[0], col[1], col[2], 0.0];
+            } else {
+                self.light_pos[i] = [0.0; 4];
+                self.light_color[i] = [0.0; 4];
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -131,6 +154,8 @@ pub struct FrameStats {
     /// Native compressed ETC2 byte size of loaded packed textures (actual VRAM on GLES 3.0 / ETC2 Vulkan).
     pub etc2_vram_bytes: usize,
     pub native_etc2: bool,
+    pub particles: usize,
+    pub point_lights: usize,
 }
 
 pub struct Renderer {
@@ -150,6 +175,10 @@ pub struct Renderer {
     shadow_ibo: BufferId,
     beam_vbo: BufferId,
     beam_ibo: BufferId,
+    particle_vbo: BufferId,
+    particle_ibo: BufferId,
+    particle_scratch: Vec<MeshVertex>,
+    particle_count: usize,
     tex_cache: HashMap<(i32, u32), TextureId>,
     tex_failed: HashMap<(i32, u32), ()>,
     packed_tex_cache: HashMap<(String, bool), TextureId>,
@@ -495,6 +524,37 @@ impl Renderer {
             label: "beam_ibo",
         })?;
 
+        let max_p = MAX_PARTICLES_DESKTOP;
+        let particle_scratch = vec![
+            MeshVertex {
+                pos: [0.0; 3],
+                normal: [0.0, 0.0, 1.0],
+                uv0: [0.0; 2],
+                uv1: [0.0; 2],
+                color: [255; 4],
+            };
+            max_p * 4
+        ];
+        let mut p_idx = Vec::with_capacity(max_p * 6);
+        for i in 0..max_p {
+            let b = (i * 4) as u16;
+            p_idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+        }
+        let particle_vbo = gpu.create_buffer(&BufferDesc {
+            kind: BufferKind::Vertex,
+            usage: BufferUsage::Dynamic,
+            size: particle_scratch.len() * std::mem::size_of::<MeshVertex>(),
+            data: Some(slice_as_bytes(&particle_scratch)),
+            label: "particle_vbo",
+        })?;
+        let particle_ibo = gpu.create_buffer(&BufferDesc {
+            kind: BufferKind::Index,
+            usage: BufferUsage::Immutable,
+            size: 0,
+            data: Some(slice_as_bytes(&p_idx)),
+            label: "particle_ibo",
+        })?;
+
         let hud = HudRenderer::new(gpu, true)?;
 
         Ok(Self {
@@ -514,6 +574,10 @@ impl Renderer {
             shadow_ibo,
             beam_vbo,
             beam_ibo,
+            particle_vbo,
+            particle_ibo,
+            particle_scratch,
+            particle_count: 0,
             tex_cache: HashMap::new(),
             tex_failed: HashMap::new(),
             packed_tex_cache: HashMap::new(),
@@ -888,6 +952,62 @@ impl Renderer {
         })
     }
 
+    /// Upload a batch of billboard/vertical particle quads drawn in a single additive draw call
+    /// during the next `render_to_offscreen_fx_ex` pass.
+    pub fn upload_particles(
+        &mut self,
+        gpu: &mut GfxDevice,
+        quads: &[ParticleQuad],
+        cam_yaw_deg: f32,
+        cam_pitch_deg: f32,
+    ) {
+        let n = quads.len().min(MAX_PARTICLES_DESKTOP);
+        self.particle_count = n;
+        if n == 0 {
+            return;
+        }
+        let yr = cam_yaw_deg.to_radians();
+        let pr = cam_pitch_deg.to_radians();
+        let right = [-yr.sin(), yr.cos(), 0.0];
+        let fwd = [-pr.cos() * yr.cos(), -pr.cos() * yr.sin(), -pr.sin()];
+        let up = normalize3([
+            right[1] * fwd[2] - right[2] * fwd[1],
+            right[2] * fwd[0] - right[0] * fwd[2],
+            right[0] * fwd[1] - right[1] * fwd[0],
+        ]);
+        for (i, q) in quads.iter().take(n).enumerate() {
+            let hw = q.width * 0.5;
+            let hh = q.height * 0.5;
+            let (rx, ry, rz) = (right[0] * hw, right[1] * hw, right[2] * hw);
+            let (ux, uy, uz) = if q.vertical {
+                (0.0, 0.0, hh)
+            } else {
+                (up[0] * hh, up[1] * hh, up[2] * hh)
+            };
+            let b = i * 4;
+            let c = q.pos;
+            let corners = [
+                ([c[0] - rx - ux, c[1] - ry - uy, c[2] - rz - uz], [0.0, 0.0]),
+                ([c[0] + rx - ux, c[1] + ry - uy, c[2] + rz - uz], [1.0, 0.0]),
+                ([c[0] + rx + ux, c[1] + ry + uy, c[2] + rz + uz], [1.0, 1.0]),
+                ([c[0] - rx + ux, c[1] - ry + uy, c[2] - rz + uz], [0.0, 1.0]),
+            ];
+            for (k, (pos, uv0)) in corners.into_iter().enumerate() {
+                self.particle_scratch[b + k] = MeshVertex {
+                    pos,
+                    normal: [0.0, 0.0, 1.0],
+                    uv0,
+                    uv1: [0.0; 2],
+                    color: q.color,
+                };
+            }
+        }
+        gpu.update_buffer(
+            self.particle_vbo,
+            slice_as_bytes(&self.particle_scratch[..n * 4]),
+        );
+    }
+
     pub fn destroy_appearance(&self, gpu: &mut GfxDevice, app: GpuAppearance) {
         for sm in app.submeshes {
             gpu.destroy_buffer(sm.vbo);
@@ -919,6 +1039,8 @@ impl Renderer {
             vram_tex_bytes: self.vram_tex_bytes,
             etc2_vram_bytes: self.etc2_vram_bytes,
             native_etc2: gpu.caps().supports_etc2,
+            particles: self.particle_count,
+            point_lights: frame.sun_dir[3].round().clamp(0.0, MAX_POINT_LIGHTS as f32) as usize,
             ..Default::default()
         };
 
@@ -971,12 +1093,18 @@ impl Renderer {
                         pass.set_uniform(0, frame);
                         frame_bound = true;
                     }
+                    // Negative `lm_gain` signals per-vertex paperdoll dye multiplication (`flags.z = 1`).
+                    let (vcolor_flag, eff_lm_gain) = if !dc.use_lightmap && dc.lm_gain < 0.0 {
+                        (1.0, 1.0)
+                    } else {
+                        (0.0, dc.lm_gain)
+                    };
                     pass.set_uniform(
                         1,
                         &DrawParams {
                             model: dc.model,
                             tint: dc.tint,
-                            flags: [use_lm, cutoff, 0.0, dc.lm_gain],
+                            flags: [use_lm, cutoff, vcolor_flag, eff_lm_gain],
                         },
                     );
                     pass.set_bindings(&Bindings {
@@ -1166,6 +1294,27 @@ impl Renderer {
                 stats.triangles += 4;
             }
         }
+        if self.particle_count > 0 {
+            pass.set_pipeline(self.pipe_additive);
+            pass.set_uniform(0, frame);
+            pass.set_uniform(
+                1,
+                &DrawParams {
+                    model: MAT4_IDENTITY,
+                    tint: [1.0, 1.0, 1.0, 1.0],
+                    flags: [0.0, 0.0, 2.0, 1.0],
+                },
+            );
+            pass.set_bindings(&Bindings {
+                vertex_buffers: &[self.particle_vbo],
+                vertex_offsets: &[],
+                index_buffer: Some((self.particle_ibo, IndexType::U16, 0)),
+                textures: &[self.glow_tex, self.white_tex],
+            });
+            pass.draw_indexed(0, (self.particle_count * 6) as u32, 1);
+            stats.draws += 1;
+            stats.triangles += self.particle_count * 2;
+        }
         pass.end();
         Ok((rt, stats))
     }
@@ -1297,6 +1446,8 @@ impl Renderer {
         gpu.destroy_buffer(self.shadow_ibo);
         gpu.destroy_buffer(self.beam_vbo);
         gpu.destroy_buffer(self.beam_ibo);
+        gpu.destroy_buffer(self.particle_vbo);
+        gpu.destroy_buffer(self.particle_ibo);
         gpu.destroy_pipeline(self.pipe_opaque);
         gpu.destroy_pipeline(self.pipe_alphatest);
         gpu.destroy_pipeline(self.pipe_blend);

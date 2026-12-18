@@ -21,6 +21,8 @@ pub enum UiPanel {
     Skills,
     Quests,
     Dialogue,
+    Title,
+    WorldMap,
 }
 
 impl UiPanel {
@@ -32,6 +34,8 @@ impl UiPanel {
             "skills" | "skill" | "class" | "classes" | "hero" => Self::Skills,
             "quests" | "quest" | "log" | "lore" => Self::Quests,
             "dialogue" | "dialog" | "conv" => Self::Dialogue,
+            "title" | "menu" | "select" | "start" => Self::Title,
+            "map" | "worldmap" | "waypoint" | "wp" => Self::WorldMap,
             _ => Self::None,
         }
     }
@@ -39,13 +43,15 @@ impl UiPanel {
 
 pub struct UiState {
     pub panel: UiPanel,
-    /// `0` = primary tab (Bag / Salvage / Buy / Skills), `1` = secondary tab (Equipped / Craft / Sell / Classes).
+    /// `0` = primary tab (Bag / Salvage / Buy / Skills / Quests), `1` = secondary tab.
     pub tab: u8,
     pub cursor: usize,
     pub recipes: Vec<CraftRecipe>,
     pub vendor_stock: Vec<ItemInstance>,
     pub vendor_level: u32,
+    pub has_save: bool,
     pub pending_class_switch: Option<HeroClass>,
+    pub pending_area_teleport: Option<&'static str>,
     rng: u64,
 }
 
@@ -58,7 +64,9 @@ impl UiState {
             recipes: default_craft_recipes(),
             vendor_stock: Vec::new(),
             vendor_level: 0,
+            has_save: false,
             pending_class_switch: None,
+            pending_area_teleport: None,
             rng: 0x517C_C1B7_2722_0A95,
         }
     }
@@ -97,6 +105,9 @@ impl UiState {
         };
         let next = (self.cursor as i32 + dx + dy * cols).clamp(0, (len as i32) - 1);
         self.cursor = next as usize;
+        if self.panel == UiPanel::Title {
+            self.pending_class_switch = Some(HeroClass::from_index(self.cursor));
+        }
     }
 
     pub fn toggle_tab(&mut self, world: &mut CombatWorld) {
@@ -178,6 +189,19 @@ impl UiState {
                     world.sound_events.push(SoundEvent::LevelUp);
                 }
             }
+            (UiPanel::Title, _) => {
+                self.pending_class_switch = Some(HeroClass::from_index(self.cursor));
+                self.panel = UiPanel::None;
+                world.sound_events.push(SoundEvent::QuestUpdate);
+            }
+            (UiPanel::WorldMap, _) => {
+                const AREAS: [&str; 4] = ["tristram", "cathedral", "cain", "inn"];
+                if let Some(&id) = AREAS.get(self.cursor) {
+                    self.pending_area_teleport = Some(id);
+                    self.panel = UiPanel::None;
+                    world.sound_events.push(SoundEvent::QuestUpdate);
+                }
+            }
             _ => {}
         }
         let len = self.active_list_len(world);
@@ -223,6 +247,8 @@ impl UiState {
             (UiPanel::Skills, 1) => HeroClass::ALL.len(),
             (UiPanel::Quests, 0) => 6,
             (UiPanel::Quests, 1) => 5,
+            (UiPanel::Title, _) => HeroClass::ALL.len(),
+            (UiPanel::WorldMap, _) => 4,
             _ => 0,
         }
     }
@@ -455,6 +481,14 @@ pub fn draw_modal_panel(
     if ui.panel == UiPanel::None {
         return;
     }
+    if ui.panel == UiPanel::Title {
+        draw_title_overlay(hud, ui, world, sw, sh, scale);
+        return;
+    }
+    if ui.panel == UiPanel::WorldMap {
+        draw_world_map(hud, ui, world, qlog, sw, sh, scale);
+        return;
+    }
     if ui.panel == UiPanel::Dialogue {
         if let Some(line) = qlog.current_dialogue_line() {
             let bw = (sw * 0.78).min(680.0);
@@ -528,7 +562,7 @@ pub fn draw_modal_panel(
         UiPanel::Merchant => "商人 · 黑心商拉德克",
         UiPanel::Skills => "技能与职业",
         UiPanel::Quests => "任务日志与典籍",
-        UiPanel::Dialogue | UiPanel::None => "",
+        UiPanel::Dialogue | UiPanel::Title | UiPanel::WorldMap | UiPanel::None => "",
     };
     hud.panel(px, py, pw, ph, title, scale);
 
@@ -563,7 +597,7 @@ pub fn draw_modal_panel(
         UiPanel::Merchant => ("购买", "出售"),
         UiPanel::Skills => ("技能", "职业(7)"),
         UiPanel::Quests => ("主线任务", "典籍"),
-        UiPanel::Dialogue | UiPanel::None => ("", ""),
+        UiPanel::Dialogue | UiPanel::Title | UiPanel::WorldMap | UiPanel::None => ("", ""),
     };
     let tab_y = body_y + 18.0 * scale;
     draw_tab(
@@ -1002,7 +1036,7 @@ pub fn draw_modal_panel(
         UiPanel::Merchant => "方向:选 Enter/A:买卖 Tab/L1:切页 Esc:关",
         UiPanel::Skills => "方向:选 Enter/A:切换职业 Tab/L1:切页 Esc/P:关",
         UiPanel::Quests => "方向:选 Tab/L1:切换任务/典籍 Esc/L:关",
-        UiPanel::Dialogue | UiPanel::None => "",
+        UiPanel::Dialogue | UiPanel::Title | UiPanel::WorldMap | UiPanel::None => "",
     };
     let hw = hud.measure_text(hint, sc * 0.82);
     hud.text(
@@ -1242,6 +1276,325 @@ fn draw_vendor_list(
             [242, 206, 98, 255],
         );
     }
+}
+
+fn draw_title_overlay(
+    hud: &mut HudRenderer,
+    ui: &UiState,
+    world: &CombatWorld,
+    sw: f32,
+    sh: f32,
+    scale: f32,
+) {
+    // Subtle dark vignette leaving the rotating 3D hero bright in the center
+    hud.rect(0.0, 0.0, sw, 56.0 * scale, [8, 6, 8, 195]);
+    hud.rect(0.0, sh - 52.0 * scale, sw, 52.0 * scale, [8, 6, 8, 205]);
+
+    let title = "OPEND3 · 庇护之地";
+    let tsc = scale * 1.65;
+    let tw = hud.measure_text(title, tsc);
+    hud.text(
+        (sw - tw) * 0.5 + 2.0,
+        12.0 * scale + 2.0,
+        tsc,
+        title,
+        [12, 4, 4, 240],
+    );
+    hud.text(
+        (sw - tw) * 0.5,
+        12.0 * scale,
+        tsc,
+        title,
+        [248, 206, 112, 255],
+    );
+    let sub = "纯 Rust 净室等距 ARPG 引擎 · 第一幕 4 区域 · 7 职业 · 骷髅王战役";
+    let sw_t = hud.measure_text(sub, scale * 0.68);
+    hud.text(
+        (sw - sw_t) * 0.5,
+        38.0 * scale,
+        scale * 0.68,
+        sub,
+        [202, 192, 168, 230],
+    );
+
+    // Left panel: 7-class selector
+    let lx = 18.0 * scale;
+    let ly = 72.0 * scale;
+    let lw = (182.0 * scale).min(sw * 0.31);
+    let lh = 248.0 * scale;
+    hud.panel(lx, ly, lw, lh, "选择英雄职业", scale * 0.92);
+    let sc = scale * 0.72;
+    draw_class_list(
+        hud,
+        lx + 8.0 * scale,
+        ly + 30.0 * scale,
+        lw - 16.0 * scale,
+        world.hero.class,
+        ui.cursor,
+        sc,
+    );
+
+    // Right panel: selected class details + skills preview
+    let cls = HeroClass::from_index(ui.cursor);
+    let rw = (196.0 * scale).min(sw * 0.32);
+    let rx = sw - rw - 18.0 * scale;
+    let ry = ly;
+    hud.panel(rx, ry, rw, lh, cls.name_zh(), scale * 0.92);
+    let mut iy = ry + 34.0 * scale;
+    let ac = rgba_u8(cls.accent_rgba());
+    hud.text(
+        rx + 10.0 * scale,
+        iy,
+        sc * 0.88,
+        &format!(
+            "主属性: {} · 资源: {}",
+            cls.primary_attr_zh(),
+            cls.resource_name_zh()
+        ),
+        ac,
+    );
+    iy += 18.0 * scale;
+    let (pname, pdesc) = cls.passive_zh();
+    hud.text(
+        rx + 10.0 * scale,
+        iy,
+        sc * 0.84,
+        &format!("被动 · {pname}"),
+        [142, 224, 168, 255],
+    );
+    iy += 15.0 * scale;
+    draw_wrapped_text(
+        hud,
+        rx + 10.0 * scale,
+        iy,
+        rw - 20.0 * scale,
+        sc * 0.76,
+        pdesc,
+        [212, 206, 192, 255],
+    );
+    iy += 42.0 * scale;
+    hud.text(
+        rx + 10.0 * scale,
+        iy,
+        sc * 0.84,
+        "招牌技能:",
+        [242, 210, 118, 255],
+    );
+    iy += 16.0 * scale;
+    for sk in &world.hero.skills {
+        hud.text(
+            rx + 12.0 * scale,
+            iy,
+            sc * 0.78,
+            &format!("◆ {} ({})", sk.name, sk.effect.kind_label_zh()),
+            rgba_u8(sk.color),
+        );
+        iy += 16.0 * scale;
+    }
+
+    // Bottom CTA button
+    let cta = if ui.has_save {
+        format!("▶  继续冒险 / 以{}进入世界  (Enter / A)", cls.name_zh())
+    } else {
+        format!("▶  以{}踏入庇护之地  (Enter / A)", cls.name_zh())
+    };
+    let cw = hud.measure_text(&cta, scale * 0.92) + 32.0 * scale;
+    let ch = 30.0 * scale;
+    let cx = (sw - cw) * 0.5;
+    let cy = sh - 42.0 * scale;
+    hud.rect(cx, cy, cw, ch, [88, 24, 20, 240]);
+    hud.rect_outline(cx, cy, cw, ch, 1.8, [242, 198, 92, 255]);
+    hud.text(
+        cx + 16.0 * scale,
+        cy + 7.0 * scale,
+        scale * 0.92,
+        &cta,
+        [255, 244, 216, 255],
+    );
+}
+
+fn draw_world_map(
+    hud: &mut HudRenderer,
+    ui: &UiState,
+    world: &CombatWorld,
+    qlog: &QuestLog,
+    sw: f32,
+    sh: f32,
+    scale: f32,
+) {
+    hud.rect(0.0, 0.0, sw, sh, [4, 4, 8, 175]);
+    let pw = (sw * 0.86).min(700.0);
+    let ph = (sh * 0.78).min(470.0);
+    let px = (sw - pw) * 0.5;
+    let py = (sh - ph) * 0.5;
+    hud.panel(px, py, pw, ph, "庇护之地 · 世界地图与小站传送", scale);
+
+    // Parchment-toned dark map canvas
+    let mx = px + 14.0 * scale;
+    let my = py + 34.0 * scale;
+    let mw = pw - 28.0 * scale;
+    let mh = ph - 68.0 * scale;
+    hud.rect(mx, my, mw, mh, [22, 19, 16, 235]);
+    hud.rect_outline(mx, my, mw, mh, 1.2, [112, 88, 52, 220]);
+
+    let sc = scale * 0.74;
+    hud.text(
+        mx + 12.0 * scale,
+        my + 8.0 * scale,
+        sc * 1.05,
+        "第一幕 · 崔斯特姆",
+        [244, 208, 118, 255],
+    );
+    hud.text(
+        mx + mw * 0.64,
+        my + 8.0 * scale,
+        sc * 0.88,
+        "后续扩展（M6+ 规划）",
+        [132, 128, 122, 210],
+    );
+    hud.rect(mx + mw * 0.60, my + 12.0, 1.0, mh - 24.0, [74, 62, 44, 160]);
+
+    let nodes: [(&str, &str, &str, f32, f32, bool); 7] = [
+        (
+            "tristram",
+            "新崔斯特姆",
+            "城镇 · 铁匠/商人/莉娅",
+            0.30,
+            0.42,
+            true,
+        ),
+        (
+            "cathedral",
+            "李奥瑞克的密道",
+            "地城 · 祭坛/亡灵/骷髅王",
+            0.30,
+            0.20,
+            true,
+        ),
+        (
+            "cain",
+            "凯恩的房子",
+            "安全区 · 迪卡德·凯恩",
+            0.155,
+            0.68,
+            true,
+        ),
+        ("inn", "屠牛旅馆", "安全区 · 休整", 0.445, 0.68, true),
+        (
+            "act2",
+            "第二幕 · 卡尔蒂姆",
+            "未解锁 (M6)",
+            0.80,
+            0.26,
+            false,
+        ),
+        (
+            "act3",
+            "第三幕 · 戍卫要塞",
+            "未解锁 (M6)",
+            0.80,
+            0.48,
+            false,
+        ),
+        ("rift", "奈非天秘境", "未解锁 (M6)", 0.80, 0.70, false),
+    ];
+
+    // Subtle connecting lines from New Tristram hub
+    let hub_x = mx + mw * nodes[0].3;
+    let hub_y = my + mh * nodes[0].4;
+    for n in &nodes[1..4] {
+        let nx = mx + mw * n.3;
+        let ny = my + mh * n.4;
+        for step in 1..12 {
+            let t = step as f32 / 12.0;
+            hud.rect(
+                hub_x + (nx - hub_x) * t - 1.5,
+                hub_y + (ny - hub_y) * t - 1.5,
+                3.0,
+                3.0,
+                [168, 138, 82, 160],
+            );
+        }
+    }
+
+    let q_hint = qlog.current_step().map_or("", |s| s.hint_area);
+    for (i, &(id, name, desc, fx, fy, unlocked)) in nodes.iter().enumerate() {
+        let cx = mx + mw * fx;
+        let cy = my + mh * fy;
+        let bw = if unlocked {
+            (mw * 0.26).min(140.0 * scale)
+        } else {
+            (mw * 0.34).min(144.0 * scale)
+        };
+        let bh = 38.0 * scale;
+        let bx = cx - bw * 0.5;
+        let by = cy - bh * 0.5;
+        let sel = unlocked && i == ui.cursor;
+        let is_cur = world.area_id == id;
+        let has_q = unlocked && q_hint.contains(name.trim_start_matches("新"));
+        let bg = if !unlocked {
+            [18, 18, 20, 170]
+        } else if sel {
+            [68, 46, 22, 245]
+        } else if is_cur {
+            [28, 48, 62, 235]
+        } else {
+            [28, 24, 20, 230]
+        };
+        let rim = if !unlocked {
+            [68, 66, 64, 150]
+        } else if sel {
+            [255, 232, 132, 255]
+        } else if has_q {
+            [248, 202, 72, 235]
+        } else if is_cur {
+            [92, 198, 248, 235]
+        } else {
+            [148, 118, 72, 210]
+        };
+        hud.rect(bx, by, bw, bh, bg);
+        hud.rect_outline(bx, by, bw, bh, if sel { 2.0 } else { 1.1 }, rim);
+        let prefix = if is_cur {
+            "◎ "
+        } else if has_q {
+            "◆ "
+        } else {
+            ""
+        };
+        let fg = if !unlocked {
+            [124, 122, 118, 200]
+        } else {
+            [248, 236, 202, 255]
+        };
+        hud.text(
+            bx + 7.0 * scale,
+            by + 5.0 * scale,
+            sc * 0.86,
+            &format!("{prefix}{name}"),
+            fg,
+        );
+        hud.text(
+            bx + 7.0 * scale,
+            by + 21.0 * scale,
+            sc * 0.66,
+            desc,
+            if unlocked {
+                [184, 178, 164, 235]
+            } else {
+                [108, 106, 102, 190]
+            },
+        );
+    }
+
+    let foot = "方向:选择小站  Enter/A:立即传送  Esc/M:关闭";
+    let fw = hud.measure_text(foot, sc * 0.84);
+    hud.text(
+        px + (pw - fw) * 0.5,
+        py + ph - 21.0 * scale,
+        sc * 0.84,
+        foot,
+        [212, 202, 180, 255],
+    );
 }
 
 fn draw_quest_steps_list(
