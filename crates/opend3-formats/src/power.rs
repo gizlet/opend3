@@ -31,6 +31,7 @@ pub struct Power {
     pub icon_mouseover: i32,
     pub icon_inactive: i32,
     pub general_tags: Vec<TagEntry>,
+    pub rune_tags: [Vec<TagEntry>; 5],
     pub extra_tag_count: usize,
 }
 
@@ -45,11 +46,22 @@ impl Power {
         let general_tags = parse_tagmap(general_slice)?;
 
         let mut extra_tag_count = 0usize;
-        for rel in [0x50usize, 0x70, 0x80, 0x88, 0x90, 0x98] {
+        if let Ok(ser) = SerData::read(buf, 0x10 + 0x50) {
+            if let Ok(sub) = ser.slice(buf) {
+                if sub.len() >= 4 {
+                    extra_tag_count += read_u32(sub, 0)? as usize;
+                }
+            }
+        }
+        let mut rune_tags: [Vec<TagEntry>; 5] = std::array::from_fn(|_| Vec::new());
+        for (idx, rel) in [0x70usize, 0x80, 0x88, 0x90, 0x98].into_iter().enumerate() {
             if let Ok(ser) = SerData::read(buf, 0x10 + rel) {
                 if let Ok(sub) = ser.slice(buf) {
                     if sub.len() >= 4 {
                         extra_tag_count += read_u32(sub, 0)? as usize;
+                        if let Ok(parsed) = parse_tagmap(sub) {
+                            rune_tags[idx] = parsed;
+                        }
                     }
                 }
             }
@@ -67,8 +79,40 @@ impl Power {
             icon_mouseover,
             icon_inactive,
             general_tags,
+            rune_tags,
             extra_tag_count,
         })
+    }
+
+    /// Collect all non-empty inline formula strings from `general_tags`.
+    pub fn formulas(&self) -> Vec<(u32, &str)> {
+        self.general_tags
+            .iter()
+            .filter_map(|t| match &t.value {
+                TagValue::Formula { text, .. } if !text.trim().is_empty() => {
+                    Some((t.id, text.as_str()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Extract up to `N` finite numeric scalar values (`SF_*` floats) from `general_tags`.
+    pub fn script_scalars(&self) -> [f32; 8] {
+        let mut out = [0.0f32; 8];
+        let mut k = 0usize;
+        for t in &self.general_tags {
+            if k >= out.len() {
+                break;
+            }
+            if let TagValue::Float(v) = t.value {
+                if v.is_finite() && v > 0.0 && v < 10_000.0 {
+                    out[k] = v;
+                    k += 1;
+                }
+            }
+        }
+        out
     }
 
     pub fn formula_count(&self) -> usize {

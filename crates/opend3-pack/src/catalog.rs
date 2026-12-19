@@ -55,6 +55,9 @@ pub const TAG_PORTALS: [u8; 4] = *b"PORT";
 pub const TAG_WORLD_NODES: [u8; 4] = *b"WNOD";
 pub const TAG_DRLG_POOLS: [u8; 4] = *b"DRLG";
 pub const TAG_SHAKES: [u8; 4] = *b"SHAK";
+pub const TAG_SKILL_CATALOG: [u8; 4] = *b"SCAT";
+pub const TAG_MONSTER_META: [u8; 4] = *b"MMET";
+pub const TAG_PROPS_INTERACT: [u8; 4] = *b"IPRP";
 
 pub mod portal_kind {
     pub const DOOR: u8 = 0;
@@ -270,6 +273,44 @@ pub struct PackedShake {
     pub duration: f32,
     pub amplitude: f32,
     pub frequency: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedSkillEntry {
+    pub hero_id: String,
+    pub power_sno: i32,
+    pub category: i32,
+    pub unlock_level: u8,
+    pub is_passive: bool,
+    pub internal_name: String,
+    pub display_name: String,
+    pub runes: [String; 5],
+    pub dmg_formula: String,
+    pub sf_scalars: [f32; 8],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedMonsterMeta {
+    pub id: String,
+    /// `0=Melee, 1=Ranged, 2=Summoner, 3=Charger, 4=Exploder, 5=Resurrector, 6=Burrower, 7=Shielded`
+    pub behavior: u8,
+    pub is_skeleton: bool,
+    /// Bitmask: bit 0 = old_ruins/outdoor, bit 1 = cathedral/cath_*, bit 2 = crypt.
+    pub area_mask: u8,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedInteractProp {
+    /// Area id (e.g. `"cathedral"`), or `"@tpl"` for reusable appearance templates.
+    pub area_id: String,
+    /// `0 = Destructible, 1 = Chest, 2 = Shrine`
+    pub kind: u8,
+    /// Destructible: `0=barrel, 1=urn, 2=crate`; Chest: `0=normal, 1=rare`;
+    /// Shrine: `0=Blessed, 1=Frenzied, 2=Enlightened, 3=Fortune, 4=Healing`.
+    pub subtype: u8,
+    pub pos: [f32; 3],
+    pub label: String,
+    pub app_sno: i32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1236,6 +1277,191 @@ impl CatalogPack {
         out
     }
 
+    pub fn set_skill_catalog(&mut self, rows: &[PackedSkillEntry]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 140 + 4);
+        w.write_u32(rows.len() as u32);
+        for s in rows {
+            w.write_str(&s.hero_id);
+            w.write_i32(s.power_sno);
+            w.write_i32(s.category);
+            w.write_u8(s.unlock_level);
+            w.write_u8(u8::from(s.is_passive));
+            w.write_str(&s.internal_name);
+            w.write_str(&s.display_name);
+            for rn in &s.runes {
+                w.write_str(rn);
+            }
+            w.write_str(&s.dmg_formula);
+            for &sf in &s.sf_scalars {
+                w.write_f32(sf);
+            }
+        }
+        self.set_section(TAG_SKILL_CATALOG, w.into_bytes());
+    }
+
+    pub fn skill_catalog(&self) -> Vec<PackedSkillEntry> {
+        let Some(buf) = self.section(TAG_SKILL_CATALOG) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let (
+                Ok(hero_id),
+                Ok(power_sno),
+                Ok(category),
+                Ok(unlock_level),
+                Ok(flags),
+                Ok(internal_name),
+                Ok(display_name),
+            ) = (
+                r.read_str(),
+                r.read_i32(),
+                r.read_i32(),
+                r.read_u8(),
+                r.read_u8(),
+                r.read_str(),
+                r.read_str(),
+            )
+            else {
+                break;
+            };
+            let mut runes: [String; 5] = std::array::from_fn(|_| String::new());
+            let mut ok = true;
+            for rn in &mut runes {
+                match r.read_str() {
+                    Ok(v) => *rn = v,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+            let Ok(dmg_formula) = r.read_str() else {
+                break;
+            };
+            let mut sf_scalars = [0.0f32; 8];
+            for sf in &mut sf_scalars {
+                match r.read_f32() {
+                    Ok(v) => *sf = v,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+            out.push(PackedSkillEntry {
+                hero_id,
+                power_sno,
+                category,
+                unlock_level,
+                is_passive: (flags & 1) != 0,
+                internal_name,
+                display_name,
+                runes,
+                dmg_formula,
+                sf_scalars,
+            });
+        }
+        out
+    }
+
+    pub fn set_monster_meta(&mut self, rows: &[PackedMonsterMeta]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 20 + 4);
+        w.write_u32(rows.len() as u32);
+        for m in rows {
+            w.write_str(&m.id);
+            w.write_u8(m.behavior);
+            w.write_u8(u8::from(m.is_skeleton));
+            w.write_u8(m.area_mask);
+        }
+        self.set_section(TAG_MONSTER_META, w.into_bytes());
+    }
+
+    pub fn monster_meta(&self) -> Vec<PackedMonsterMeta> {
+        let Some(buf) = self.section(TAG_MONSTER_META) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let (Ok(id), Ok(behavior), Ok(skel), Ok(area_mask)) =
+                (r.read_str(), r.read_u8(), r.read_u8(), r.read_u8())
+            else {
+                break;
+            };
+            out.push(PackedMonsterMeta {
+                id,
+                behavior,
+                is_skeleton: skel != 0,
+                area_mask,
+            });
+        }
+        out
+    }
+
+    pub fn set_interact_props(&mut self, rows: &[PackedInteractProp]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 48 + 4);
+        w.write_u32(rows.len() as u32);
+        for p in rows {
+            w.write_str(&p.area_id);
+            w.write_u8(p.kind);
+            w.write_u8(p.subtype);
+            for &v in &p.pos {
+                w.write_f32(v);
+            }
+            w.write_str(&p.label);
+            w.write_i32(p.app_sno);
+        }
+        self.set_section(TAG_PROPS_INTERACT, w.into_bytes());
+    }
+
+    pub fn interact_props(&self) -> Vec<PackedInteractProp> {
+        let Some(buf) = self.section(TAG_PROPS_INTERACT) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let (Ok(area_id), Ok(kind), Ok(subtype), Ok(px), Ok(py), Ok(pz), Ok(label), Ok(app)) = (
+                r.read_str(),
+                r.read_u8(),
+                r.read_u8(),
+                r.read_f32(),
+                r.read_f32(),
+                r.read_f32(),
+                r.read_str(),
+                r.read_i32(),
+            ) else {
+                break;
+            };
+            out.push(PackedInteractProp {
+                area_id,
+                kind,
+                subtype,
+                pos: [px, py, pz],
+                label,
+                app_sno: app,
+            });
+        }
+        out
+    }
+
     pub fn set_drlg_pools(&mut self, rows: &[PackedDrlgPoolTile]) {
         let mut w = BinWriter::with_capacity(rows.len() * 40 + 4);
         w.write_u32(rows.len() as u32);
@@ -1787,48 +2013,116 @@ pub fn collect_game_catalog(
         }
     }
 
-    // Pack Skeleton King boss (`actor=5350`, `app=15356`, `aset=11906`).
+    // Pack Skeleton King + additional Act I bosses (Butcher, Captain Daltyn) where valid in CASC.
     let mut bosses = Vec::new();
-    if let Ok(ab) = arc.read_sno_base(5350) {
-        if let Ok(actor) = Actor::parse(&ab) {
-            if actor.appearance_sno > 0 && arc.read_sno_base(actor.appearance_sno).is_ok() {
-                needed_apps
-                    .entry(actor.appearance_sno)
-                    .or_insert((false, false));
-                let anims = resolve_hero_anims_for_actor(
-                    arc,
-                    aset_cache,
-                    5350,
-                    stance::DEFAULT,
-                    [
-                        Some("SkeletonKing_Attack_01"),
-                        Some("SkeletonKing_Attack_02"),
-                        Some("SkeletonKing_cast_summon"),
-                        Some("SkeletonKing_Walk_01"),
-                    ],
-                );
-                for a in anims {
-                    if a > 0 {
-                        needed_clips.insert((actor.appearance_sno, a));
+    type BossSpec<'a> = (&'a str, &'a str, &'a str, i32, f32, f32, f32, f32, u32);
+    let boss_specs: &[BossSpec<'_>] = &[
+        (
+            "skeleton_king",
+            "skeletonking",
+            "骷髅王",
+            5350,
+            920.0,
+            24.0,
+            3.4,
+            1.38,
+            480,
+        ),
+        (
+            "butcher", "butcher", "屠夫", 3526, 1280.0, 30.0, 3.8, 1.32, 650,
+        ),
+        (
+            "captain_daltyn",
+            "unique_captaindaltyn",
+            "达尔廷队长",
+            156801,
+            720.0,
+            20.0,
+            2.8,
+            1.24,
+            340,
+        ),
+    ];
+    for &(bid, str_key, fallback_zh, actor_sno, max_hp, damage, radius, scale, xp) in boss_specs {
+        if let Ok(ab) = arc.read_sno_base(actor_sno) {
+            if let Ok(actor) = Actor::parse(&ab) {
+                if actor.appearance_sno > 0 && arc.read_sno_base(actor.appearance_sno).is_ok() {
+                    needed_apps
+                        .entry(actor.appearance_sno)
+                        .or_insert((false, false));
+                    let anims = if bid == "skeleton_king" {
+                        resolve_hero_anims_for_actor(
+                            arc,
+                            aset_cache,
+                            actor_sno,
+                            stance::DEFAULT,
+                            [
+                                Some("SkeletonKing_Attack_01"),
+                                Some("SkeletonKing_Attack_02"),
+                                Some("SkeletonKing_cast_summon"),
+                                Some("SkeletonKing_Walk_01"),
+                            ],
+                        )
+                    } else {
+                        resolve_actor_combat_anims(arc, aset_cache, actor.anim_set_sno)
+                    };
+                    for a in anims {
+                        if a > 0 {
+                            needed_clips.insert((actor.appearance_sno, a));
+                        }
                     }
+                    bosses.push(PackedBossDef {
+                        id: bid.into(),
+                        name: monster_strings
+                            .get(str_key)
+                            .filter(|s| !s.trim().is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| fallback_zh.into()),
+                        actor_sno,
+                        app_sno: actor.appearance_sno,
+                        weapon_app_sno: -1,
+                        anims,
+                        max_hp,
+                        damage,
+                        radius,
+                        scale,
+                        xp,
+                    });
                 }
-                bosses.push(PackedBossDef {
-                    id: "skeleton_king".into(),
-                    name: monster_strings
-                        .get("skeletonking")
-                        .cloned()
-                        .unwrap_or_else(|| "骷髅王".into()),
-                    actor_sno: 5350,
-                    app_sno: actor.appearance_sno,
-                    weapon_app_sno: -1,
-                    anims,
-                    max_hp: 920.0,
-                    damage: 24.0,
-                    radius: 3.4,
-                    scale: 1.38,
-                    xp: 480,
-                });
             }
+        }
+    }
+
+    // Pack reusable 3D templates for destructible props, chests, and shrines (`area_id = "@tpl"`).
+    let mut interact_props = Vec::new();
+    let tpl_specs: &[(u8, u8, i32, &str)] = &[
+        (0, 0, 81431, "木桶"),
+        (0, 1, 5852, "骨灰坛"),
+        (0, 2, 101192, "旧木桶"),
+        (1, 0, 96522, "宝箱"),
+        (1, 1, 96993, "华丽宝箱"),
+        (2, 0, 176074, "祝福圣坛"),
+        (2, 1, 176077, "狂乱圣坛"),
+        (2, 2, 176075, "启迪圣坛"),
+        (2, 3, 176076, "幸运圣坛"),
+        (2, 4, 138989, "治疗之井"),
+    ];
+    for &(kind, subtype, actor_sno, label) in tpl_specs {
+        let app_sno = arc
+            .read_sno_base(actor_sno)
+            .ok()
+            .and_then(|b| Actor::parse(&b).ok())
+            .map_or(-1, |a| a.appearance_sno);
+        if app_sno > 0 && arc.read_sno_base(app_sno).is_ok() {
+            needed_apps.entry(app_sno).or_insert((false, false));
+            interact_props.push(PackedInteractProp {
+                area_id: "@tpl".into(),
+                kind,
+                subtype,
+                pos: [0.0; 3],
+                label: label.into(),
+                app_sno,
+            });
         }
     }
 
@@ -1860,25 +2154,64 @@ pub fn collect_game_catalog(
     }
 
     let mut powers = Vec::with_capacity(power_snos.len());
+    type PowerDetail = (String, String, [String; 5], String, [f32; 8]);
+    let mut power_details: HashMap<i32, PowerDetail> = HashMap::with_capacity(power_snos.len());
+    const RUNE_KEYS: [&str; 5] = ["a", "b", "c", "d", "e"];
+    const RUNE_FALLBACK: [&str; 5] = ["符文 A", "符文 B", "符文 C", "符文 D", "符文 E"];
     for psno in power_snos {
         let toc_name = arc.sno_name(psno).unwrap_or("").to_string();
-        let (internal_name, tag_count, formula_count) = arc
+        let parsed = arc
             .read_sno_base(psno)
             .ok()
-            .and_then(|b| Power::parse(&b).ok())
-            .map(|p| {
+            .and_then(|b| Power::parse(&b).ok());
+        let (internal_name, tag_count, formula_count, dmg_formula, sf_scalars) =
+            if let Some(ref p) = parsed {
                 let nm = if p.name.is_empty() {
                     toc_name.clone()
                 } else {
                     p.name.clone()
                 };
+                let valid_formulas: Vec<&str> = p
+                    .formulas()
+                    .into_iter()
+                    .map(|(_, s)| s.trim())
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.len() <= 96
+                            && s.bytes().all(|b| (0x20..=0x7E).contains(&b))
+                            && (s.contains("SF_") || s.bytes().any(|b| b.is_ascii_digit()))
+                    })
+                    .collect();
+                let f_str = valid_formulas
+                    .iter()
+                    .copied()
+                    .find(|s| {
+                        s.contains("SF_")
+                            && (s.contains('+')
+                                || s.contains('-')
+                                || s.contains('*')
+                                || s.contains('/')
+                                || s.contains('('))
+                    })
+                    .or_else(|| valid_formulas.iter().copied().find(|s| s.contains("SF_")))
+                    .or_else(|| {
+                        valid_formulas.iter().copied().find(|s| {
+                            s.contains('+') || s.contains('*') || s.contains('/') || s.contains('(')
+                        })
+                    })
+                    .or_else(|| valid_formulas.first().copied())
+                    .unwrap_or("")
+                    .to_string();
                 (
                     nm,
                     (p.general_tags.len().min(u16::MAX as usize)) as u16,
                     (p.formula_count().min(u16::MAX as usize)) as u16,
+                    f_str,
+                    p.script_scalars(),
                 )
-            })
-            .unwrap_or_else(|| (toc_name.clone(), 0, 0));
+            } else {
+                (toc_name.clone(), 0, 0, String::new(), [0.0; 8])
+            };
         let lk = toc_name.to_ascii_lowercase();
         let display_name = power_strings
             .get(&format!("{lk}_name"))
@@ -1886,6 +2219,28 @@ pub fn collect_game_catalog(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| internal_name.clone());
+        let runes: [String; 5] = std::array::from_fn(|ri| {
+            let rk = RUNE_KEYS[ri];
+            power_strings
+                .get(&format!("rune_{rk}#{lk}"))
+                .or_else(|| power_strings.get(&format!("{lk}_var_{rk}_name")))
+                .or_else(|| power_strings.get(&format!("{lk}_rune_{rk}_name")))
+                .or_else(|| power_strings.get(&format!("{lk}_rune_{rk}")))
+                .or_else(|| power_strings.get(&format!("{lk}#rune_{rk}")))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| RUNE_FALLBACK[ri].to_string())
+        });
+        power_details.insert(
+            psno,
+            (
+                internal_name.clone(),
+                display_name.clone(),
+                runes,
+                dmg_formula,
+                sf_scalars,
+            ),
+        );
         powers.push(PackedPowerInfo {
             sno_id: psno,
             internal_name,
@@ -1893,6 +2248,44 @@ pub fn collect_game_catalog(
             tag_count,
             formula_count,
         });
+    }
+
+    let mut skill_catalog = Vec::new();
+    for sk in &skillkits {
+        for &(psno, category, unlock_lv) in &sk.active_powers {
+            let Some((iname, dname, runes, formula, sf)) = power_details.get(&psno) else {
+                continue;
+            };
+            skill_catalog.push(PackedSkillEntry {
+                hero_id: sk.hero_id.clone(),
+                power_sno: psno,
+                category,
+                unlock_level: unlock_lv.clamp(1, 70) as u8,
+                is_passive: false,
+                internal_name: iname.clone(),
+                display_name: dname.clone(),
+                runes: runes.clone(),
+                dmg_formula: formula.clone(),
+                sf_scalars: *sf,
+            });
+        }
+        for &(psno, unlock_lv) in &sk.passive_powers {
+            let Some((iname, dname, _, formula, sf)) = power_details.get(&psno) else {
+                continue;
+            };
+            skill_catalog.push(PackedSkillEntry {
+                hero_id: sk.hero_id.clone(),
+                power_sno: psno,
+                category: -1,
+                unlock_level: unlock_lv.clamp(1, 70) as u8,
+                is_passive: true,
+                internal_name: iname.clone(),
+                display_name: dname.clone(),
+                runes: std::array::from_fn(|_| String::new()),
+                dmg_formula: formula.clone(),
+                sf_scalars: *sf,
+            });
+        }
     }
 
     let item_count = items.len();
@@ -1912,12 +2305,14 @@ pub fn collect_game_catalog(
     catalog.set_hero_anims(&hero_anims_list);
     catalog.set_skillkits(&skillkits);
     catalog.set_powers(&powers);
+    catalog.set_skill_catalog(&skill_catalog);
     catalog.set_monster_affixes(&monster_affixes);
     catalog.set_quests(&quests);
     catalog.set_dialogues(&dialogues);
     catalog.set_lore(&lore);
     catalog.set_bosses(&bosses);
     catalog.set_gizmos(&gizmos);
+    catalog.set_interact_props(&interact_props);
     catalog.set_area_lights(&area_lights);
     catalog.set_area_weather(&area_weather);
     catalog.set_vfx_presets(&vfx_presets);

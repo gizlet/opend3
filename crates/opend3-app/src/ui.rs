@@ -4,13 +4,13 @@
 use opend3_pack::{npc_role, PackedGizmo, PackedPortal, PackedTownNpc, PackedWorldNode};
 use opend3_render::hud::HudRenderer;
 use opend3_render::math::{project_to_screen, Mat4};
-use opend3_sim::combat::{CombatWorld, SoundEvent};
+use opend3_sim::combat::{CombatWorld, SoundEvent, WorldPropKind};
 use opend3_sim::items::{
     default_craft_recipes, roll_vendor_stock, CraftRecipe, DropKind, EquipSlot, ItemInstance,
     BACKPACK_CAPACITY, EQUIP_SLOT_COUNT,
 };
 use opend3_sim::quest::{LoreEntry, QuestLog};
-use opend3_sim::skills::{HeroClass, SkillSpec};
+use opend3_sim::skills::{rune_modifier, HeroClass, PassiveSpec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiPanel {
@@ -31,7 +31,9 @@ impl UiPanel {
             "inv" | "inventory" | "bag" => Self::Inventory,
             "bs" | "blacksmith" | "smith" => Self::Blacksmith,
             "merch" | "merchant" | "shop" | "vendor" => Self::Merchant,
-            "skills" | "skill" | "class" | "classes" | "hero" => Self::Skills,
+            "skills" | "skill" | "passive" | "passives" | "class" | "classes" | "hero" => {
+                Self::Skills
+            }
             "quests" | "quest" | "log" | "lore" => Self::Quests,
             "dialogue" | "dialog" | "conv" => Self::Dialogue,
             "title" | "menu" | "select" | "start" => Self::Title,
@@ -46,6 +48,8 @@ pub struct UiState {
     /// `0` = primary tab (Bag / Salvage / Buy / Skills / Quests), `1` = secondary tab.
     pub tab: u8,
     pub cursor: usize,
+    /// Target active skill slot (`0..4`) inside `UiPanel::Skills` tab 0.
+    pub skill_slot: usize,
     pub recipes: Vec<CraftRecipe>,
     pub vendor_stock: Vec<ItemInstance>,
     pub vendor_level: u32,
@@ -63,6 +67,7 @@ impl UiState {
             panel: UiPanel::None,
             tab: 0,
             cursor: 0,
+            skill_slot: 0,
             recipes: default_craft_recipes(),
             vendor_stock: Vec::new(),
             vendor_level: 0,
@@ -100,6 +105,12 @@ impl UiState {
     }
 
     pub fn move_cursor(&mut self, dx: i32, dy: i32, world: &CombatWorld) {
+        if self.panel == UiPanel::Skills && self.tab == 0 && dx != 0 {
+            self.skill_slot = ((self.skill_slot as i32) + dx).rem_euclid(4) as usize;
+            if dy == 0 {
+                return;
+            }
+        }
         let len = self.active_list_len(world);
         if len == 0 {
             self.cursor = 0;
@@ -119,8 +130,16 @@ impl UiState {
     }
 
     pub fn toggle_tab(&mut self, world: &mut CombatWorld) {
-        self.tab = 1 - self.tab;
-        self.cursor = 0;
+        self.tab = if self.panel == UiPanel::Skills {
+            (self.tab + 1) % 3
+        } else {
+            1 - self.tab
+        };
+        self.cursor = if self.panel == UiPanel::Skills && self.tab == 2 {
+            world.hero.class as usize
+        } else {
+            0
+        };
         world.sound_events.push(SoundEvent::UiClick);
     }
 
@@ -190,7 +209,31 @@ impl UiState {
                     world.push_toast(format!("出售 {name} (+{val} 金币)"), [1.0, 0.86, 0.3, 1.0]);
                 }
             }
+            (UiPanel::Skills, 0) => {
+                if let Some(name) = world
+                    .hero
+                    .equip_skill_from_pool(self.skill_slot, self.cursor)
+                {
+                    world.sound_events.push(SoundEvent::ItemEquip);
+                    world.push_toast(
+                        format!("槽位 {} 已装备：{name}", self.skill_slot + 1),
+                        [0.95, 0.85, 0.45, 1.0],
+                    );
+                }
+            }
             (UiPanel::Skills, 1) => {
+                if let Some(p) = world.hero.passive_pool.get(self.cursor).cloned() {
+                    if let Some(on) = world.hero.toggle_passive(p.power_sno) {
+                        world.hero.recompute_stats(&world.exp_table.clone());
+                        world.sound_events.push(SoundEvent::ItemEquip);
+                        world.push_toast(
+                            format!("{}被动：{}", if on { "启用" } else { "卸下" }, p.name),
+                            [0.48, 0.92, 0.66, 1.0],
+                        );
+                    }
+                }
+            }
+            (UiPanel::Skills, 2) => {
                 let cls = HeroClass::from_index(self.cursor);
                 if cls != world.hero.class {
                     self.pending_class_switch = Some(cls);
@@ -257,8 +300,9 @@ impl UiState {
             (UiPanel::Inventory, 1) => EQUIP_SLOT_COUNT,
             (UiPanel::Blacksmith, 1) => self.recipes.len(),
             (UiPanel::Merchant, 0) => self.vendor_stock.len(),
-            (UiPanel::Skills, 0) => 4,
-            (UiPanel::Skills, 1) => HeroClass::ALL.len(),
+            (UiPanel::Skills, 0) => world.hero.skill_pool.len(),
+            (UiPanel::Skills, 1) => world.hero.passive_pool.len(),
+            (UiPanel::Skills, 2) => HeroClass::ALL.len(),
             (UiPanel::Quests, 0) => 6,
             (UiPanel::Quests, 1) => 5,
             (UiPanel::Title, _) => HeroClass::ALL.len(),
@@ -415,6 +459,57 @@ pub fn draw_world_overlays(
                 hud.rect(bx, by, bw, bh, [10, 16, 22, 215]);
                 hud.rect_outline(bx, by, bw, bh, 1.2, col);
                 hud.text(bx + 5.0, by + 3.0, sc, &label, col);
+            }
+        }
+
+        // Interactive chests & shrines
+        let near_prop = world.nearest_interact_prop(hpos, 15.5);
+        for (pi, p) in world.interact_props.iter().enumerate() {
+            if p.opened || matches!(p.kind, WorldPropKind::Destructible { .. }) {
+                continue;
+            }
+            let d2 = (p.pos[0] - hpos[0]).powi(2) + (p.pos[1] - hpos[1]).powi(2);
+            if d2 > 68.0 * 68.0 {
+                continue;
+            }
+            if let Some([sx, sy]) = project_to_screen(
+                vp,
+                [p.pos[0], p.pos[1], p.pos[2] + 7.5],
+                sw as u32,
+                sh as u32,
+            ) {
+                let is_near = near_prop == Some(pi);
+                let label = if is_near {
+                    format!("[G/A] {}", p.label)
+                } else {
+                    p.label.clone()
+                };
+                let sc = scale * 0.66;
+                let tw = hud.measure_text(&label, sc);
+                let th = hud.text_height(sc);
+                let bw = tw + 10.0;
+                let bh = th + 5.0;
+                let top_safe = 56.0 * scale;
+                let bot_safe = sh - 98.0 * scale;
+                let by = sy - th - 4.0;
+                let bx = (sx - bw * 0.5).clamp(8.0, (sw - bw - 8.0).max(8.0));
+                if !is_near
+                    && (by < top_safe
+                        || by + bh > bot_safe
+                        || (bx + bw > sw - 178.0 * scale && by < 238.0 * scale))
+                {
+                    continue;
+                }
+                let by = by.clamp(top_safe, (bot_safe - bh).max(top_safe));
+                let col = match p.kind {
+                    WorldPropKind::Chest { rare: true } => [255, 218, 72, 255],
+                    WorldPropKind::Chest { rare: false } => [228, 198, 118, 235],
+                    WorldPropKind::Shrine(sk) => rgba_u8(sk.color_rgba()),
+                    WorldPropKind::Destructible { .. } => [200, 180, 150, 220],
+                };
+                hud.rect(bx, by, bw, bh, [16, 13, 10, 210]);
+                hud.rect_outline(bx, by, bw, bh, if is_near { 1.6 } else { 1.0 }, col);
+                hud.text(bx + 5.0, by + 2.5, sc, &label, col);
             }
         }
 
@@ -657,16 +752,21 @@ pub fn draw_modal_panel(
         UiPanel::Inventory => ("背包", "已装备"),
         UiPanel::Blacksmith => ("分解", "锻造"),
         UiPanel::Merchant => ("购买", "出售"),
-        UiPanel::Skills => ("技能", "职业(7)"),
+        UiPanel::Skills => ("技能", "被动"),
         UiPanel::Quests => ("主线任务", "典籍"),
         UiPanel::Dialogue | UiPanel::Title | UiPanel::WorldMap | UiPanel::None => ("", ""),
     };
     let tab_y = body_y + 18.0 * scale;
+    let tab_w = if ui.panel == UiPanel::Skills {
+        66.0 * scale
+    } else {
+        78.0 * scale
+    };
     draw_tab(
         hud,
         px + 12.0 * scale,
         tab_y,
-        78.0 * scale,
+        tab_w,
         20.0 * scale,
         t0,
         ui.tab == 0,
@@ -674,14 +774,26 @@ pub fn draw_modal_panel(
     );
     draw_tab(
         hud,
-        px + 96.0 * scale,
+        px + 18.0 * scale + tab_w,
         tab_y,
-        78.0 * scale,
+        tab_w,
         20.0 * scale,
         t1,
         ui.tab == 1,
         sc,
     );
+    if ui.panel == UiPanel::Skills {
+        draw_tab(
+            hud,
+            px + 24.0 * scale + tab_w * 2.0,
+            tab_y,
+            tab_w,
+            20.0 * scale,
+            "职业(7)",
+            ui.tab == 2,
+            sc,
+        );
+    }
 
     let content_y = tab_y + 26.0 * scale;
     let content_h = (body_h - 46.0 * scale).max(60.0);
@@ -731,13 +843,29 @@ pub fn draw_modal_panel(
                 left_x,
                 content_y,
                 left_w,
-                &world.hero.skills,
+                content_h,
+                world,
                 ui.cursor,
+                ui.skill_slot,
                 sc,
             );
             None
         }
         (UiPanel::Skills, 1) => {
+            draw_passive_list(
+                hud,
+                left_x,
+                content_y,
+                left_w,
+                content_h,
+                &world.hero.passive_pool,
+                &world.hero.equipped_passives,
+                ui.cursor,
+                sc,
+            );
+            None
+        }
+        (UiPanel::Skills, 2) => {
             draw_class_list(
                 hud,
                 left_x,
@@ -894,81 +1022,170 @@ pub fn draw_modal_panel(
             );
         }
     } else if ui.panel == UiPanel::Skills && ui.tab == 0 {
-        if let Some(sk) = world.hero.skills.get(ui.cursor) {
+        let sk_opt = world
+            .hero
+            .skill_pool
+            .get(ui.cursor)
+            .or_else(|| world.hero.skills.get(ui.skill_slot));
+        if let Some(sk) = sk_opt {
+            let active_rune = world.hero.skill_runes[ui.skill_slot.min(3)];
+            let (rcol, _, _, _, rel) = rune_modifier(active_rune, sk.color);
             hud.text(
                 right_x + 8.0 * scale,
                 iy,
-                sc * 0.96,
-                &sk.name,
-                rgba_u8(sk.color),
+                sc * 0.94,
+                &truncate_chars(&sk.name, 14),
+                rgba_u8(rcol),
             );
-            iy += 17.0 * scale;
+            iy += 16.0 * scale;
+            let live_mult =
+                world
+                    .hero
+                    .skill_damage_mult(sk, active_rune, sk.effect.base_dmg_mult());
             hud.text(
                 right_x + 8.0 * scale,
                 iy,
-                sc * 0.80,
-                &format!("{} · Power #{}", sk.effect.kind_label_zh(), sk.power_sno),
+                sc * 0.74,
+                &format!(
+                    "{} · Lv.{} · Power #{}",
+                    sk.effect.kind_label_zh(),
+                    sk.unlock_level,
+                    sk.power_sno
+                ),
                 [180, 174, 158, 255],
             );
-            iy += 14.0 * scale;
+            iy += 13.0 * scale;
             let cost_str = if sk.resource_per_sec > 0.0 {
-                format!(
-                    "消耗: {:.0} {}/秒",
-                    sk.resource_per_sec,
-                    world.hero.class.resource_name_zh()
-                )
+                format!("耗{:.0}/s", sk.resource_per_sec)
             } else if sk.resource_delta < 0.0 {
-                format!(
-                    "消耗: {:.0} {}",
-                    -sk.resource_delta,
-                    world.hero.class.resource_name_zh()
-                )
+                format!("耗{:.0}", -sk.resource_delta)
             } else if sk.resource_delta > 0.0 {
-                format!(
-                    "生成: +{:.0} {}",
-                    sk.resource_delta,
-                    world.hero.class.resource_name_zh()
-                )
+                format!("+{:.0}", sk.resource_delta)
             } else {
-                "无资源消耗".to_string()
+                "无消耗".to_string()
             };
             hud.text(
                 right_x + 8.0 * scale,
                 iy,
-                sc * 0.82,
-                &format!("{cost_str}  冷却:{:.1}s", sk.cooldown),
+                sc * 0.76,
+                &format!(
+                    "倍率:{:.0}% {} CD:{:.1}s",
+                    live_mult * 100.0,
+                    cost_str,
+                    sk.cooldown
+                ),
                 [242, 206, 98, 255],
             );
+            iy += 13.0 * scale;
+            if !sk.dmg_formula.is_empty() {
+                hud.text(
+                    right_x + 8.0 * scale,
+                    iy,
+                    sc * 0.64,
+                    &format!("公式: {}", truncate_chars(&sk.dmg_formula, 26)),
+                    [146, 204, 232, 235],
+                );
+                iy += 11.5 * scale;
+            }
+            draw_wrapped_text(
+                hud,
+                right_x + 8.0 * scale,
+                iy,
+                right_w - 16.0 * scale,
+                sc * 0.72,
+                &sk.desc,
+                [222, 216, 202, 255],
+            );
+            iy += 28.0 * scale;
+            hud.text(
+                right_x + 8.0 * scale,
+                iy,
+                sc * 0.74,
+                &format!("槽{}符文 (Y切): {rel}", ui.skill_slot + 1),
+                [248, 214, 126, 255],
+            );
+            iy += 13.0 * scale;
+            const LETTERS: [&str; 5] = ["A", "B", "C", "D", "E"];
+            for (ri, rname) in sk.rune_names.iter().enumerate() {
+                let is_act = active_rune as usize == ri + 1;
+                let (rc, _, _, _, rtag) = rune_modifier((ri + 1) as u8, sk.color);
+                let col = if is_act {
+                    [255, 244, 176, 255]
+                } else {
+                    rgba_u8(rc)
+                };
+                let rtag_short: String = rtag.chars().take(2).collect();
+                hud.text(
+                    right_x + 10.0 * scale,
+                    iy,
+                    sc * 0.68,
+                    &format!(
+                        "{}[{}] {} ({})",
+                        if is_act { "★" } else { " " },
+                        LETTERS[ri],
+                        truncate_chars(rname, 10),
+                        rtag_short
+                    ),
+                    col,
+                );
+                iy += 11.5 * scale;
+            }
+        }
+    } else if ui.panel == UiPanel::Skills && ui.tab == 1 {
+        hud.text(
+            right_x + 8.0 * scale,
+            iy,
+            sc * 0.80,
+            &format!("已启用被动: {}/4", world.hero.equipped_passives.len()),
+            [142, 224, 168, 255],
+        );
+        iy += 16.0 * scale;
+        if let Some(p) = world.hero.passive_pool.get(ui.cursor) {
+            hud.text(
+                right_x + 8.0 * scale,
+                iy,
+                sc * 0.94,
+                &p.name,
+                [248, 222, 138, 255],
+            );
             iy += 16.0 * scale;
+            hud.text(
+                right_x + 8.0 * scale,
+                iy,
+                sc * 0.76,
+                &format!("Lv.{} · Power #{}", p.unlock_level, p.power_sno),
+                [180, 174, 158, 255],
+            );
+            iy += 15.0 * scale;
             draw_wrapped_text(
                 hud,
                 right_x + 8.0 * scale,
                 iy,
                 right_w - 16.0 * scale,
                 sc * 0.80,
-                sk.desc,
-                [226, 220, 206, 255],
+                p.desc_zh(),
+                [226, 222, 208, 255],
             );
-            iy += 42.0 * scale;
-            let (pname, pdesc) = world.hero.class.passive_zh();
-            hud.text(
-                right_x + 8.0 * scale,
-                iy,
-                sc * 0.82,
-                &format!("被动 · {pname}"),
-                [142, 220, 168, 255],
-            );
-            draw_wrapped_text(
-                hud,
-                right_x + 8.0 * scale,
-                iy + 15.0 * scale,
-                right_w - 16.0 * scale,
-                sc * 0.76,
-                pdesc,
-                [190, 192, 182, 255],
-            );
+            iy += 36.0 * scale;
         }
-    } else if ui.panel == UiPanel::Skills && ui.tab == 1 {
+        let (pname, pdesc) = world.hero.class.passive_zh();
+        hud.text(
+            right_x + 8.0 * scale,
+            iy,
+            sc * 0.78,
+            &format!("职业固有 · {pname}"),
+            [156, 206, 236, 255],
+        );
+        draw_wrapped_text(
+            hud,
+            right_x + 8.0 * scale,
+            iy + 14.0 * scale,
+            right_w - 16.0 * scale,
+            sc * 0.72,
+            pdesc,
+            [196, 194, 184, 255],
+        );
+    } else if ui.panel == UiPanel::Skills && ui.tab == 2 {
         let cls = HeroClass::from_index(ui.cursor);
         let (pname, pdesc) = cls.passive_zh();
         hud.text(
@@ -1096,7 +1313,7 @@ pub fn draw_modal_panel(
         UiPanel::Inventory => "方向:选 A:装卸 L1:子栏 R1:切面板 Y:拆白蓝 B:关",
         UiPanel::Blacksmith => "方向:选 A:分解/锻造 L1:子栏 Y:拆白蓝 B:关",
         UiPanel::Merchant => "方向:选 A:买卖 L1:子栏 B:关",
-        UiPanel::Skills => "方向:选 A:换职 L1:子栏 R1:切面板 B:关",
+        UiPanel::Skills => "上下:选 左右:槽 A:装/启 Y:符文 L1:子栏 R1:切面板 B:关",
         UiPanel::Quests => "方向:选 L1:任务/典籍 R1:切面板 Start:存档 B:关",
         UiPanel::Dialogue | UiPanel::Title | UiPanel::WorldMap | UiPanel::None => "",
     };
@@ -1369,7 +1586,7 @@ fn draw_title_overlay(
         title,
         [248, 206, 112, 255],
     );
-    let sub = "纯 Rust 净室等距 ARPG 引擎 · 第一幕 4 区域 · 7 职业 · 骷髅王战役";
+    let sub = "纯 Rust 净室等距 ARPG 引擎 · 第一幕 8 区域 · 7 职业 · 随机地城与首领战";
     let sw_t = hud.measure_text(sub, scale * 0.68);
     hud.text(
         (sw - sw_t) * 0.5,
@@ -1831,21 +2048,90 @@ fn draw_lore_list(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_skill_list(
     hud: &mut HudRenderer,
     x: f32,
     y: f32,
     w: f32,
-    skills: &[SkillSpec; 4],
+    h: f32,
+    world: &CombatWorld,
     cursor: usize,
+    active_slot: usize,
     sc: f32,
 ) {
-    let binds = ["A/J", "X/K", "B/Spc", "R1/U"];
+    let binds = ["A", "X", "B", "R1"];
+    const RUNE_CH: [&str; 6] = ["", "·A", "·B", "·C", "·D", "·E"];
     let unit = sc / 0.72;
-    let rh = 38.0 * unit;
-    for (i, sk) in skills.iter().enumerate() {
-        let ry = y + i as f32 * (rh + 6.0);
-        let sel = i == cursor;
+    let slot_h = 30.0 * unit;
+    let gap = 4.0 * unit;
+    let slot_w = (w - gap * 3.0) / 4.0;
+    for i in 0..4 {
+        let sx = x + i as f32 * (slot_w + gap);
+        let sk = &world.hero.skills[i];
+        let rune = world.hero.skill_runes[i].min(5) as usize;
+        let sel = i == active_slot;
+        let col = rgba_u8(world.hero.skill_color(i));
+        hud.rect(
+            sx,
+            y,
+            slot_w,
+            slot_h,
+            if sel {
+                [66, 48, 22, 240]
+            } else {
+                [24, 20, 17, 220]
+            },
+        );
+        hud.rect_outline(
+            sx,
+            y,
+            slot_w,
+            slot_h,
+            if sel { 2.0 } else { 1.0 },
+            if sel { [255, 232, 138, 255] } else { col },
+        );
+        hud.text(
+            sx + 3.0,
+            y + 3.0,
+            sc * 0.62,
+            &format!("槽{}[{}]{}", i + 1, binds[i], RUNE_CH[rune]),
+            if sel {
+                [255, 236, 152, 255]
+            } else {
+                [188, 180, 162, 255]
+            },
+        );
+        hud.text(
+            sx + 3.0,
+            y + 15.0 * unit,
+            sc * 0.66,
+            &truncate_chars(&sk.short_name, 4),
+            col,
+        );
+    }
+
+    let list_y = y + slot_h + 6.0 * unit;
+    let footer_h = 12.0 * unit;
+    let list_h = (h - slot_h - 6.0 * unit - footer_h).max(40.0);
+    let rh = 20.0 * unit;
+    let row_step = rh + 2.5 * unit;
+    let visible = (list_h / row_step).floor().max(1.0) as usize;
+    let total = world.hero.skill_pool.len();
+    let start = if cursor >= visible {
+        (cursor + 1 - visible).min(total.saturating_sub(visible))
+    } else {
+        0
+    };
+    for (vi, idx) in (start..(start + visible).min(total)).enumerate() {
+        let sk = &world.hero.skill_pool[idx];
+        let ry = list_y + vi as f32 * row_step;
+        let sel = idx == cursor;
+        let eq_slot = world
+            .hero
+            .skills
+            .iter()
+            .position(|s| s.power_sno == sk.power_sno);
         let col = rgba_u8(sk.color);
         hud.rect(
             x,
@@ -1855,7 +2141,7 @@ fn draw_skill_list(
             if sel {
                 [54, 38, 22, 235]
             } else {
-                [20, 17, 15, 210]
+                [19, 16, 14, 205]
             },
         );
         hud.rect_outline(
@@ -1863,23 +2149,141 @@ fn draw_skill_list(
             ry,
             w,
             rh,
-            if sel { 1.8 } else { 1.0 },
-            if sel { [255, 236, 158, 255] } else { col },
+            if sel { 1.6 } else { 0.8 },
+            if sel {
+                [255, 236, 158, 255]
+            } else if eq_slot.is_some() {
+                [148, 128, 76, 220]
+            } else {
+                [58, 48, 36, 180]
+            },
         );
         hud.text(
-            x + 8.0,
-            ry + 5.0,
-            sc * 0.88,
-            &format!("[{}] {}", binds[i], sk.name),
+            x + 5.0,
+            ry + 4.0 * unit,
+            sc * 0.64,
+            &format!("L{:>2}", sk.unlock_level),
+            [162, 156, 142, 235],
+        );
+        hud.text(
+            x + 29.0 * unit,
+            ry + 3.5 * unit,
+            sc * 0.74,
+            &truncate_chars(&sk.name, 9),
             col,
         );
+        let tag = if let Some(si) = eq_slot {
+            format!("[槽{}]", si + 1)
+        } else {
+            sk.effect.kind_label_zh().chars().take(2).collect()
+        };
+        let tw = hud.measure_text(&tag, sc * 0.64);
         hud.text(
-            x + 8.0,
-            ry + 21.0 * unit,
-            sc * 0.72,
-            sk.effect.kind_label_zh(),
-            [186, 180, 166, 255],
+            x + w - tw - 5.0,
+            ry + 4.0 * unit,
+            sc * 0.64,
+            &tag,
+            if eq_slot.is_some() {
+                [248, 218, 118, 255]
+            } else {
+                [150, 146, 136, 220]
+            },
         );
+    }
+    if total > visible {
+        let info = format!("{}/{}", cursor + 1, total);
+        let iw = hud.measure_text(&info, sc * 0.60);
+        hud.text(
+            x + w - iw - 2.0,
+            list_y + list_h + 1.0 * unit,
+            sc * 0.60,
+            &info,
+            [176, 168, 148, 220],
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_passive_list(
+    hud: &mut HudRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pool: &[PassiveSpec],
+    equipped: &[i32],
+    cursor: usize,
+    sc: f32,
+) {
+    let unit = sc / 0.72;
+    let rh = 22.0 * unit;
+    let row_step = rh + 3.0 * unit;
+    let visible = (h / row_step).floor().max(1.0) as usize;
+    let total = pool.len();
+    let start = if cursor >= visible {
+        (cursor + 1 - visible).min(total.saturating_sub(visible))
+    } else {
+        0
+    };
+    for (vi, idx) in (start..(start + visible).min(total)).enumerate() {
+        let p = &pool[idx];
+        let ry = y + vi as f32 * row_step;
+        let sel = idx == cursor;
+        let on = equipped.contains(&p.power_sno);
+        hud.rect(
+            x,
+            ry,
+            w,
+            rh,
+            if sel {
+                [46, 48, 28, 235]
+            } else {
+                [19, 16, 14, 205]
+            },
+        );
+        hud.rect_outline(
+            x,
+            ry,
+            w,
+            rh,
+            if sel { 1.6 } else { 0.8 },
+            if sel {
+                [255, 236, 158, 255]
+            } else if on {
+                [122, 212, 152, 230]
+            } else {
+                [58, 48, 36, 180]
+            },
+        );
+        hud.text(
+            x + 6.0,
+            ry + 4.5 * unit,
+            sc * 0.66,
+            &format!("L{:>2}", p.unlock_level),
+            [162, 156, 142, 235],
+        );
+        hud.text(
+            x + 30.0 * unit,
+            ry + 4.0 * unit,
+            sc * 0.76,
+            &truncate_chars(&p.name, 10),
+            if on {
+                [152, 232, 176, 255]
+            } else {
+                [220, 214, 198, 255]
+            },
+        );
+        if on {
+            let tag = "[已启]";
+            let tw = hud.measure_text(tag, sc * 0.66);
+            hud.text(
+                x + w - tw - 6.0,
+                ry + 4.5 * unit,
+                sc * 0.66,
+                tag,
+                [142, 234, 168, 255],
+            );
+        }
     }
 }
 

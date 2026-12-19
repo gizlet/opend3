@@ -28,7 +28,7 @@ use crate::archive::{
 use crate::audio::{collect_core_audio, write_audio_pack, AudioPack};
 use crate::catalog::{
     collect_game_catalog, portal_kind, snap_to_area_walkable, CatalogPack, PackedDrlgPoolTile,
-    PackedPortal, PackedShake, PackedWorldNode,
+    PackedMonsterMeta, PackedPortal, PackedShake, PackedWorldNode,
 };
 use crate::floor::bake_five_layer_floor;
 use crate::gzla::{write_split_gzla_stages, GzlaShardReport};
@@ -447,6 +447,7 @@ pub fn build_pack<P: AsRef<Path>>(
 
     let monster_names = resolve_monster_names(&arc);
     let mut monsters = Vec::new();
+    let mut monster_meta = Vec::new();
     for def in MONSTER_DEFS {
         let Some(actor_sno) = arc.find_sno(SnoGroup::Actor as i32, def.actor_name) else {
             continue;
@@ -491,7 +492,11 @@ pub fn build_pack<P: AsRef<Path>>(
                     let dmg = (lv1_dmg * 5.2 * m.damage_scalar).clamp(8.0, 32.0);
                     let xp = ((def.xp as f32) * m.xp_scalar.clamp(0.5, 2.5)).round() as u32;
                     let aggro = m.aggro_radius.clamp(42.0, 75.0);
-                    let atk = (m.attack_range + 2.8).clamp(6.8, 12.0);
+                    let atk = if matches!(def.behavior, 1 | 2 | 5) {
+                        m.attack_range.max(def.attack_range).clamp(24.0, 38.0)
+                    } else {
+                        (m.attack_range + 2.8).clamp(6.8, 12.0)
+                    };
                     (hp, dmg, xp, aggro, atk)
                 })
                 .unwrap_or((
@@ -524,7 +529,14 @@ pub fn build_pack<P: AsRef<Path>>(
             attack_range,
             xp,
         });
+        monster_meta.push(PackedMonsterMeta {
+            id: def.id.to_string(),
+            behavior: def.behavior,
+            is_skeleton: def.is_skeleton,
+            area_mask: def.area_mask,
+        });
     }
+    cat_summary.catalog.set_monster_meta(&monster_meta);
 
     if opts.mode == PackMode::Full {
         let mut extra = 0usize;

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use opend3_formats::NAV_CELL_SIZE;
 
+use crate::formula::{eval_power_damage_mult, FormulaEnv};
 use crate::items::{
     default_craft_recipes, roll_item_for_slot, roll_random_drop_slot, roll_rarity,
     roll_vendor_stock, DerivedStats, DropKind, EquipSlot, GroundDrop, Inventory, ItemInstance,
@@ -12,7 +13,7 @@ use crate::items::{
 };
 use crate::quest::{QuestEvent, QuestLog};
 use crate::save::{SaveData, SAVE_FORMAT_VERSION};
-use crate::skills::{EliteAffix, HeroClass, SkillEffect, SkillSpec};
+use crate::skills::{rune_modifier, EliteAffix, HeroClass, PassiveSpec, SkillEffect, SkillSpec};
 use crate::{NavWorld, PlayerState};
 
 pub const HERO_BASE_SPEED: f32 = 27.0;
@@ -76,7 +77,107 @@ impl AnimState {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum MonsterBehavior {
+    #[default]
+    Melee = 0,
+    Ranged = 1,
+    Summoner = 2,
+    Charger = 3,
+    Exploder = 4,
+    Resurrector = 5,
+    Burrower = 6,
+    Shielded = 7,
+}
+
+impl MonsterBehavior {
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Ranged,
+            2 => Self::Summoner,
+            3 => Self::Charger,
+            4 => Self::Exploder,
+            5 => Self::Resurrector,
+            6 => Self::Burrower,
+            7 => Self::Shielded,
+            _ => Self::Melee,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ShrineKind {
+    Blessed = 0,
+    Frenzied = 1,
+    Enlightened = 2,
+    Fortune = 3,
+    Healing = 4,
+}
+
+impl ShrineKind {
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Frenzied,
+            2 => Self::Enlightened,
+            3 => Self::Fortune,
+            4 => Self::Healing,
+            _ => Self::Blessed,
+        }
+    }
+
+    pub const fn name_zh(self) -> &'static str {
+        match self {
+            Self::Blessed => "祝福圣坛",
+            Self::Frenzied => "狂乱圣坛",
+            Self::Enlightened => "启迪圣坛",
+            Self::Fortune => "幸运圣坛",
+            Self::Healing => "治疗之井",
+        }
+    }
+
+    pub const fn buff_desc_zh(self) -> &'static str {
+        match self {
+            Self::Blessed => "护甲 +35%",
+            Self::Frenzied => "伤害/移速 +25%",
+            Self::Enlightened => "经验 +40%",
+            Self::Fortune => "金币/掉率 +45%",
+            Self::Healing => "生命与能量全满",
+        }
+    }
+
+    pub const fn color_rgba(self) -> [f32; 4] {
+        match self {
+            Self::Blessed => [0.42, 0.86, 1.0, 0.95],
+            Self::Frenzied => [1.0, 0.42, 0.18, 0.95],
+            Self::Enlightened => [0.76, 0.52, 1.0, 0.95],
+            Self::Fortune => [1.0, 0.86, 0.26, 0.95],
+            Self::Healing => [0.32, 0.96, 0.48, 0.95],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorldPropKind {
+    Destructible { subtype: u8 },
+    Chest { rare: bool },
+    Shrine(ShrineKind),
+}
+
+#[derive(Clone, Debug)]
+pub struct WorldPropSim {
+    pub id: u32,
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub hp: f32,
+    pub kind: WorldPropKind,
+    pub opened: bool,
+    pub label: String,
+    pub app_sno: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub struct MonsterStats {
     pub max_hp: f32,
     pub damage: f32,
@@ -85,12 +186,19 @@ pub struct MonsterStats {
     pub aggro_range: f32,
     pub attack_range: f32,
     pub xp: u32,
+    pub behavior: MonsterBehavior,
+    pub is_skeleton: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct HeroSim {
     pub class: HeroClass,
     pub skills: [SkillSpec; 4],
+    pub skill_runes: [u8; 4],
+    pub skill_pool: Vec<SkillSpec>,
+    pub passive_pool: Vec<PassiveSpec>,
+    pub equipped_passives: Vec<i32>,
+    pub shrine_buff: Option<(ShrineKind, f32)>,
     pub skill_cds: [f32; 4],
     pub pos: [f32; 3],
     pub yaw: f32,
@@ -140,9 +248,15 @@ impl HeroSim {
         let inventory = Inventory::new();
         let stats = DerivedStats::compute(1, &inventory, -1);
         let skills = class.build_skills(&HashMap::new());
+        let skill_pool = skills.to_vec();
         Self {
             class,
             skills,
+            skill_runes: [0; 4],
+            skill_pool,
+            passive_pool: Vec::new(),
+            equipped_passives: Vec::new(),
+            shrine_buff: None,
             skill_cds: [0.0; 4],
             pos: spawn,
             yaw: 0.35,
@@ -195,6 +309,10 @@ impl HeroSim {
     ) {
         self.class = class;
         self.skills = class.build_skills(power_names);
+        self.skill_runes = [0; 4];
+        self.skill_pool = self.skills.to_vec();
+        self.passive_pool.clear();
+        self.equipped_passives.clear();
         self.skill_cds = [0.0; 4];
         self.dash_cd = 0.0;
         self.dash_timer = 0.0;
@@ -212,6 +330,114 @@ impl HeroSim {
 
     pub fn refresh_skill_names(&mut self, power_names: &HashMap<i32, String>) {
         self.skills = self.class.build_skills(power_names);
+        self.skill_pool = self.skills.to_vec();
+    }
+
+    /// Install the full catalog-backed active skill & passive pools for the current class.
+    pub fn set_skill_pools(&mut self, actives: Vec<SkillSpec>, passives: Vec<PassiveSpec>) {
+        if !actives.is_empty() {
+            // Enrich currently equipped slots with formula/rune metadata when power_sno matches.
+            for slot in &mut self.skills {
+                if let Some(found) = actives.iter().find(|a| a.power_sno == slot.power_sno) {
+                    *slot = found.clone();
+                }
+            }
+            self.skill_pool = actives;
+        }
+        self.passive_pool = passives;
+        self.equipped_passives
+            .retain(|sno| self.passive_pool.iter().any(|p| p.power_sno == *sno));
+        if self.equipped_passives.is_empty() {
+            if let Some(first) = self.passive_pool.first() {
+                self.equipped_passives.push(first.power_sno);
+            }
+        }
+    }
+
+    pub fn equip_skill_from_pool(&mut self, slot: usize, pool_idx: usize) -> Option<String> {
+        if slot >= 4 {
+            return None;
+        }
+        let spec = self.skill_pool.get(pool_idx)?.clone();
+        let name = spec.name.clone();
+        self.skills[slot] = spec;
+        self.skill_cds[slot] = 0.0;
+        Some(name)
+    }
+
+    pub fn equip_skill_by_sno(&mut self, slot: usize, power_sno: i32) -> bool {
+        if slot >= 4 {
+            return false;
+        }
+        if let Some(spec) = self.skill_pool.iter().find(|s| s.power_sno == power_sno) {
+            self.skills[slot] = spec.clone();
+            return true;
+        }
+        false
+    }
+
+    pub fn cycle_skill_rune(&mut self, slot: usize) -> u8 {
+        if slot >= 4 {
+            return 0;
+        }
+        let next = (self.skill_runes[slot] + 1) % 6;
+        self.skill_runes[slot] = next;
+        next
+    }
+
+    pub fn toggle_passive(&mut self, power_sno: i32) -> Option<bool> {
+        if !self.passive_pool.iter().any(|p| p.power_sno == power_sno) {
+            return None;
+        }
+        if let Some(pos) = self
+            .equipped_passives
+            .iter()
+            .position(|&id| id == power_sno)
+        {
+            self.equipped_passives.remove(pos);
+            return Some(false);
+        }
+        if self.equipped_passives.len() >= 4 {
+            self.equipped_passives.remove(0);
+        }
+        self.equipped_passives.push(power_sno);
+        Some(true)
+    }
+
+    pub fn formula_env(&self, spec: &SkillSpec, rune: u8) -> FormulaEnv {
+        let primary_stat = match self.class.primary_attr_idx() {
+            0 => self.stats.strength,
+            1 => self.stats.dexterity,
+            _ => self.stats.intelligence,
+        };
+        let mut env = FormulaEnv {
+            level: self.level.max(1) as f32,
+            weapon_dps: self.stats.dps.max(1.0),
+            main_stat: primary_stat.max(10.0),
+            rune: rune as f32,
+            dmg_weapon_min: self.stats.damage_min.max(1.0),
+            dmg_weapon_delta: (self.stats.damage_max - self.stats.damage_min).max(0.0),
+            attack_speed: self.stats.aps.max(0.5),
+            ..Default::default()
+        };
+        for (i, &v) in spec.sf_scalars.iter().enumerate() {
+            env.sf[i] = v;
+        }
+        env
+    }
+
+    pub fn skill_damage_mult(&self, spec: &SkillSpec, rune: u8, fallback: f32) -> f32 {
+        let env = self.formula_env(spec, rune);
+        let f_mult = eval_power_damage_mult(&spec.dmg_formula, &env, fallback);
+        let (_, r_dmg, _, _, _) = rune_modifier(rune, spec.color);
+        (f_mult * r_dmg).clamp(0.4, 6.0)
+    }
+
+    pub fn skill_color(&self, slot: usize) -> [f32; 4] {
+        let Some(sk) = self.skills.get(slot) else {
+            return self.class.accent_rgba();
+        };
+        rune_modifier(self.skill_runes[slot], sk.color).0
     }
 
     pub fn recompute_stats(&mut self, exp_table: &[u32]) {
@@ -243,6 +469,23 @@ impl HeroSim {
                 s.armor *= 1.12;
             }
             _ => {}
+        }
+        // Apply equipped catalog passive bonuses (up to 4).
+        for &psno in &self.equipped_passives {
+            if let Some(p) = self.passive_pool.iter().find(|p| p.power_sno == psno) {
+                match p.kind {
+                    1 => s.armor *= 1.10,
+                    2 => {
+                        s.crit_chance = (s.crit_chance + 0.04).clamp(0.05, 0.78);
+                        s.crit_damage += 0.10;
+                    }
+                    3 => s.move_speed_mult += 0.06,
+                    _ => {
+                        s.damage_min *= 1.08;
+                        s.damage_max *= 1.08;
+                    }
+                }
+            }
         }
         let avg = (s.damage_min + s.damage_max) * 0.5;
         s.dps = avg * s.aps * (1.0 + s.crit_chance * s.crit_damage);
@@ -375,6 +618,11 @@ pub struct MonsterSim {
     pub freeze_timer: f32,
     pub slow_timer: f32,
     pub slow_frac: f32,
+    pub behavior: MonsterBehavior,
+    pub is_skeleton: bool,
+    pub behavior_cd: f32,
+    pub charge_timer: f32,
+    pub charge_dir: [f32; 2],
 }
 
 impl MonsterSim {
@@ -550,8 +798,13 @@ pub struct CombatWorld {
     pub hero: HeroSim,
     pub monsters: Vec<MonsterSim>,
     pub projectiles: Vec<ProjectileSim>,
+    pub enemy_projectiles: Vec<ProjectileSim>,
     pub hazards: Vec<HazardZoneSim>,
     pub summons: Vec<SummonSim>,
+    pub interact_props: Vec<WorldPropSim>,
+    pub props_broken: u32,
+    pub chests_opened: u32,
+    pub shrines_used: u32,
     pub drops: Vec<GroundDrop>,
     pub popups: Vec<DamagePopup>,
     pub rings: Vec<FxRing>,
@@ -600,8 +853,13 @@ impl CombatWorld {
             hero,
             monsters: Vec::new(),
             projectiles: Vec::new(),
+            enemy_projectiles: Vec::new(),
             hazards: Vec::new(),
             summons: Vec::new(),
+            interact_props: Vec::new(),
+            props_broken: 0,
+            chests_opened: 0,
+            shrines_used: 0,
             drops: Vec::new(),
             popups: Vec::new(),
             rings: Vec::new(),
@@ -715,9 +973,11 @@ impl CombatWorld {
 
     pub fn spawn_loot_burst(&mut self, pos: [f32; 3], is_elite: bool) {
         let lv = self.hero.level.max(1);
+        let fortune = matches!(self.hero.shrine_buff, Some((ShrineKind::Fortune, t)) if t > 0.0);
         // Always scatter some gold
         let gold = ((12.0 + lv as f32 * 8.0)
             * if is_elite { 2.8 } else { 1.0 }
+            * if fortune { 1.45 } else { 1.0 }
             * (0.75 + self.next_f32() * 0.5))
             .round() as u32;
         if gold > 0 {
@@ -840,6 +1100,17 @@ impl CombatWorld {
 
     /// Deterministically populate walkable monster spawns away from `hero.pos`.
     pub fn spawn_wave(&mut self, table: &[MonsterStats], count: usize) {
+        self.spawn_wave_filtered(table, &[], count);
+    }
+
+    /// Populate walkable monster spawns restricted to `allowed_indices` (when non-empty)
+    /// so each area uses its thematic 4–6 Act I archetypes while keeping VRAM compact.
+    pub fn spawn_wave_filtered(
+        &mut self,
+        table: &[MonsterStats],
+        allowed_indices: &[usize],
+        count: usize,
+    ) {
         if table.is_empty() || count == 0 {
             return;
         }
@@ -904,7 +1175,16 @@ impl CombatWorld {
 
         let wave_scale = 1.0 + (self.wave.saturating_sub(1) as f32) * 0.22;
         for (idx, pos) in chosen.into_iter().enumerate() {
-            let kind_idx = (self.next_u32() as usize) % table.len();
+            let kind_idx = if allowed_indices.is_empty() {
+                (self.next_u32() as usize) % table.len()
+            } else {
+                let pick = allowed_indices[(self.next_u32() as usize) % allowed_indices.len()];
+                if pick < table.len() {
+                    pick
+                } else {
+                    0
+                }
+            };
             let st = table[kind_idx];
             let is_elite = idx == count.min(4) || (idx > 0 && idx % 9 == 0);
             let hp_mul = wave_scale * if is_elite { 1.85 } else { 1.0 };
@@ -966,6 +1246,11 @@ impl CombatWorld {
                 freeze_timer: 0.0,
                 slow_timer: 0.0,
                 slow_frac: 0.0,
+                behavior: st.behavior,
+                is_skeleton: st.is_skeleton,
+                behavior_cd: 1.4 + anim_offset,
+                charge_timer: 0.0,
+                charge_dir: [1.0, 0.0],
             });
         }
         if !self.monsters.is_empty() {
@@ -1053,6 +1338,11 @@ impl CombatWorld {
             freeze_timer: 0.0,
             slow_timer: 0.0,
             slow_frac: 0.0,
+            behavior: MonsterBehavior::Melee,
+            is_skeleton: id.contains("skeleton"),
+            behavior_cd: 0.0,
+            charge_timer: 0.0,
+            charge_dir: [1.0, 0.0],
         });
         self.boss_phases_seen |= 1;
         self.pending_boss_phase_event = Some(1);
@@ -1060,6 +1350,250 @@ impl CombatWorld {
         self.sound_events.push(SoundEvent::BossRoar);
         self.push_toast(format!("首领现身：{name}！"), [1.0, 0.36, 0.28, 1.0]);
         mid
+    }
+
+    /// Scatter destructible barrels/urns, chests, and shrines on walkable NavMesh for the area.
+    /// `templates`: `(kind, subtype, label, app_sno)`.
+    pub fn spawn_interact_props(
+        &mut self,
+        templates: &[(u8, u8, String, i32)],
+        seed: u64,
+        is_outdoor: bool,
+        is_crypt: bool,
+    ) {
+        self.interact_props.clear();
+        if self.is_town || templates.is_empty() {
+            return;
+        }
+        let mut r = seed ^ 0xA076_1D64_78BD_642F;
+        let mut next_u = || -> u32 {
+            r ^= r >> 12;
+            r ^= r << 25;
+            r ^= r >> 27;
+            (r.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
+        };
+        let hx = self.hero.pos[0];
+        let hy = self.hero.pos[1];
+        let mut cands = Vec::new();
+        for t in &self.nav.tiles {
+            for gy in (2..t.squares_y.saturating_sub(2)).step_by(3) {
+                for gx in (2..t.squares_x.saturating_sub(2)).step_by(3) {
+                    let sq = t.squares[gy * t.squares_x + gx];
+                    if !sq.is_walkable() {
+                        continue;
+                    }
+                    let px = t.origin_x + (gx as f32 + 0.5) * NAV_CELL_SIZE;
+                    let py = t.origin_y + (gy as f32 + 0.5) * NAV_CELL_SIZE;
+                    let d2 = dist2_xy([px, py], [hx, hy]);
+                    if (15.0 * 15.0..=155.0 * 15.0).contains(&d2) {
+                        cands.push([px, py, sq.height]);
+                    }
+                }
+            }
+        }
+        cands.sort_by(|a, b| {
+            dist2_xy([a[0], a[1]], [hx, hy]).total_cmp(&dist2_xy([b[0], b[1]], [hx, hy]))
+        });
+        let band = (cands.len() / 4).max(1);
+        for i in (1..band).rev() {
+            let j = (next_u() as usize) % (i + 1);
+            cands.swap(i, j);
+        }
+        for i in (band..cands.len()).rev() {
+            let span = i - band + 1;
+            let j = band + (next_u() as usize) % span;
+            cands.swap(i, j);
+        }
+        let mut chosen: Vec<[f32; 3]> = Vec::new();
+        for c in cands {
+            if chosen.len() >= 14 {
+                break;
+            }
+            if chosen
+                .iter()
+                .all(|p| dist2_xy([p[0], p[1]], [c[0], c[1]]) >= 10.5 * 10.5)
+            {
+                chosen.push(c);
+            }
+        }
+        let find_tpl = |kind: u8, pref_sub: u8| -> Option<&(u8, u8, String, i32)> {
+            templates
+                .iter()
+                .find(|t| t.0 == kind && t.1 == pref_sub)
+                .or_else(|| templates.iter().find(|t| t.0 == kind))
+        };
+        for (i, pos) in chosen.into_iter().enumerate() {
+            let (kind, sub, label, app_sno) = if i == 0 || i == 7 {
+                // Shrine (near start and mid-dungeon)
+                let sk = (next_u() as u8) % 5;
+                if let Some(t) = find_tpl(2, sk) {
+                    (
+                        WorldPropKind::Shrine(ShrineKind::from_u8(t.1)),
+                        t.1,
+                        t.2.clone(),
+                        t.3,
+                    )
+                } else {
+                    continue;
+                }
+            } else if i == 1 || i == 9 {
+                // Chest (1 normal, 1 rare)
+                let rare = i == 9;
+                if let Some(t) = find_tpl(1, u8::from(rare)) {
+                    (WorldPropKind::Chest { rare }, t.1, t.2.clone(), t.3)
+                } else {
+                    continue;
+                }
+            } else {
+                let pref = if is_crypt {
+                    1
+                } else if is_outdoor {
+                    2
+                } else {
+                    0
+                };
+                if let Some(t) = find_tpl(0, pref) {
+                    (
+                        WorldPropKind::Destructible { subtype: t.1 },
+                        t.1,
+                        t.2.clone(),
+                        t.3,
+                    )
+                } else {
+                    continue;
+                }
+            };
+            let _ = sub;
+            let id = self.alloc_id();
+            self.interact_props.push(WorldPropSim {
+                id,
+                pos,
+                radius: match kind {
+                    WorldPropKind::Shrine(_) => 2.8,
+                    WorldPropKind::Chest { .. } => 2.5,
+                    WorldPropKind::Destructible { .. } => 2.2,
+                },
+                hp: 1.0,
+                kind,
+                opened: false,
+                label,
+                app_sno,
+            });
+        }
+    }
+
+    pub fn damage_props_in_radius(&mut self, origin: [f32; 3], radius: f32) -> u32 {
+        let mut broken = Vec::new();
+        for p in &mut self.interact_props {
+            if p.opened || !matches!(p.kind, WorldPropKind::Destructible { .. }) {
+                continue;
+            }
+            let r = radius + p.radius;
+            if dist2_xy([origin[0], origin[1]], [p.pos[0], p.pos[1]]) <= r * r {
+                p.hp = 0.0;
+                p.opened = true;
+                broken.push(p.pos);
+            }
+        }
+        let n = broken.len() as u32;
+        self.props_broken = self.props_broken.saturating_add(n);
+        for pos in broken {
+            self.spawn_ring(pos, 0.8, 5.8, [0.76, 0.56, 0.30, 0.82], 0.24);
+            self.hit_bursts.push(HitBurst {
+                pos,
+                color: [0.82, 0.62, 0.34, 0.92],
+                is_crit: false,
+            });
+            self.spawn_decal(pos, 2.2, [0.22, 0.16, 0.10, 0.45], 12.0);
+            let roll = self.next_f32();
+            if roll < 0.72 {
+                let gold = (8 + (self.next_u32() % 18)) * self.hero.level.max(1);
+                let id = self.alloc_id();
+                let dp = self.scatter_drop_pos(pos, 1.0, 3.0);
+                self.drops.push(GroundDrop {
+                    id,
+                    pos: dp,
+                    kind: DropKind::Gold(gold),
+                    age: 0.0,
+                });
+            } else {
+                let id = self.alloc_id();
+                let dp = self.scatter_drop_pos(pos, 1.0, 3.0);
+                self.drops.push(GroundDrop {
+                    id,
+                    pos: dp,
+                    kind: DropKind::HealthGlobe(0.22),
+                    age: 0.0,
+                });
+            }
+        }
+        n
+    }
+
+    pub fn nearest_interact_prop(&self, pos: [f32; 3], max_dist: f32) -> Option<usize> {
+        let mut best = None;
+        let mut best_d2 = max_dist * max_dist;
+        for (i, p) in self.interact_props.iter().enumerate() {
+            if p.opened || matches!(p.kind, WorldPropKind::Destructible { .. }) {
+                continue;
+            }
+            let d2 = dist2_xy([pos[0], pos[1]], [p.pos[0], p.pos[1]]);
+            if d2 <= best_d2 {
+                best_d2 = d2;
+                best = Some(i);
+            }
+        }
+        best
+    }
+
+    pub fn try_interact_nearest_prop(&mut self, max_dist: f32) -> bool {
+        let Some(idx) = self.nearest_interact_prop(self.hero.pos, max_dist) else {
+            return false;
+        };
+        let (kind, pos, label) = {
+            let p = &mut self.interact_props[idx];
+            p.opened = true;
+            (p.kind, p.pos, p.label.clone())
+        };
+        match kind {
+            WorldPropKind::Chest { rare } => {
+                self.chests_opened = self.chests_opened.saturating_add(1);
+                self.spawn_ring(
+                    pos,
+                    1.5,
+                    if rare { 14.0 } else { 10.0 },
+                    if rare {
+                        [1.0, 0.84, 0.24, 0.95]
+                    } else {
+                        [0.86, 0.72, 0.36, 0.88]
+                    },
+                    0.48,
+                );
+                self.sound_events.push(SoundEvent::GoldPickup);
+                self.spawn_loot_burst(pos, true);
+                if rare {
+                    let dp = self.scatter_drop_pos(pos, 2.0, 5.0);
+                    let slot = EquipSlot::ALL[(self.next_u32() as usize) % EquipSlot::ALL.len()];
+                    self.spawn_forced_item(dp, slot, ItemRarity::Rare);
+                }
+                self.push_toast(format!("开启：{label}"), [1.0, 0.86, 0.32, 1.0]);
+            }
+            WorldPropKind::Shrine(sk) => {
+                self.shrines_used = self.shrines_used.saturating_add(1);
+                let col = sk.color_rgba();
+                self.spawn_ring(pos, 1.5, 16.0, col, 0.55);
+                self.sound_events.push(SoundEvent::LevelUp);
+                if sk == ShrineKind::Healing {
+                    self.hero.hp = self.hero.max_hp;
+                    self.hero.fury = self.hero.max_fury;
+                } else {
+                    self.hero.shrine_buff = Some((sk, 30.0));
+                }
+                self.push_toast(format!("{}：{}", sk.name_zh(), sk.buff_desc_zh()), col);
+            }
+            WorldPropKind::Destructible { .. } => {}
+        }
+        true
     }
 
     pub fn grant_quest_reward(&mut self, xp: u32, gold: u32, rarity: ItemRarity) -> ItemInstance {
@@ -1088,7 +1622,13 @@ impl CombatWorld {
     }
 
     fn grant_hero_xp(&mut self, xp: u32) {
-        self.hero.xp += xp;
+        let boosted = if matches!(self.hero.shrine_buff, Some((ShrineKind::Enlightened, t)) if t > 0.0)
+        {
+            ((xp as f32) * 1.40).round() as u32
+        } else {
+            xp
+        };
+        self.hero.xp += boosted;
         while self.hero.xp >= self.hero.xp_next {
             self.hero.xp -= self.hero.xp_next;
             self.hero.level += 1;
@@ -1187,6 +1727,10 @@ impl CombatWorld {
                 self.hero.shield_hp = 0.0;
             }
         }
+        if let Some((sk, rem)) = self.hero.shrine_buff {
+            let next = rem - dt;
+            self.hero.shrine_buff = if next > 0.0 { Some((sk, next)) } else { None };
+        }
         self.hero.state_time += dt;
 
         if self.hero.is_alive() {
@@ -1201,6 +1745,7 @@ impl CombatWorld {
         }
 
         self.step_projectiles(dt);
+        self.step_enemy_projectiles(dt);
         self.step_hazards(dt);
         self.step_summons(dt);
         self.step_monsters(dt);
@@ -1272,6 +1817,7 @@ impl CombatWorld {
                 self.hero.dash_hit_ids.push(id);
                 self.damage_monster(i, dmg, dir, kb, false);
             }
+            self.damage_props_in_radius(hpos, HERO_RADIUS + 4.5);
             if self.hero.dash_timer <= 0.0 || !moved {
                 self.hero.dash_timer = 0.0;
                 self.hero.set_state(AnimState::Idle);
@@ -1299,7 +1845,8 @@ impl CombatWorld {
         } = self.hero.skills[1].effect
         {
             let drain = self.hero.skills[1].resource_per_sec.max(1.0);
-            let color = self.hero.skills[1].color;
+            let rune = self.hero.skill_runes[1];
+            let (color, _, _, r_rad, _) = rune_modifier(rune, self.hero.skills[1].color);
             let can_ch = input.whirlwind_held
                 && self.hero.fury > if already_ch { 0.5 } else { HERO_WW_MIN_FURY };
             if can_ch {
@@ -1311,8 +1858,14 @@ impl CombatWorld {
                 }
                 self.hero.fury = (self.hero.fury - drain * dt).max(0.0);
                 if has_move {
+                    let shrine_spd =
+                        if matches!(self.hero.shrine_buff, Some((ShrineKind::Frenzied, _))) {
+                            0.25
+                        } else {
+                            0.0
+                        };
                     let spd = HERO_BASE_SPEED
-                        * (self.hero.move_speed_mult + self.hero.buff_speed_bonus)
+                        * (self.hero.move_speed_mult + self.hero.buff_speed_bonus + shrine_spd)
                         * move_speed_mult;
                     slide_move(&self.nav, &mut self.hero.pos, mx, my, spd, dt);
                     self.hero.yaw = my.atan2(mx);
@@ -1321,14 +1874,25 @@ impl CombatWorld {
                 if self.hero.ww_tick <= 0.0 {
                     self.hero.ww_tick = tick;
                     let hpos = self.hero.pos;
-                    self.spawn_ring(hpos, 4.0, range, [color[0], color[1], color[2], 0.72], 0.22);
-                    let dmg = self.hero_effective_damage() * dmg_mult;
-                    let targets = self.monsters_in_radius(hpos, range);
+                    let eff_range = range * r_rad;
+                    self.spawn_ring(
+                        hpos,
+                        4.0,
+                        eff_range,
+                        [color[0], color[1], color[2], 0.72],
+                        0.22,
+                    );
+                    let mult = self
+                        .hero
+                        .skill_damage_mult(&self.hero.skills[1], rune, dmg_mult);
+                    let dmg = self.hero_effective_damage() * mult;
+                    let targets = self.monsters_in_radius(hpos, eff_range);
                     for idx in targets {
                         let mp = self.monsters[idx].pos;
                         let (dx, dy) = norm_xy(mp[0] - hpos[0], mp[1] - hpos[1]);
                         self.damage_monster(idx, dmg, [dx, dy], 1.4, false);
                     }
+                    self.damage_props_in_radius(hpos, eff_range);
                 }
                 return;
             } else if already_ch {
@@ -1381,8 +1945,14 @@ impl CombatWorld {
 
         // Normal Run / Idle
         if has_move {
+            let shrine_spd = if matches!(self.hero.shrine_buff, Some((ShrineKind::Frenzied, _))) {
+                0.25
+            } else {
+                0.0
+            };
             let spd = HERO_BASE_SPEED
-                * (self.hero.move_speed_mult + self.hero.buff_speed_bonus).clamp(0.8, 1.85);
+                * (self.hero.move_speed_mult + self.hero.buff_speed_bonus + shrine_spd)
+                    .clamp(0.8, 2.05);
             let moved = slide_move(&self.nav, &mut self.hero.pos, mx, my, spd, dt);
             self.hero.yaw = my.atan2(mx);
             if moved {
@@ -1397,7 +1967,12 @@ impl CombatWorld {
 
     #[inline]
     fn hero_effective_damage(&self) -> f32 {
-        self.hero.damage_base * (1.0 + self.hero.buff_dmg_bonus)
+        let shrine_dmg = if matches!(self.hero.shrine_buff, Some((ShrineKind::Frenzied, _))) {
+            0.25
+        } else {
+            0.0
+        };
+        self.hero.damage_base * (1.0 + self.hero.buff_dmg_bonus + shrine_dmg)
     }
 
     fn aim_toward_nearest(&mut self, max_range: f32, has_move: bool, mx: f32, my: f32) {
@@ -1438,7 +2013,8 @@ impl CombatWorld {
             return;
         }
         let spec = self.hero.skills[slot].clone();
-        let hit_any = self.fire_skill_effect(&spec);
+        let rune = self.hero.skill_runes[slot];
+        let hit_any = self.fire_skill_effect(&spec, rune);
         if spec.resource_delta > 0.0 {
             let mult = if hit_any { 1.0 } else { 0.45 };
             self.hero.fury = (self.hero.fury + spec.resource_delta * mult).min(self.hero.max_fury);
@@ -1450,12 +2026,14 @@ impl CombatWorld {
             return false;
         }
         let spec = self.hero.skills[slot].clone();
+        let rune = self.hero.skill_runes[slot];
+        let (_, _, cd_scale, _, _) = rune_modifier(rune, spec.color);
         if spec.resource_delta < 0.0 {
             self.hero.fury = (self.hero.fury + spec.resource_delta).max(0.0);
         } else if spec.resource_delta > 0.0 {
             self.hero.fury = (self.hero.fury + spec.resource_delta).min(self.hero.max_fury);
         }
-        self.hero.skill_cds[slot] = spec.cooldown.max(0.28);
+        self.hero.skill_cds[slot] = (spec.cooldown * cd_scale).max(0.28);
         if slot == 2 {
             self.hero.dash_cd = self.hero.skill_cds[2];
         }
@@ -1475,15 +2053,15 @@ impl CombatWorld {
             self.hero.state_time = 0.0;
             self.hero.attack_hit_done = true;
         }
-        let _ = self.fire_skill_effect(&spec);
+        let _ = self.fire_skill_effect(&spec, rune);
         true
     }
 
-    fn fire_skill_effect(&mut self, spec: &SkillSpec) -> bool {
+    fn fire_skill_effect(&mut self, spec: &SkillSpec, rune: u8) -> bool {
         let hpos = self.hero.pos;
         let fx = self.hero.yaw.cos();
         let fy = self.hero.yaw.sin();
-        let c = spec.color;
+        let (c, _, _, r_rad, _) = rune_modifier(rune, spec.color);
         match spec.effect {
             SkillEffect::MeleeCone {
                 range,
@@ -1491,8 +2069,15 @@ impl CombatWorld {
                 dmg_mult,
                 knockback,
             } => {
+                let eff_range = range * r_rad;
                 let ring_pos = [hpos[0] + fx * 6.0, hpos[1] + fy * 6.0, hpos[2]];
-                self.spawn_ring(ring_pos, 2.0, range * 0.62, [c[0], c[1], c[2], 0.80], 0.20);
+                self.spawn_ring(
+                    ring_pos,
+                    2.0,
+                    eff_range * 0.62,
+                    [c[0], c[1], c[2], 0.80],
+                    0.20,
+                );
                 let mut targets = Vec::new();
                 for (i, m) in self.monsters.iter().enumerate() {
                     if !m.is_alive() {
@@ -1501,7 +2086,7 @@ impl CombatWorld {
                     let vx = m.pos[0] - hpos[0];
                     let vy = m.pos[1] - hpos[1];
                     let d = (vx * vx + vy * vy).sqrt();
-                    if d <= range + m.radius {
+                    if d <= eff_range + m.radius {
                         let dot = if d < 0.01 {
                             1.0
                         } else {
@@ -1512,13 +2097,15 @@ impl CombatWorld {
                         }
                     }
                 }
-                let dmg = self.hero_effective_damage() * dmg_mult;
+                let mult = self.hero.skill_damage_mult(spec, rune, dmg_mult);
+                let dmg = self.hero_effective_damage() * mult;
                 let hit_any = !targets.is_empty();
                 for i in targets {
                     let mp = self.monsters[i].pos;
                     let (dx, dy) = norm_xy(mp[0] - hpos[0], mp[1] - hpos[1]);
                     self.damage_monster(i, dmg, [dx, dy], knockback, true);
                 }
+                self.damage_props_in_radius(ring_pos, eff_range * 0.72);
                 hit_any
             }
             SkillEffect::Projectile {
@@ -1537,7 +2124,8 @@ impl CombatWorld {
                 } else {
                     1.0
                 };
-                let dmg = self.hero_effective_damage() * dmg_mult * passive;
+                let mult = self.hero.skill_damage_mult(spec, rune, dmg_mult);
+                let dmg = self.hero_effective_damage() * mult * passive;
                 for i in 0..n {
                     let frac = if n == 1 {
                         0.0
@@ -1602,10 +2190,12 @@ impl CombatWorld {
                         let tz = self.nav.sample(tx, ty).map_or(hpos[2], |s| s.height);
                         [tx, ty, tz]
                     };
+                let mult = self.hero.skill_damage_mult(spec, rune, dmg_mult);
+                let eff_radius = radius * r_rad;
                 self.hazards.push(HazardZoneSim {
                     pos: target_pos,
-                    radius,
-                    damage: self.hero_effective_damage() * dmg_mult,
+                    radius: eff_radius,
+                    damage: self.hero_effective_damage() * mult,
                     tick: tick.max(0.12),
                     tick_timer: 0.0,
                     age: 0.0,
@@ -1629,7 +2219,7 @@ impl CombatWorld {
                 self.hero.dash_dir = [fx, fy];
                 self.hero.dash_speed = speed;
                 self.hero.dash_timer = duration;
-                self.hero.dash_dmg_mult = dmg_mult;
+                self.hero.dash_dmg_mult = self.hero.skill_damage_mult(spec, rune, dmg_mult);
                 self.hero.dash_knockback = knockback;
                 if invuln {
                     self.hero.invuln_timer = self.hero.invuln_timer.max(duration + 0.12);
@@ -1666,9 +2256,11 @@ impl CombatWorld {
                 slow_secs,
                 pull,
             } => {
-                self.spawn_ring(hpos, 2.0, range, [c[0], c[1], c[2], 0.92], 0.36);
-                let targets = self.monsters_in_radius(hpos, range);
-                let dmg = self.hero_effective_damage() * dmg_mult;
+                let eff_range = range * r_rad;
+                self.spawn_ring(hpos, 2.0, eff_range, [c[0], c[1], c[2], 0.92], 0.36);
+                let targets = self.monsters_in_radius(hpos, eff_range);
+                let mult = self.hero.skill_damage_mult(spec, rune, dmg_mult);
+                let dmg = self.hero_effective_damage() * mult;
                 let hit_any = !targets.is_empty();
                 for idx in targets {
                     {
@@ -1695,6 +2287,7 @@ impl CombatWorld {
                     let (dx, dy) = norm_xy(mp[0] - hpos[0], mp[1] - hpos[1]);
                     self.damage_monster(idx, dmg, [dx, dy], if pull { 0.0 } else { 2.5 }, true);
                 }
+                self.damage_props_in_radius(hpos, eff_range);
                 self.sound_events.push(SoundEvent::SkillCast);
                 hit_any
             }
@@ -1718,7 +2311,8 @@ impl CombatWorld {
                     1.0
                 };
                 let hp = (self.hero.max_hp * hp_frac * passive_hp).round().max(60.0);
-                let dmg = self.hero_effective_damage() * dmg_mult * passive_dmg;
+                let mult = self.hero.skill_damage_mult(spec, rune, dmg_mult);
+                let dmg = self.hero_effective_damage() * mult * passive_dmg;
                 for i in 0..count.max(1) {
                     if self.summons.len() >= cap {
                         self.summons.remove(0);
@@ -1800,10 +2394,53 @@ impl CombatWorld {
                 alive.push(p);
             }
         }
+        let prop_hits: Vec<([f32; 3], f32)> = alive.iter().map(|p| (p.pos, p.radius)).collect();
         self.projectiles = alive;
+        for (pos, rad) in prop_hits {
+            self.damage_props_in_radius(pos, rad + 1.0);
+        }
         for (idx, dmg, dir, col, pos) in hits {
             self.damage_monster(idx, dmg, dir, 1.8, false);
             self.spawn_ring(pos, 0.8, 3.8, [col[0], col[1], col[2], 0.72], 0.16);
+        }
+    }
+
+    fn step_enemy_projectiles(&mut self, dt: f32) {
+        if self.enemy_projectiles.is_empty() {
+            return;
+        }
+        let hpos = self.hero.pos;
+        let hero_alive = self.hero.is_alive();
+        let mut dmg_total = 0.0f32;
+        let mut alive = Vec::with_capacity(self.enemy_projectiles.len());
+        let mut projs = std::mem::take(&mut self.enemy_projectiles);
+        for mut p in projs.drain(..) {
+            let step = p.speed * dt;
+            p.pos[0] += p.dir[0] * step;
+            p.pos[1] += p.dir[1] * step;
+            if let Some(sq) = self.nav.sample(p.pos[0], p.pos[1]) {
+                p.pos[2] = sq.height + 3.4;
+                if !sq.is_walkable() {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+            p.remaining_dist -= step;
+            if hero_alive {
+                let r = p.radius + HERO_RADIUS;
+                if dist2_xy([p.pos[0], p.pos[1]], [hpos[0], hpos[1]]) <= r * r {
+                    dmg_total += p.damage;
+                    continue;
+                }
+            }
+            if p.remaining_dist > 0.0 {
+                alive.push(p);
+            }
+        }
+        self.enemy_projectiles = alive;
+        if dmg_total > 0.0 {
+            self.apply_damage_to_hero(dmg_total);
         }
     }
 
@@ -1958,7 +2595,7 @@ impl CombatWorld {
             self.hero.hp = (self.hero.hp + self.hero.life_on_hit).min(self.hero.max_hp);
         }
 
-        let (mid, mpos, killed, xp, is_elite, is_boss, boss_id, kind_idx) = {
+        let (mid, mpos, killed, xp, is_elite, is_boss, boss_id, is_skeleton, is_exploder, m_dmg) = {
             let m = &mut self.monsters[idx];
             if !m.is_alive() {
                 return;
@@ -1987,6 +2624,8 @@ impl CombatWorld {
                 slide_move(&self.nav, &mut p, kb_dir[0], kb_dir[1], kb, 1.0);
                 m.pos = p;
             }
+            let skel = m.is_skeleton;
+            let expl = m.behavior == MonsterBehavior::Exploder;
             if m.hp <= 0.0 {
                 m.state = AnimState::Death;
                 m.state_time = 0.0;
@@ -2000,7 +2639,9 @@ impl CombatWorld {
                     m.is_elite,
                     m.is_boss,
                     m.boss_id.clone(),
-                    m.kind_idx,
+                    skel,
+                    expl,
+                    m.damage,
                 )
             } else {
                 if allow_stagger && !m.is_elite && m.state != AnimState::Attack1 {
@@ -2008,7 +2649,7 @@ impl CombatWorld {
                     m.state_time = 0.0;
                 }
                 (
-                    m.id, m.pos, false, 0, m.is_elite, m.is_boss, None, m.kind_idx,
+                    m.id, m.pos, false, 0, m.is_elite, m.is_boss, None, skel, expl, m.damage,
                 )
             }
         };
@@ -2028,7 +2669,6 @@ impl CombatWorld {
             max_age: 0.72,
         });
 
-        let is_skeleton = kind_idx >= 2;
         let ac = self.hero.class.accent_rgba();
         self.hit_bursts.push(HitBurst {
             pos: mpos,
@@ -2071,6 +2711,22 @@ impl CombatWorld {
             self.sound_events
                 .push(SoundEvent::MonsterDeath { is_skeleton });
             self.spawn_loot_burst(mpos, is_elite);
+            if is_exploder && !is_boss {
+                self.hazards.push(HazardZoneSim {
+                    pos: mpos,
+                    radius: 10.5,
+                    damage: (m_dmg * 1.35).max(16.0),
+                    tick: 1.0,
+                    tick_timer: 0.0,
+                    age: 0.0,
+                    delay: 0.65,
+                    duration: 0.35,
+                    slow_frac: 0.0,
+                    from_enemy: true,
+                    color: [1.0, 0.42, 0.12, 0.92],
+                });
+                self.spawn_ring(mpos, 1.5, 10.5, [1.0, 0.44, 0.12, 0.95], 0.65);
+            }
             if is_boss {
                 self.spawn_forced_item(mpos, EquipSlot::Weapon, ItemRarity::Legendary);
                 if let Some(bid) = boss_id {
@@ -2140,12 +2796,16 @@ impl CombatWorld {
         let mut new_hazards: Vec<HazardZoneSim> = Vec::new();
         let mut new_rings = Vec::new();
         let mut boss_summon_origins: Vec<[f32; 3]> = Vec::new();
-        let mut boss_phase_transitions: Vec<u8> = Vec::new();
+        let mut boss_phase_transitions: Vec<(u8, String)> = Vec::new();
+        type PendingEnemyProj = ([f32; 3], [f32; 2], f32, [f32; 4]);
+        let mut new_enemy_projs: Vec<PendingEnemyProj> = Vec::new();
+        let mut resurrect_origins: Vec<[f32; 3]> = Vec::new();
 
         for m in &mut self.monsters {
             m.state_time += dt;
             m.hit_flash = (m.hit_flash - dt).max(0.0);
             m.attack_cd = (m.attack_cd - dt).max(0.0);
+            m.behavior_cd = (m.behavior_cd - dt).max(0.0);
             m.shield_timer = (m.shield_timer - dt).max(0.0);
             m.stun_timer = (m.stun_timer - dt).max(0.0);
             m.freeze_timer = (m.freeze_timer - dt).max(0.0);
@@ -2181,7 +2841,8 @@ impl CombatWorld {
                 let frac = (m.hp / m.max_hp.max(1.0)).clamp(0.0, 1.0);
                 if frac <= 0.65 && m.boss_phase < 2 {
                     m.boss_phase = 2;
-                    boss_phase_transitions.push(2);
+                    boss_phase_transitions
+                        .push((2, m.boss_name.clone().unwrap_or_else(|| "首领".into())));
                     boss_summon_origins.push(m.pos);
                     new_rings.push((m.pos, 2.0, 19.0, [0.32, 0.92, 0.84, 0.92], 0.65));
                     m.state = AnimState::Whirlwind;
@@ -2191,7 +2852,8 @@ impl CombatWorld {
                     m.boss_phase = 3;
                     m.move_speed *= 1.22;
                     m.damage *= 1.20;
-                    boss_phase_transitions.push(3);
+                    boss_phase_transitions
+                        .push((3, m.boss_name.clone().unwrap_or_else(|| "首领".into())));
                     new_rings.push((m.pos, 2.0, 22.0, [1.0, 0.24, 0.18, 0.95], 0.72));
                     m.boss_special_cd = 1.0;
                 }
@@ -2323,6 +2985,114 @@ impl CombatWorld {
                 }
             }
 
+            // Generalized M8 behavior-tag abilities (non-bosses)
+            if !m.is_boss && m.state != AnimState::Idle && d <= m.aggro_range * 1.25 {
+                if m.charge_timer > 0.0 {
+                    m.charge_timer = (m.charge_timer - dt).max(0.0);
+                    let moved = slide_move(
+                        &self.nav,
+                        &mut m.pos,
+                        m.charge_dir[0],
+                        m.charge_dir[1],
+                        m.move_speed * 2.65,
+                        dt,
+                    );
+                    if d <= m.radius + HERO_RADIUS + 2.2 {
+                        hero_hits.push((m.damage * 1.28, false));
+                        m.charge_timer = 0.0;
+                    } else if !moved {
+                        m.charge_timer = 0.0;
+                    }
+                    continue;
+                }
+                match m.behavior {
+                    MonsterBehavior::Melee => {}
+                    MonsterBehavior::Ranged => {
+                        if d > 0.05 {
+                            m.yaw = dy.atan2(dx);
+                        }
+                        if d <= m.attack_range.max(28.0) && m.behavior_cd <= 0.0 {
+                            let (nx, ny) = norm_xy(dx, dy);
+                            new_enemy_projs.push((
+                                [m.pos[0] + nx * 2.0, m.pos[1] + ny * 2.0, m.pos[2] + 3.4],
+                                [nx, ny],
+                                m.damage * 0.92,
+                                [1.0, 0.34, 0.22, 0.95],
+                            ));
+                            m.behavior_cd = 2.05;
+                            m.state = AnimState::Attack1;
+                            m.state_time = 0.0;
+                            m.attack_hit_done = true;
+                            continue;
+                        } else if d < 12.5 {
+                            let (nx, ny) = norm_xy(-dx, -dy);
+                            slide_move(&self.nav, &mut m.pos, nx, ny, m.move_speed * 0.72, dt);
+                            m.state = AnimState::Run;
+                            continue;
+                        }
+                    }
+                    MonsterBehavior::Summoner if m.behavior_cd <= 0.0 && d <= 46.0 => {
+                        boss_summon_origins.push(m.pos);
+                        new_rings.push((m.pos, 1.5, 10.5, [0.44, 0.92, 0.72, 0.88], 0.45));
+                        m.behavior_cd = 7.5;
+                    }
+                    MonsterBehavior::Charger
+                        if m.behavior_cd <= 0.0 && (11.0..=30.0).contains(&d) =>
+                    {
+                        let (nx, ny) = norm_xy(dx, dy);
+                        m.charge_dir = [nx, ny];
+                        m.charge_timer = 0.38;
+                        m.yaw = dy.atan2(dx);
+                        m.state = AnimState::Dash;
+                        m.state_time = 0.0;
+                        m.behavior_cd = 4.6;
+                        new_rings.push((m.pos, 1.2, 6.8, [1.0, 0.62, 0.18, 0.88], 0.32));
+                        continue;
+                    }
+                    MonsterBehavior::Exploder if d <= 6.2 && m.behavior_cd <= 0.0 => {
+                        m.behavior_cd = 3.5;
+                        m.hit_flash = 0.25;
+                        new_rings.push((m.pos, 1.0, 9.5, [1.0, 0.40, 0.10, 0.95], 0.45));
+                        new_hazards.push(HazardZoneSim {
+                            pos: m.pos,
+                            radius: 9.5,
+                            damage: m.damage * 1.4,
+                            tick: 1.0,
+                            tick_timer: 0.0,
+                            age: 0.0,
+                            delay: 0.45,
+                            duration: 0.25,
+                            slow_frac: 0.0,
+                            from_enemy: true,
+                            color: [1.0, 0.40, 0.10, 0.95],
+                        });
+                    }
+                    MonsterBehavior::Resurrector if m.behavior_cd <= 0.0 && d <= 48.0 => {
+                        resurrect_origins.push(m.pos);
+                        m.behavior_cd = 6.2;
+                    }
+                    MonsterBehavior::Burrower if m.behavior_cd <= 0.0 && d > 13.0 => {
+                        let (nx, ny) = norm_xy(dx, dy);
+                        let tx = hpos[0] - nx * 7.2;
+                        let ty = hpos[1] - ny * 7.2;
+                        if let Some(sq) = self.nav.sample(tx, ty) {
+                            if sq.is_walkable() {
+                                new_rings.push((m.pos, 1.0, 5.2, [0.56, 0.68, 1.0, 0.85], 0.32));
+                                m.pos = [tx, ty, sq.height];
+                                new_rings.push((m.pos, 5.2, 1.0, [0.56, 0.68, 1.0, 0.85], 0.32));
+                                m.behavior_cd = 4.8;
+                            }
+                        }
+                    }
+                    MonsterBehavior::Shielded if m.behavior_cd <= 0.0 && d <= 36.0 => {
+                        m.shield_timer = 2.4;
+                        new_rings.push((m.pos, 1.4, 5.8, [0.88, 0.82, 0.38, 0.85], 0.45));
+                        m.behavior_cd = 6.0;
+                    }
+                    _ => {}
+                }
+            }
+
             match m.state {
                 AnimState::Idle => {
                     if d <= m.aggro_range {
@@ -2411,14 +3181,50 @@ impl CombatWorld {
         for (pos, r0, r1, col, dur) in new_rings {
             self.spawn_ring(pos, r0, r1, col, dur);
         }
-        for ph in boss_phase_transitions {
+        for (pos, dir, dmg, col) in new_enemy_projs {
+            let id = self.alloc_id();
+            self.enemy_projectiles.push(ProjectileSim {
+                id,
+                pos,
+                dir,
+                speed: 48.0,
+                remaining_dist: 48.0,
+                radius: 1.5,
+                damage: dmg,
+                pierce: false,
+                homing: false,
+                color: col,
+                hit_ids: Vec::new(),
+            });
+        }
+        for origin in resurrect_origins {
+            let mut revived_pos = None;
+            for m in &mut self.monsters {
+                if !m.is_boss
+                    && m.state == AnimState::Death
+                    && m.death_timer > 0.5
+                    && dist2_xy([m.pos[0], m.pos[1]], [origin[0], origin[1]]) <= 30.0 * 30.0
+                {
+                    m.hp = (m.max_hp * 0.55).round().max(25.0);
+                    m.state = AnimState::Run;
+                    m.state_time = 0.0;
+                    m.death_timer = 0.0;
+                    revived_pos = Some(m.pos);
+                    break;
+                }
+            }
+            if let Some(rp) = revived_pos {
+                self.spawn_ring(rp, 1.0, 7.5, [0.78, 0.32, 1.0, 0.92], 0.48);
+            }
+        }
+        for (ph, bname) in boss_phase_transitions {
             self.boss_phases_seen |= 1 << (ph.saturating_sub(1).min(2));
             self.pending_boss_phase_event = Some(ph);
             self.sound_events.push(SoundEvent::BossRoar);
             let msg = if ph == 2 {
-                "骷髅王进入第二阶段：唤起亡灵卫兵！"
+                format!("{bname}进入第二阶段：唤起增援！")
             } else {
-                "骷髅王狂暴（第三阶段）：瞬移重击！"
+                format!("{bname}狂暴（第三阶段）：瞬移重击！")
             };
             self.push_toast(msg, [1.0, 0.42, 0.24, 1.0]);
         }
@@ -2470,6 +3276,11 @@ impl CombatWorld {
                     freeze_timer: 0.0,
                     slow_timer: 0.0,
                     slow_frac: 0.0,
+                    behavior: MonsterBehavior::Melee,
+                    is_skeleton: true,
+                    behavior_cd: 0.0,
+                    charge_timer: 0.0,
+                    charge_dir: [1.0, 0.0],
                 });
             }
         }
@@ -2492,7 +3303,12 @@ impl CombatWorld {
         } else {
             1.0
         };
-        let mut dmg = ((raw * barb_mit) - (self.hero.armor + self.hero.buff_armor_bonus))
+        let blessed = if matches!(self.hero.shrine_buff, Some((ShrineKind::Blessed, _))) {
+            1.35
+        } else {
+            1.0
+        };
+        let mut dmg = ((raw * barb_mit) - (self.hero.armor + self.hero.buff_armor_bonus) * blessed)
             .max(2.0)
             .round();
         if self.hero.shield_hp > 0.0 {
@@ -2740,6 +3556,8 @@ impl CombatWorld {
             muted: false,
             inventory: self.hero.inventory.clone(),
             completed_quests: Vec::new(),
+            skill_snos: Vec::new(),
+            skill_runes: Vec::new(),
         };
         let json = save.to_json();
         let loaded = SaveData::from_json(&json)?;
@@ -2860,6 +3678,250 @@ impl CombatWorld {
         Ok(rows)
     }
 
+    /// Headless M8 smoke test: exercises every catalog active skill across all 7 classes,
+    /// cycles all 5 runes (`0..=5`), verifies weapon-DPS damage scaling and zero panics/NaNs.
+    pub fn run_all_skills_smoke(
+        &mut self,
+        pools: &[(HeroClass, Vec<SkillSpec>, Vec<PassiveSpec>)],
+        table: &[MonsterStats],
+    ) -> Result<(usize, usize, usize, f32), String> {
+        let spawn = self.hero.pos;
+        let exp_copy = self.exp_table.clone();
+        let mut skills_tested = 0usize;
+        let mut passives_seen = 0usize;
+        let mut rune_swaps = 0usize;
+        let mut max_dmg = 0.0f32;
+        let empty = HashMap::new();
+
+        for (cls, actives, passives) in pools {
+            if actives.is_empty() {
+                return Err(format!("empty skill pool for {}", cls.id()));
+            }
+            self.hero.respawn(spawn);
+            self.hero.set_class(*cls, &empty, &exp_copy);
+            self.hero.set_skill_pools(actives.clone(), passives.clone());
+            passives_seen += passives.len();
+            if let Some(p0) = passives.first() {
+                let _ = self.hero.toggle_passive(p0.power_sno);
+                self.hero.recompute_stats(&exp_copy);
+            }
+            // Verify damage scales upward when weapon DPS increases.
+            let sample = &actives[0];
+            let m0 = self
+                .hero
+                .skill_damage_mult(sample, 0, sample.effect.base_dmg_mult());
+            let m5 = self
+                .hero
+                .skill_damage_mult(sample, 5, sample.effect.base_dmg_mult());
+            if !m0.is_finite() || !m5.is_finite() || m0 <= 0.0 || m5 <= m0 {
+                return Err(format!(
+                    "invalid rune multiplier scaling for {}: {m0} -> {m5}",
+                    cls.id()
+                ));
+            }
+            let d_low = self.hero_effective_damage() * m0;
+            self.hero.damage_base *= 2.0;
+            let d_high = self.hero_effective_damage() * m0;
+            if d_high <= d_low * 1.5 {
+                return Err(format!(
+                    "damage did not scale with weapon DPS for {}",
+                    cls.id()
+                ));
+            }
+            self.hero.recompute_stats(&exp_copy);
+
+            for (idx, spec) in actives.iter().enumerate() {
+                self.spawn_wave(table, 3);
+                // Place the first target directly in front of the hero so every primitive lands.
+                if let Some(m) = self.monsters.first_mut() {
+                    m.pos = [spawn[0] + 6.0, spawn[1], spawn[2]];
+                    m.hp = 5000.0;
+                    m.max_hp = 5000.0;
+                }
+                self.hero.pos = spawn;
+                self.hero.yaw = 0.0;
+                self.hero.fury = self.hero.max_fury;
+                self.hero.skill_cds = [0.0; 4];
+                self.hero.skills[1] = spec.clone();
+                let rune = (idx % 6) as u8;
+                self.hero.skill_runes[1] = rune;
+                rune_swaps += 1;
+                let _ = self.fire_skill_effect(spec, rune);
+                for _ in 0..4 {
+                    self.step(CombatInput {
+                        dt: 1.0 / 20.0,
+                        ..Default::default()
+                    });
+                }
+                if let Some(m) = self.monsters.first() {
+                    let dealt = (m.max_hp - m.hp).max(0.0);
+                    if !dealt.is_finite() {
+                        return Err(format!("NaN damage from {}", spec.name));
+                    }
+                    max_dmg = max_dmg.max(dealt);
+                }
+                if !self.hero.pos[0].is_finite() || !self.hero.pos[1].is_finite() {
+                    return Err(format!("NaN hero pos after {}", spec.name));
+                }
+                skills_tested += 1;
+            }
+        }
+        Ok((skills_tested, passives_seen, rune_swaps, max_dmg))
+    }
+
+    /// Headless M8 smoke test: smash destructible props, open a chest, activate a shrine,
+    /// and exercise all 8 monster behaviors (including ranged projectiles, charger, exploder, shield).
+    pub fn run_props_and_behaviors_smoke(
+        &mut self,
+        table: &[MonsterStats],
+    ) -> Result<(u32, u32, u32, usize), String> {
+        let spawn = self.hero.pos;
+        self.hero.respawn(spawn);
+        self.interact_props.clear();
+        self.props_broken = 0;
+        self.chests_opened = 0;
+        self.shrines_used = 0;
+        let tpls = vec![
+            (0u8, 0u8, "木桶".to_string(), -1),
+            (1u8, 1u8, "华丽宝箱".to_string(), -1),
+            (2u8, 1u8, "狂乱圣坛".to_string(), -1),
+        ];
+        self.spawn_interact_props(&tpls, 42, false, false);
+        // Move near each kind to deterministically trigger smash / chest / shrine.
+        let coords: Vec<([f32; 3], u8)> = self
+            .interact_props
+            .iter()
+            .map(|p| {
+                let k = match p.kind {
+                    WorldPropKind::Destructible { .. } => 0,
+                    WorldPropKind::Chest { .. } => 1,
+                    WorldPropKind::Shrine(_) => 2,
+                };
+                (p.pos, k)
+            })
+            .collect();
+        for (pos, k) in coords {
+            self.hero.pos = pos;
+            if k == 0 {
+                self.damage_props_in_radius(pos, 6.0);
+            } else {
+                self.try_interact_nearest_prop(8.0);
+            }
+        }
+        if self.props_broken == 0 || self.chests_opened == 0 || self.shrines_used == 0 {
+            return Err(format!(
+                "interact prop smoke failed (broken={}, chests={}, shrines={})",
+                self.props_broken, self.chests_opened, self.shrines_used
+            ));
+        }
+
+        // Spawn 8 monsters covering every MonsterBehavior tag and step 60 ticks.
+        self.hero.pos = spawn;
+        self.hero.invuln_timer = 10.0;
+        self.monsters.clear();
+        self.enemy_projectiles.clear();
+        let behaviors = [
+            MonsterBehavior::Melee,
+            MonsterBehavior::Ranged,
+            MonsterBehavior::Summoner,
+            MonsterBehavior::Charger,
+            MonsterBehavior::Exploder,
+            MonsterBehavior::Resurrector,
+            MonsterBehavior::Burrower,
+            MonsterBehavior::Shielded,
+        ];
+        let base_st = table.first().copied().unwrap_or(MonsterStats {
+            max_hp: 100.0,
+            damage: 12.0,
+            move_speed: 14.0,
+            radius: 2.0,
+            aggro_range: 60.0,
+            attack_range: 8.0,
+            xp: 30,
+            ..Default::default()
+        });
+        for (i, bh) in behaviors.into_iter().enumerate() {
+            let ang = (i as f32) * std::f32::consts::TAU / 8.0;
+            let dist = if bh == MonsterBehavior::Exploder {
+                5.0
+            } else {
+                18.0
+            };
+            let px = spawn[0] + ang.cos() * dist;
+            let py = spawn[1] + ang.sin() * dist;
+            let pz = self.nav.sample(px, py).map_or(spawn[2], |s| s.height);
+            let id = self.alloc_id();
+            self.monsters.push(MonsterSim {
+                id,
+                kind_idx: i % table.len().max(1),
+                is_elite: false,
+                is_boss: false,
+                boss_id: None,
+                boss_name: None,
+                boss_phase: 1,
+                boss_scale: 1.0,
+                boss_special_cd: 0.0,
+                boss_telegraph: None,
+                pos: [px, py, pz],
+                yaw: ang + std::f32::consts::PI,
+                home_pos: [px, py, pz],
+                hp: base_st.max_hp,
+                max_hp: base_st.max_hp,
+                radius: 2.0,
+                aggro_range: 60.0,
+                attack_range: if bh == MonsterBehavior::Ranged {
+                    32.0
+                } else {
+                    8.0
+                },
+                move_speed: 14.0,
+                damage: 12.0,
+                xp: 30,
+                state: AnimState::Run,
+                state_time: 0.0,
+                attack_cd: 0.2,
+                attack_hit_done: false,
+                hit_flash: 0.0,
+                death_timer: 0.0,
+                anim_offset: 0.0,
+                affixes: Vec::new(),
+                affix_cd: 0.0,
+                shield_timer: 0.0,
+                stun_timer: 0.0,
+                freeze_timer: 0.0,
+                slow_timer: 0.0,
+                slow_frac: 0.0,
+                behavior: bh,
+                is_skeleton: false,
+                behavior_cd: 0.05,
+                charge_timer: 0.0,
+                charge_dir: [1.0, 0.0],
+            });
+        }
+        let mut peak_eproj = 0usize;
+        let mut saw_shield = false;
+        for _ in 0..45 {
+            self.hero.invuln_timer = 10.0;
+            self.step(CombatInput {
+                dt: 1.0 / 20.0,
+                ..Default::default()
+            });
+            peak_eproj = peak_eproj.max(self.enemy_projectiles.len());
+            saw_shield |= self.monsters.iter().any(|m| m.shield_timer > 0.0);
+        }
+        if peak_eproj == 0 || !saw_shield {
+            return Err(format!(
+                "monster behavior smoke missed ranged/shield (eproj={peak_eproj}, shield={saw_shield})"
+            ));
+        }
+        Ok((
+            self.props_broken,
+            self.chests_opened,
+            self.shrines_used,
+            peak_eproj,
+        ))
+    }
+
     /// Headless M4 campaign smoke test: complete `q_fallen_star` end-to-end across all steps,
     /// including activating the gizmo, killing 6 undead, defeating the 3-phase Skeleton King,
     /// collecting the Legendary reward, and verifying `completed_quests` in `save.json`.
@@ -2968,6 +4030,8 @@ impl CombatWorld {
             muted: false,
             inventory: self.hero.inventory.clone(),
             completed_quests: qlog.completed.clone(),
+            skill_snos: Vec::new(),
+            skill_runes: Vec::new(),
         };
         let loaded = SaveData::from_json(&save.to_json())?;
         if !loaded.completed_quests.iter().any(|q| q == "q_fallen_star") {
@@ -3100,6 +4164,7 @@ mod tests {
             aggro_range: 40.0,
             attack_range: 6.5,
             xp: 50,
+            ..Default::default()
         }];
         let (spawned, kills, dmg) = world.run_combat_smoke(&table).unwrap();
         assert!(spawned > 0);

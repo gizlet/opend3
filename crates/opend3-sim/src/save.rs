@@ -26,6 +26,9 @@ pub struct SaveData {
     pub inventory: Inventory,
     /// Optional quest/flag payload reserved for M4+.
     pub completed_quests: Vec<String>,
+    /// Optional equipped active skill `Power` SNOs (4 slots) & rune indices (`0..=5`).
+    pub skill_snos: Vec<u32>,
+    pub skill_runes: Vec<u8>,
 }
 
 impl SaveData {
@@ -44,9 +47,11 @@ impl SaveData {
             .iter()
             .map(|q| format!("\"{}\"", esc(q)))
             .collect();
+        let snos: Vec<String> = self.skill_snos.iter().map(|v| v.to_string()).collect();
+        let runes: Vec<String> = self.skill_runes.iter().map(|v| v.to_string()).collect();
         let m = self.inventory.materials;
         format!(
-            "{{\n  \"version\": {},\n  \"hero_class\": \"{}\",\n  \"area_id\": \"{}\",\n  \"level\": {},\n  \"xp\": {},\n  \"kills\": {},\n  \"muted\": {},\n  \"gold\": {},\n  \"next_uid\": {},\n  \"materials\": [{}, {}, {}, {}],\n  \"completed_quests\": [{}],\n  \"equipped\": [{}],\n  \"bag\": [{}]\n}}\n",
+            "{{\n  \"version\": {},\n  \"hero_class\": \"{}\",\n  \"area_id\": \"{}\",\n  \"level\": {},\n  \"xp\": {},\n  \"kills\": {},\n  \"muted\": {},\n  \"gold\": {},\n  \"next_uid\": {},\n  \"materials\": [{}, {}, {}, {}],\n  \"completed_quests\": [{}],\n  \"skill_snos\": [{}],\n  \"skill_runes\": [{}],\n  \"equipped\": [{}],\n  \"bag\": [{}]\n}}\n",
             self.version,
             esc(&self.hero_class),
             esc(&self.area_id),
@@ -61,6 +66,8 @@ impl SaveData {
             m.veiled_crystal,
             m.forgotten_soul,
             quests.join(", "),
+            snos.join(", "),
+            runes.join(", "),
             eq.join(", "),
             bag.join(", "),
         )
@@ -90,6 +97,13 @@ impl SaveData {
             forgotten_soul: mats_vec.get(3).copied().unwrap_or(0),
         };
         let completed_quests = p.find_str_array("completed_quests").unwrap_or_default();
+        let skill_snos = p.find_u32_array("skill_snos").unwrap_or_default();
+        let skill_runes: Vec<u8> = p
+            .find_u32_array("skill_runes")
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| v.min(5) as u8)
+            .collect();
         let mut equipped = p.find_item_array("equipped", true)?;
         equipped.resize(EQUIP_SLOT_COUNT, None);
         let bag: Vec<ItemInstance> = p
@@ -113,6 +127,8 @@ impl SaveData {
                 next_uid,
             },
             completed_quests,
+            skill_snos,
+            skill_runes,
         })
     }
 
@@ -452,6 +468,8 @@ mod tests {
             muted: true,
             inventory: inv,
             completed_quests: vec!["q_fallen_star".into()],
+            skill_snos: vec![80263, 96296, 97435, 79446],
+            skill_runes: vec![0, 2, 1, 5],
         };
         let json = save.to_json();
         let got = SaveData::from_json(&json).unwrap();
