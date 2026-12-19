@@ -8,8 +8,8 @@ use opend3_render::hud::HudRenderer;
 use opend3_render::math::{project_to_screen, Mat4};
 use opend3_sim::combat::{CombatWorld, SoundEvent, WorldPropKind};
 use opend3_sim::items::{
-    default_craft_recipes, roll_vendor_stock, CraftRecipe, DropKind, EquipSlot, ItemInstance,
-    BACKPACK_CAPACITY, EQUIP_SLOT_COUNT,
+    default_craft_recipes, roll_vendor_stock, CraftRecipe, DropKind, EquipSlot, ItemCompareDelta,
+    ItemInstance, BACKPACK_CAPACITY, EQUIP_SLOT_COUNT,
 };
 use opend3_sim::quest::{LoreEntry, QuestLog};
 use opend3_sim::skills::{rune_modifier, HeroClass, PassiveSpec, ACTIVE_SKILL_SLOTS};
@@ -52,6 +52,8 @@ pub struct UiState {
     pub cursor: usize,
     /// Target active skill slot (`0..4`) inside `UiPanel::Skills` tab 0.
     pub skill_slot: usize,
+    /// Selected radial wheel equipment slot (`0..EQUIP_SLOT_COUNT`) inside `UiPanel::Inventory`.
+    pub wheel_slot: usize,
     pub recipes: Vec<CraftRecipe>,
     pub vendor_stock: Vec<ItemInstance>,
     pub vendor_level: u32,
@@ -70,6 +72,7 @@ impl UiState {
             tab: 0,
             cursor: 0,
             skill_slot: 0,
+            wheel_slot: 0,
             recipes: default_craft_recipes(),
             vendor_stock: Vec::new(),
             vendor_level: 0,
@@ -107,6 +110,22 @@ impl UiState {
     }
 
     pub fn move_cursor(&mut self, dx: i32, dy: i32, world: &CombatWorld) {
+        if self.panel == UiPanel::Inventory {
+            if self.tab == 0 {
+                let delta = dx + dy;
+                if delta != 0 {
+                    self.wheel_slot = ((self.wheel_slot as i32) + delta)
+                        .rem_euclid(WHEEL_SLOTS.len() as i32)
+                        as usize;
+                    self.cursor = 0;
+                }
+                return;
+            } else if self.tab == 1 && dx < 0 {
+                self.tab = 0;
+                self.cursor = 0;
+                return;
+            }
+        }
         if self.panel == UiPanel::Skills && self.tab == 0 && dx != 0 {
             self.skill_slot =
                 ((self.skill_slot as i32) + dx).rem_euclid(ACTIVE_SKILL_SLOTS as i32) as usize;
@@ -120,7 +139,8 @@ impl UiState {
             return;
         }
         let cols: i32 = match (self.panel, self.tab) {
-            (UiPanel::Inventory, 0) | (UiPanel::Blacksmith, 0) | (UiPanel::Merchant, 1) => 4,
+            (UiPanel::Blacksmith, 0) | (UiPanel::Merchant, 1) => 4,
+            (UiPanel::Inventory, 2) => 2,
             (UiPanel::WorldMap, _) if self.world_nodes.len() > 4 => 2,
             _ => 1,
         };
@@ -139,6 +159,12 @@ impl UiState {
     pub fn toggle_tab(&mut self, world: &mut CombatWorld) {
         self.tab = if self.panel == UiPanel::Skills {
             (self.tab + 1) % 3
+        } else if self.panel == UiPanel::Inventory {
+            if self.tab == 2 {
+                0
+            } else {
+                2
+            }
         } else {
             1 - self.tab
         };
@@ -153,19 +179,45 @@ impl UiState {
     pub fn confirm(&mut self, world: &mut CombatWorld) {
         match (self.panel, self.tab) {
             (UiPanel::Inventory, 0) => {
+                let slot = WHEEL_SLOTS[self.wheel_slot % WHEEL_SLOTS.len()];
+                let matches = bag_indices_for_slot(world, slot);
+                if !matches.is_empty() {
+                    self.tab = 1;
+                    self.cursor = 0;
+                    world.sound_events.push(SoundEvent::UiClick);
+                    return;
+                } else if world.hero.inventory.unequip_slot(slot) {
+                    world.hero.recompute_stats(&world.exp_table);
+                    world.sound_events.push(SoundEvent::ItemEquip);
+                    world.push_toast(
+                        format!("已卸下：{}", slot.label_zh()),
+                        [0.85, 0.85, 0.85, 1.0],
+                    );
+                }
+            }
+            (UiPanel::Inventory, 1) => {
+                let slot = WHEEL_SLOTS[self.wheel_slot % WHEEL_SLOTS.len()];
+                let matches = bag_indices_for_slot(world, slot);
+                if let Some(&bag_idx) = matches.get(self.cursor) {
+                    if let Some(name) = world.hero.inventory.equip_from_bag(bag_idx) {
+                        world.hero.recompute_stats(&world.exp_table);
+                        world.sound_events.push(SoundEvent::ItemEquip);
+                        world.push_toast(format!("已装备：{name}"), [0.95, 0.85, 0.45, 1.0]);
+                    }
+                    let rem = bag_indices_for_slot(world, slot);
+                    if rem.is_empty() {
+                        self.tab = 0;
+                        self.cursor = 0;
+                    } else {
+                        self.cursor = self.cursor.min(rem.len() - 1);
+                    }
+                }
+            }
+            (UiPanel::Inventory, 2) => {
                 if let Some(name) = world.hero.inventory.equip_from_bag(self.cursor) {
                     world.hero.recompute_stats(&world.exp_table);
                     world.sound_events.push(SoundEvent::ItemEquip);
                     world.push_toast(format!("已装备：{name}"), [0.95, 0.85, 0.45, 1.0]);
-                }
-            }
-            (UiPanel::Inventory, 1) => {
-                if let Some(slot) = EquipSlot::from_u8(self.cursor as u8) {
-                    if world.hero.inventory.unequip_slot(slot) {
-                        world.hero.recompute_stats(&world.exp_table);
-                        world.sound_events.push(SoundEvent::ItemEquip);
-                        world.push_toast("已卸下装备", [0.85, 0.85, 0.85, 1.0]);
-                    }
                 }
             }
             (UiPanel::Blacksmith, 0) => {
@@ -301,10 +353,13 @@ impl UiState {
     fn active_list_len(&self, world: &CombatWorld) -> usize {
         match (self.panel, self.tab) {
             (UiPanel::None, _) => 0,
-            (UiPanel::Inventory, 0) | (UiPanel::Blacksmith, 0) | (UiPanel::Merchant, 1) => {
+            (UiPanel::Inventory, 0) => WHEEL_SLOTS.len(),
+            (UiPanel::Inventory, 1) => {
+                bag_indices_for_slot(world, WHEEL_SLOTS[self.wheel_slot % WHEEL_SLOTS.len()]).len()
+            }
+            (UiPanel::Inventory, 2) | (UiPanel::Blacksmith, 0) | (UiPanel::Merchant, 1) => {
                 world.hero.inventory.bag.len()
             }
-            (UiPanel::Inventory, 1) => EQUIP_SLOT_COUNT,
             (UiPanel::Blacksmith, 1) => self.recipes.len(),
             (UiPanel::Merchant, 0) => self.vendor_stock.len(),
             (UiPanel::Skills, 0) => world.hero.skill_pool.len(),
@@ -828,6 +883,10 @@ pub fn draw_modal_panel(
     }
     if ui.panel == UiPanel::WorldMap {
         draw_world_map(hud, ui_sprites, ui, world, qlog, sw, sh, scale);
+        return;
+    }
+    if ui.panel == UiPanel::Inventory {
+        draw_switch_radial_inventory(hud, ui_sprites, ui, world, sw, sh, scale);
         return;
     }
     if ui.panel == UiPanel::Dialogue {
@@ -3180,7 +3239,19 @@ fn draw_slot_icon(
     size: f32,
     tint: [u8; 4],
 ) -> bool {
-    let key = format!("slot:{}", slot as u8);
+    let sprite_idx = match slot {
+        EquipSlot::Weapon => 0,
+        EquipSlot::Offhand => 1,
+        EquipSlot::Helm => 2,
+        EquipSlot::Chest => 3,
+        EquipSlot::Shoulders => 4,
+        EquipSlot::Gloves | EquipSlot::Bracers => 5,
+        EquipSlot::Boots | EquipSlot::Belt => 6,
+        EquipSlot::Amulet => 7,
+        EquipSlot::Ring1 => 8,
+        EquipSlot::Ring2 => 9,
+    };
+    let key = format!("slot:{sprite_idx}");
     let Some(&uv) = ui_sprites.get(&key) else {
         return false;
     };
@@ -3195,6 +3266,753 @@ fn draw_slot_icon(
         255,
     ];
     hud.sprite(x, y, size, size, uv, col)
+}
+
+const WHEEL_SLOTS: [EquipSlot; EQUIP_SLOT_COUNT] = [
+    EquipSlot::Weapon,
+    EquipSlot::Helm,
+    EquipSlot::Shoulders,
+    EquipSlot::Amulet,
+    EquipSlot::Chest,
+    EquipSlot::Bracers,
+    EquipSlot::Gloves,
+    EquipSlot::Belt,
+    EquipSlot::Ring1,
+    EquipSlot::Ring2,
+    EquipSlot::Boots,
+    EquipSlot::Offhand,
+];
+
+fn bag_indices_for_slot(world: &CombatWorld, slot: EquipSlot) -> Vec<usize> {
+    world
+        .hero
+        .inventory
+        .bag
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| {
+            it.slot == slot
+                || (matches!(slot, EquipSlot::Ring1 | EquipSlot::Ring2)
+                    && matches!(it.slot, EquipSlot::Ring1 | EquipSlot::Ring2))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_compare_arrow_tile(
+    hud: &mut HudRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: &str,
+    pct: f32,
+    scale: f32,
+) {
+    let (arrow, val_col, bg_col, rim_col) = if pct > 0.5 {
+        (
+            format!("▲ +{:.0}%", pct),
+            [92, 246, 122, 255],
+            [14, 34, 18, 224],
+            [74, 198, 96, 220],
+        )
+    } else if pct < -0.5 {
+        (
+            format!("▼ {:.0}%", pct),
+            [255, 92, 86, 255],
+            [36, 14, 14, 224],
+            [198, 68, 64, 220],
+        )
+    } else {
+        (
+            "━ 0%".to_string(),
+            [168, 166, 158, 235],
+            [20, 18, 22, 215],
+            [92, 86, 78, 175],
+        )
+    };
+    hud.rect(x, y, w, h, bg_col);
+    hud.rect_outline(x, y, w, h, 1.1, rim_col);
+    let lsc = scale * 0.64;
+    let lw = hud.measure_text(label, lsc);
+    hud.text(
+        x + (w - lw) * 0.5,
+        y + 3.0 * scale,
+        lsc,
+        label,
+        [212, 198, 168, 240],
+    );
+    let vsc = scale * 0.84;
+    let vw = hud.measure_text(&arrow, vsc);
+    hud.text(
+        x + (w - vw) * 0.5 + 1.0,
+        y + 16.5 * scale + 1.0,
+        vsc,
+        &arrow,
+        [8, 6, 8, 230],
+    );
+    hud.text(x + (w - vw) * 0.5, y + 16.5 * scale, vsc, &arrow, val_col);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_switch_radial_inventory(
+    hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
+    ui: &UiState,
+    world: &CombatWorld,
+    sw: f32,
+    sh: f32,
+    scale: f32,
+) {
+    hud.rect(0.0, 0.0, sw, sh, [6, 5, 8, 176]);
+    let pw = (sw * 0.94).min(780.0);
+    let ph = (sh * 0.90).min(520.0);
+    let px = (sw - pw) * 0.5;
+    let py = (sh - ph) * 0.5;
+    draw_gothic_panel(hud, ui_sprites, px, py, pw, ph, "装备轮盘", scale);
+
+    // Top-right Switch mode tabs + gold indicator
+    let tab_y = py + 31.0 * scale;
+    let tab_h = 22.0 * scale;
+    let tab_w = 88.0 * scale;
+    draw_tab(
+        hud,
+        ui_sprites,
+        px + 14.0 * scale,
+        tab_y,
+        tab_w,
+        tab_h,
+        "装备轮盘",
+        ui.tab != 2,
+        scale,
+    );
+    draw_tab(
+        hud,
+        ui_sprites,
+        px + 14.0 * scale + tab_w + 6.0 * scale,
+        tab_y,
+        tab_w + 14.0 * scale,
+        tab_h,
+        &format!(
+            "全部背包 ({}/{})",
+            world.hero.inventory.bag.len(),
+            BACKPACK_CAPACITY
+        ),
+        ui.tab == 2,
+        scale,
+    );
+    let gold_str = format!(
+        "{} 金币  ·  {} 零件  ·  {} 奥尘",
+        world.hero.inventory.gold,
+        world.hero.inventory.materials.reusable_parts,
+        world.hero.inventory.materials.arcane_dust
+    );
+    let gsc = scale * 0.66;
+    let gw = hud.measure_text(&gold_str, gsc);
+    hud.text(
+        px + pw - gw - 16.0 * scale,
+        tab_y + 4.0 * scale,
+        gsc,
+        &gold_str,
+        [248, 214, 96, 245],
+    );
+
+    let body_y = tab_y + tab_h + 8.0 * scale;
+    let body_h = ph - (body_y - py) - 26.0 * scale;
+    let left_w = (pw * 0.49).round();
+    let right_x = px + left_w + 10.0 * scale;
+    let right_w = pw - left_w - 24.0 * scale;
+
+    let sel_slot = WHEEL_SLOTS[ui.wheel_slot % WHEEL_SLOTS.len()];
+    let slot_matches = bag_indices_for_slot(world, sel_slot);
+
+    // ── LEFT: Nintendo Switch 12-Slot Radial Equipment Wheel ──
+    let wheel_cx = px + 10.0 * scale + left_w * 0.5;
+    let wheel_r = ((left_w * 0.35).min(body_h * 0.33)).clamp(56.0 * scale, 108.0 * scale);
+    let wheel_cy = body_y + wheel_r + 22.0 * scale;
+
+    // Concentric forged-iron rings & radial glow
+    hud.circle_disc(
+        wheel_cx,
+        wheel_cy,
+        wheel_r + 22.0 * scale,
+        36,
+        [12, 10, 14, 200],
+    );
+    hud.circle_ring(
+        wheel_cx,
+        wheel_cy,
+        wheel_r + 19.5 * scale,
+        wheel_r + 22.0 * scale,
+        36,
+        [136, 106, 56, 180],
+    );
+    hud.circle_ring(
+        wheel_cx,
+        wheel_cy,
+        wheel_r - 20.0 * scale,
+        wheel_r - 18.0 * scale,
+        32,
+        [86, 68, 42, 145],
+    );
+
+    // Center hero portrait + level badge
+    let center_r = (wheel_r * 0.38).clamp(22.0 * scale, 36.0 * scale);
+    let class_rim = rgba_u8(world.hero.class.accent_rgba());
+    if !draw_class_portrait(
+        hud,
+        ui_sprites,
+        world.hero.class,
+        wheel_cx,
+        wheel_cy,
+        center_r,
+        class_rim,
+    ) {
+        hud.circle_disc(wheel_cx, wheel_cy, center_r, 24, [24, 18, 16, 240]);
+        hud.circle_ring(
+            wheel_cx,
+            wheel_cy,
+            center_r - 1.5,
+            center_r + 1.5,
+            24,
+            class_rim,
+        );
+    }
+    let lv_lbl = format!("Lv.{} {}", world.hero.level, world.hero.class.name_zh());
+    let lsc = scale * 0.62;
+    let lvw = hud.measure_text(&lv_lbl, lsc);
+    hud.rect(
+        wheel_cx - lvw * 0.5 - 5.0,
+        wheel_cy + center_r - 5.0 * scale,
+        lvw + 10.0,
+        hud.text_height(lsc) + 3.0,
+        [10, 8, 12, 232],
+    );
+    hud.text(
+        wheel_cx - lvw * 0.5,
+        wheel_cy + center_r - 4.0 * scale,
+        lsc,
+        &lv_lbl,
+        [248, 224, 142, 255],
+    );
+
+    // 12 circular equipment nodes around the clock face
+    let node_r = (16.0 * scale).clamp(13.0, 21.0);
+    for (wi, &slot) in WHEEL_SLOTS.iter().enumerate() {
+        let ang = -std::f32::consts::FRAC_PI_2
+            + (wi as f32 / WHEEL_SLOTS.len() as f32) * std::f32::consts::TAU;
+        let nx = wheel_cx + ang.cos() * wheel_r;
+        let ny = wheel_cy + ang.sin() * wheel_r;
+        let selected = ui.tab != 2 && wi == (ui.wheel_slot % WHEEL_SLOTS.len());
+        let eq = world.hero.inventory.equipped_at(slot);
+        let matches = bag_indices_for_slot(world, slot);
+        let has_upgrade = matches.iter().any(|&bi| {
+            world
+                .hero
+                .inventory
+                .bag
+                .get(bi)
+                .is_some_and(|it| world.hero.compare_item(it).is_net_upgrade())
+        });
+        let rim = if let Some(it) = eq {
+            rgba_u8(it.rarity.color_rgba())
+        } else {
+            [92, 82, 70, 210]
+        };
+
+        if selected {
+            let glow_col = if ui.tab == 0 {
+                [255, 206, 86, 95]
+            } else {
+                [182, 148, 76, 65]
+            };
+            hud.circle_disc(nx, ny, node_r + 5.5 * scale, 20, glow_col);
+        }
+        hud.circle_disc(nx, ny, node_r + 1.0, 20, [14, 11, 13, 240]);
+        let icon_sz = node_r * 1.52;
+        if !draw_slot_icon(
+            hud,
+            ui_sprites,
+            slot,
+            nx - icon_sz * 0.5,
+            ny - icon_sz * 0.5,
+            icon_sz,
+            rim,
+        ) {
+            let short = slot.label_zh();
+            let sw0 = hud.measure_text(short, scale * 0.50);
+            hud.text(nx - sw0 * 0.5, ny - 5.0 * scale, scale * 0.50, short, rim);
+        }
+        hud.circle_ring(
+            nx,
+            ny,
+            node_r - 1.2,
+            node_r + if selected { 2.4 } else { 1.2 },
+            20,
+            if selected { [255, 224, 112, 255] } else { rim },
+        );
+        // Bright green upgrade pip ▲ when bag has a stronger item for this slot!
+        if has_upgrade {
+            let ux = nx + node_r * 0.65;
+            let uy = ny - node_r * 0.72;
+            hud.circle_disc(ux, uy, 5.5 * scale, 12, [14, 62, 22, 240]);
+            hud.text(
+                ux - 3.6 * scale,
+                uy - 5.5 * scale,
+                scale * 0.54,
+                "▲",
+                [96, 255, 128, 255],
+            );
+        } else if !matches.is_empty() {
+            let ux = nx + node_r * 0.65;
+            let uy = ny - node_r * 0.72;
+            hud.circle_disc(ux, uy, 5.0 * scale, 12, [28, 24, 18, 232]);
+            let cnt = format!("{}", matches.len());
+            let cw = hud.measure_text(&cnt, scale * 0.48);
+            hud.text(
+                ux - cw * 0.5,
+                uy - 4.8 * scale,
+                scale * 0.48,
+                &cnt,
+                [238, 214, 152, 255],
+            );
+        }
+    }
+
+    // 3 compact Switch Total Stat Pills directly below the radial wheel (Damage / Toughness / Recovery)
+    let pill_y = (wheel_cy + wheel_r + 28.0 * scale).min(body_y + body_h - 32.0 * scale);
+    let pill_gap = 6.0 * scale;
+    let pill_w = ((left_w - 24.0 * scale - pill_gap * 2.0) / 3.0).max(52.0);
+    let pill_h = 30.0 * scale;
+    let pill_x0 = px + 14.0 * scale;
+    let stats_pills = [
+        (
+            "伤害",
+            format!("{:.0}", world.hero.stats.dps),
+            [255, 198, 108, 255],
+        ),
+        (
+            "坚韧",
+            format!("{:.0}", world.hero.stats.toughness()),
+            [128, 208, 255, 255],
+        ),
+        (
+            "恢复",
+            format!("{:.0}", world.hero.stats.recovery()),
+            [112, 242, 148, 255],
+        ),
+    ];
+    for (pi, (lbl, val, col)) in stats_pills.iter().enumerate() {
+        let bx = pill_x0 + pi as f32 * (pill_w + pill_gap);
+        hud.rect(bx, pill_y, pill_w, pill_h, [16, 13, 16, 224]);
+        hud.rect_outline(bx, pill_y, pill_w, pill_h, 1.0, [118, 94, 54, 195]);
+        let lw = hud.measure_text(lbl, scale * 0.58);
+        hud.text(
+            bx + (pill_w - lw) * 0.5,
+            pill_y + 2.5 * scale,
+            scale * 0.58,
+            lbl,
+            [198, 186, 160, 235],
+        );
+        let vw = hud.measure_text(val, scale * 0.78);
+        hud.text(
+            bx + (pill_w - vw) * 0.5,
+            pill_y + 13.5 * scale,
+            scale * 0.78,
+            val,
+            *col,
+        );
+    }
+
+    // ── RIGHT: Slot Inspector + Matching Bag Picker + Big Green/Red Stat Comparison ──
+    hud.rect(right_x, body_y, right_w, body_h, [14, 11, 13, 212]);
+    hud.rect_outline(right_x, body_y, right_w, body_h, 1.1, [126, 98, 56, 205]);
+
+    let rx = right_x + 10.0 * scale;
+    let rw = right_w - 20.0 * scale;
+    let cmp_h = 68.0 * scale;
+    let cmp_y = body_y + body_h - cmp_h - 8.0 * scale;
+
+    let preview_item: Option<&ItemInstance> = if ui.tab == 2 {
+        // All Bag visual icon-card view
+        let hdr = "全部背包（选中按 A 直接穿戴）";
+        hud.text(
+            rx,
+            body_y + 7.0 * scale,
+            scale * 0.72,
+            hdr,
+            [242, 214, 136, 255],
+        );
+        let list_y = body_y + 26.0 * scale;
+        let list_h = (cmp_y - list_y - 6.0 * scale).max(60.0);
+        let row_h = 28.0 * scale;
+        let cols = 2usize;
+        let max_rows = (list_h / (row_h + 4.0 * scale)).floor().max(1.0) as usize;
+        let cap = max_rows * cols;
+        let cur_row = ui.cursor / cols;
+        let start_row = cur_row.saturating_sub(max_rows.saturating_sub(1));
+        let start_i = start_row * cols;
+        let cell_w = (rw - 6.0 * scale) * 0.5;
+        if world.hero.inventory.bag.is_empty() {
+            hud.text(
+                rx + 6.0,
+                list_y + 16.0,
+                scale * 0.74,
+                "背包空空如也",
+                [156, 148, 138, 220],
+            );
+        } else {
+            for (vi, (bi, it)) in world
+                .hero
+                .inventory
+                .bag
+                .iter()
+                .enumerate()
+                .skip(start_i)
+                .take(cap)
+                .enumerate()
+            {
+                let c = vi % cols;
+                let r = vi / cols;
+                let cx = rx + c as f32 * (cell_w + 6.0 * scale);
+                let cy = list_y + r as f32 * (row_h + 4.0 * scale);
+                let sel = bi == ui.cursor;
+                let rc = rgba_u8(it.rarity.color_rgba());
+                hud.rect(
+                    cx,
+                    cy,
+                    cell_w,
+                    row_h,
+                    if sel {
+                        [44, 30, 18, 240]
+                    } else {
+                        [20, 17, 20, 220]
+                    },
+                );
+                hud.rect(cx, cy, 3.0, row_h, rc);
+                hud.rect_outline(
+                    cx,
+                    cy,
+                    cell_w,
+                    row_h,
+                    if sel { 1.6 } else { 0.9 },
+                    if sel {
+                        [255, 224, 112, 255]
+                    } else {
+                        [82, 68, 48, 180]
+                    },
+                );
+                let isz = row_h - 6.0 * scale;
+                draw_slot_icon(
+                    hud,
+                    ui_sprites,
+                    it.slot,
+                    cx + 6.0 * scale,
+                    cy + 3.0 * scale,
+                    isz,
+                    rc,
+                );
+                let delta = world.hero.compare_item(it);
+                let badge = if delta.is_net_upgrade() {
+                    "▲"
+                } else if delta.dmg_pct < -0.5 {
+                    "▼"
+                } else {
+                    ""
+                };
+                let tx = cx + isz + 10.0 * scale;
+                hud.text(tx, cy + 3.0 * scale, scale * 0.60, &it.display_name(), rc);
+                hud.text(
+                    tx,
+                    cy + 14.5 * scale,
+                    scale * 0.52,
+                    it.slot.label_zh(),
+                    [184, 176, 160, 220],
+                );
+                if !badge.is_empty() {
+                    let bcol = if badge == "▲" {
+                        [92, 248, 122, 255]
+                    } else {
+                        [255, 92, 86, 255]
+                    };
+                    hud.text(
+                        cx + cell_w - 13.0 * scale,
+                        cy + 6.0 * scale,
+                        scale * 0.68,
+                        badge,
+                        bcol,
+                    );
+                }
+            }
+        }
+        world.hero.inventory.bag.get(ui.cursor)
+    } else {
+        // Radial Wheel Slot Inspector: Top Equipped Tile + Matching Bag Items
+        let slot_hdr = format!("{}槽位", sel_slot.label_zh());
+        hud.text(
+            rx,
+            body_y + 6.0 * scale,
+            scale * 0.78,
+            &slot_hdr,
+            [246, 214, 128, 255],
+        );
+        let eq_y = body_y + 25.0 * scale;
+        let eq_h = 42.0 * scale;
+        hud.rect(rx, eq_y, rw, eq_h, [22, 18, 16, 228]);
+        if let Some(eq) = world.hero.inventory.equipped_at(sel_slot) {
+            let rc = rgba_u8(eq.rarity.color_rgba());
+            hud.rect(rx, eq_y, 3.5, eq_h, rc);
+            hud.rect_outline(rx, eq_y, rw, eq_h, 1.0, rc);
+            let isz = eq_h - 10.0 * scale;
+            draw_slot_icon(
+                hud,
+                ui_sprites,
+                sel_slot,
+                rx + 8.0 * scale,
+                eq_y + 5.0 * scale,
+                isz,
+                rc,
+            );
+            let tx = rx + isz + 14.0 * scale;
+            hud.text(tx, eq_y + 5.0 * scale, scale * 0.72, &eq.display_name(), rc);
+            let stat_line = if eq.dmg_max > 0.0 {
+                format!(
+                    "当前已装备 · 攻击 {:.0}-{:.0} · 攻速 {:.1}",
+                    eq.dmg_min, eq.dmg_max, eq.aps
+                )
+            } else {
+                format!("当前已装备 · 护甲 {:.0}", eq.armor)
+            };
+            hud.text(
+                tx,
+                eq_y + 22.0 * scale,
+                scale * 0.58,
+                &stat_line,
+                [214, 206, 188, 235],
+            );
+        } else {
+            hud.rect_outline(rx, eq_y, rw, eq_h, 1.0, [84, 74, 62, 180]);
+            let isz = eq_h - 10.0 * scale;
+            draw_slot_icon(
+                hud,
+                ui_sprites,
+                sel_slot,
+                rx + 8.0 * scale,
+                eq_y + 5.0 * scale,
+                isz,
+                [100, 92, 82, 200],
+            );
+            hud.text(
+                rx + isz + 14.0 * scale,
+                eq_y + 13.0 * scale,
+                scale * 0.68,
+                "当前未装备",
+                [152, 144, 134, 225],
+            );
+        }
+
+        let sub_y = eq_y + eq_h + 7.0 * scale;
+        let sub_lbl = if slot_matches.is_empty() {
+            "背包中无该槽位可替换装备".to_string()
+        } else if ui.tab == 1 {
+            "选择替换装备（按 A 装备，← 返回轮盘）".to_string()
+        } else {
+            format!("背包可替换装备 ({}) — 按 A 进入选择", slot_matches.len())
+        };
+        hud.text(
+            rx,
+            sub_y,
+            scale * 0.62,
+            &sub_lbl,
+            if ui.tab == 1 {
+                [255, 226, 118, 255]
+            } else {
+                [196, 188, 172, 235]
+            },
+        );
+
+        let list_y = sub_y + 17.0 * scale;
+        let list_h = (cmp_y - list_y - 6.0 * scale).max(36.0);
+        let row_h = 28.0 * scale;
+        let max_vis = (list_h / (row_h + 4.0 * scale)).floor().max(1.0) as usize;
+        let start = if ui.tab == 1 {
+            ui.cursor.saturating_sub(max_vis.saturating_sub(1))
+        } else {
+            0
+        };
+        for (vi, &bag_idx) in slot_matches.iter().skip(start).take(max_vis).enumerate() {
+            let idx = start + vi;
+            let Some(it) = world.hero.inventory.bag.get(bag_idx) else {
+                continue;
+            };
+            let ry = list_y + vi as f32 * (row_h + 4.0 * scale);
+            let sel = (ui.tab == 1 && idx == ui.cursor) || (ui.tab == 0 && idx == 0);
+            let rc = rgba_u8(it.rarity.color_rgba());
+            hud.rect(
+                rx,
+                ry,
+                rw,
+                row_h,
+                if sel {
+                    [44, 30, 18, 238]
+                } else {
+                    [20, 17, 20, 215]
+                },
+            );
+            hud.rect(rx, ry, 3.0, row_h, rc);
+            hud.rect_outline(
+                rx,
+                ry,
+                rw,
+                row_h,
+                if sel && ui.tab == 1 { 1.6 } else { 0.9 },
+                if sel {
+                    [255, 222, 108, 255]
+                } else {
+                    [82, 68, 48, 175]
+                },
+            );
+            let isz = row_h - 6.0 * scale;
+            draw_slot_icon(
+                hud,
+                ui_sprites,
+                it.slot,
+                rx + 6.0 * scale,
+                ry + 3.0 * scale,
+                isz,
+                rc,
+            );
+            let tx = rx + isz + 12.0 * scale;
+            hud.text(tx, ry + 4.0 * scale, scale * 0.66, &it.display_name(), rc);
+            let primary = if it.dmg_max > 0.0 {
+                format!("攻击 {:.0}-{:.0}", it.dmg_min, it.dmg_max)
+            } else {
+                format!("护甲 {:.0}", it.armor)
+            };
+            hud.text(
+                tx,
+                ry + 16.0 * scale,
+                scale * 0.54,
+                &primary,
+                [196, 190, 174, 225],
+            );
+
+            let delta = world.hero.compare_item(it);
+            let (tag, col) = if delta.is_net_upgrade() {
+                (
+                    format!("▲ +{:.0}%", delta.dmg_pct.max(delta.tough_pct).max(1.0)),
+                    [92, 246, 122, 255],
+                )
+            } else if delta.dmg_pct < -0.5 || delta.tough_pct < -0.5 {
+                (
+                    format!("▼ {:.0}%", delta.dmg_pct.min(delta.tough_pct)),
+                    [255, 92, 86, 255],
+                )
+            } else {
+                ("━ 持平".to_string(), [168, 166, 158, 225])
+            };
+            let tw = hud.measure_text(&tag, scale * 0.64);
+            hud.text(
+                rx + rw - tw - 8.0 * scale,
+                ry + 7.5 * scale,
+                scale * 0.64,
+                &tag,
+                col,
+            );
+        }
+
+        let pick_idx = if ui.tab == 1 { ui.cursor } else { 0 };
+        slot_matches
+            .get(pick_idx)
+            .and_then(|&bi| world.hero.inventory.bag.get(bi))
+    };
+
+    // Bottom Switch 3-Metric Comparison Box (`▲伤害` / `▼坚韧` / `▲恢复`)
+    hud.rect(rx, cmp_y, rw, cmp_h, [10, 9, 12, 232]);
+    hud.rect_outline(rx, cmp_y, rw, cmp_h, 1.0, [138, 108, 60, 210]);
+    if let Some(cand) = preview_item {
+        let d: ItemCompareDelta = world.hero.compare_item(cand);
+        let rc = rgba_u8(cand.rarity.color_rgba());
+        let title_str = format!("换装对比 · {}", cand.display_name());
+        hud.text(
+            rx + 8.0 * scale,
+            cmp_y + 4.0 * scale,
+            scale * 0.64,
+            &title_str,
+            rc,
+        );
+        let tile_y = cmp_y + 19.0 * scale;
+        let tile_h = 33.0 * scale;
+        let gap = 6.0 * scale;
+        let tw = ((rw - 16.0 * scale - gap * 2.0) / 3.0).max(52.0);
+        draw_compare_arrow_tile(
+            hud,
+            rx + 8.0 * scale,
+            tile_y,
+            tw,
+            tile_h,
+            "伤害",
+            d.dmg_pct,
+            scale,
+        );
+        draw_compare_arrow_tile(
+            hud,
+            rx + 8.0 * scale + tw + gap,
+            tile_y,
+            tw,
+            tile_h,
+            "坚韧",
+            d.tough_pct,
+            scale,
+        );
+        draw_compare_arrow_tile(
+            hud,
+            rx + 8.0 * scale + (tw + gap) * 2.0,
+            tile_y,
+            tw,
+            tile_h,
+            "恢复",
+            d.recov_pct,
+            scale,
+        );
+        if !cand.affixes.is_empty() {
+            let af_str: String = cand
+                .affixes
+                .iter()
+                .take(2)
+                .map(|a| a.kind.format_zh(a.value))
+                .collect::<Vec<_>>()
+                .join("  ·  ");
+            hud.text(
+                rx + 8.0 * scale,
+                tile_y + tile_h + 2.5 * scale,
+                scale * 0.54,
+                &af_str,
+                [148, 198, 255, 240],
+            );
+        }
+    } else {
+        hud.text(
+            rx + 10.0 * scale,
+            cmp_y + 24.0 * scale,
+            scale * 0.68,
+            "旋转轮盘查看槽位 · 击杀怪物掉落装备后可在此直观对比属性",
+            [168, 162, 148, 225],
+        );
+    }
+
+    // Footer key legend
+    let foot = "方向:转轮盘/选装备  A:进入/装备  L1:轮盘/全背包  Y:一键分解白蓝  R1:切面板  B:关闭";
+    let fsc = scale * 0.62;
+    let fw = hud.measure_text(foot, fsc);
+    hud.text(
+        px + (pw - fw) * 0.5,
+        py + ph - 19.0 * scale,
+        fsc,
+        foot,
+        [212, 196, 154, 240],
+    );
 }
 
 pub(crate) fn draw_wrapped_text(

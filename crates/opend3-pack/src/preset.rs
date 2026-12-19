@@ -368,7 +368,7 @@ pub fn load_area_preset(arc: &CascArchive, area: &str) -> Result<AreaPreset, Str
                 spawn_hint: Some([158.0, 78.0]),
                 default_yaw: 45.0,
                 default_pitch: 46.0,
-                default_dist: 62.0,
+                default_dist: 44.0,
                 clear_rgba: [0.06, 0.08, 0.11, 1.0],
             })
         }
@@ -388,7 +388,7 @@ pub fn load_area_preset(arc: &CascArchive, area: &str) -> Result<AreaPreset, Str
                 spawn_hint: None,
                 default_yaw: 45.0,
                 default_pitch: 48.0,
-                default_dist: 48.0,
+                default_dist: 38.0,
                 clear_rgba: [0.04, 0.04, 0.05, 1.0],
             })
         }
@@ -408,7 +408,7 @@ pub fn load_area_preset(arc: &CascArchive, area: &str) -> Result<AreaPreset, Str
                 spawn_hint: None,
                 default_yaw: 45.0,
                 default_pitch: 48.0,
-                default_dist: 68.0,
+                default_dist: 42.0,
                 clear_rgba: [0.03, 0.04, 0.06, 1.0],
             })
         }
@@ -428,7 +428,7 @@ pub fn load_area_preset(arc: &CascArchive, area: &str) -> Result<AreaPreset, Str
                 spawn_hint: None,
                 default_yaw: 45.0,
                 default_pitch: 48.0,
-                default_dist: 52.0,
+                default_dist: 40.0,
                 clear_rgba: [0.04, 0.03, 0.03, 1.0],
             })
         }
@@ -461,7 +461,7 @@ pub fn load_area_preset(arc: &CascArchive, area: &str) -> Result<AreaPreset, Str
                 spawn_hint: Some([220.0, 220.0]),
                 default_yaw: 45.0,
                 default_pitch: 46.0,
-                default_dist: 64.0,
+                default_dist: 42.0,
                 clear_rgba: [0.05, 0.06, 0.09, 1.0],
             })
         }

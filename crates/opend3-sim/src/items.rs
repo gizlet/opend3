@@ -718,6 +718,78 @@ impl DerivedStats {
         s.dps = avg * s.aps * (1.0 + s.crit_chance * s.crit_damage);
         s
     }
+
+    /// Diablo III sheet Toughness (Effective HP taking Armor + All Resist into account).
+    pub fn toughness(&self) -> f32 {
+        let armor_dr = self.armor / (self.armor + 120.0);
+        let res_dr = self.all_resist / (self.all_resist + 120.0);
+        let mitig = ((1.0 - armor_dr) * (1.0 - res_dr)).max(0.10);
+        self.max_hp / mitig
+    }
+
+    /// Diablo III sheet Recovery (effective healing per second from Life on Hit + base regen).
+    pub fn recovery(&self) -> f32 {
+        let base_regen = self.max_hp * 0.015;
+        let loh_hps = self.life_on_hit * self.aps * 1.4;
+        let armor_dr = self.armor / (self.armor + 120.0);
+        (base_regen + loh_hps) / (1.0 - armor_dr).max(0.15)
+    }
+}
+
+/// Percentage stat changes shown by Nintendo Switch's green/red comparison arrows
+/// (`▲伤害` / `▼坚韧` / `▲恢复`) when previewing a candidate item in a slot.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ItemCompareDelta {
+    pub dmg_pct: f32,
+    pub tough_pct: f32,
+    pub recov_pct: f32,
+}
+
+impl ItemCompareDelta {
+    pub fn is_net_upgrade(self) -> bool {
+        self.dmg_pct + self.tough_pct * 0.55 + self.recov_pct * 0.25 > 0.5
+    }
+}
+
+pub fn compare_item_deltas(
+    level: u32,
+    inv: &Inventory,
+    default_weapon_app_sno: i32,
+    primary_attr_idx: u8,
+    base: [f32; 4],
+    growth: [f32; 4],
+    candidate: &ItemInstance,
+) -> ItemCompareDelta {
+    let cur = DerivedStats::compute_for_class(
+        level,
+        inv,
+        default_weapon_app_sno,
+        primary_attr_idx,
+        base,
+        growth,
+    );
+    let mut sim = inv.clone();
+    sim.equipped[candidate.slot as usize] = Some(candidate.clone());
+    let next = DerivedStats::compute_for_class(
+        level,
+        &sim,
+        default_weapon_app_sno,
+        primary_attr_idx,
+        base,
+        growth,
+    );
+    let pct = |a: f32, b: f32| -> f32 {
+        if a.abs() < 1e-3 {
+            0.0
+        } else {
+            ((b - a) / a) * 100.0
+        }
+    };
+    ItemCompareDelta {
+        dmg_pct: pct(cur.dps, next.dps),
+        tough_pct: pct(cur.toughness(), next.toughness()),
+        recov_pct: pct(cur.recovery(), next.recovery()),
+    }
 }
 
 pub fn next_rand_u64(state: &mut u64) -> u64 {
@@ -1009,5 +1081,86 @@ mod tests {
         let recipes = default_craft_recipes();
         let crafted = inv.craft(&recipes[1], 2, &templates, &mut rng).unwrap();
         assert_eq!(crafted.rarity, ItemRarity::Rare);
+    }
+
+    #[test]
+    fn compare_item_deltas_computes_upgrade_and_downgrade() {
+        let mut inv = Inventory::new();
+        let weak = ItemInstance {
+            uid: 1,
+            template_id: "sword_1".into(),
+            name: "生锈短剑".into(),
+            slot: EquipSlot::Weapon,
+            rarity: ItemRarity::Common,
+            item_level: 1,
+            req_level: 1,
+            app_sno: -1,
+            dmg_min: 10.0,
+            dmg_max: 14.0,
+            aps: 1.2,
+            armor: 0.0,
+            affixes: Vec::new(),
+            sell_value: 10,
+        };
+        let strong = ItemInstance {
+            uid: 2,
+            template_id: "sword_2".into(),
+            name: "传奇巨刃".into(),
+            slot: EquipSlot::Weapon,
+            rarity: ItemRarity::Legendary,
+            item_level: 8,
+            req_level: 1,
+            app_sno: -1,
+            dmg_min: 38.0,
+            dmg_max: 56.0,
+            aps: 1.4,
+            armor: 12.0,
+            affixes: vec![
+                ItemAffix {
+                    kind: AffixKind::Strength,
+                    value: 22.0,
+                },
+                ItemAffix {
+                    kind: AffixKind::Vitality,
+                    value: 18.0,
+                },
+                ItemAffix {
+                    kind: AffixKind::LifeOnHit,
+                    value: 14.0,
+                },
+            ],
+            sell_value: 200,
+        };
+        inv.equipped[EquipSlot::Weapon as usize] = Some(weak.clone());
+        let up = compare_item_deltas(
+            5,
+            &inv,
+            -1,
+            0,
+            [10.0, 8.0, 8.0, 9.0],
+            [3.0, 1.0, 1.0, 2.0],
+            &strong,
+        );
+        assert!(
+            up.dmg_pct > 25.0,
+            "expected big DPS upgrade, got {}",
+            up.dmg_pct
+        );
+        assert!(up.tough_pct > 5.0);
+        assert!(up.recov_pct > 20.0);
+        assert!(up.is_net_upgrade());
+
+        inv.equipped[EquipSlot::Weapon as usize] = Some(strong);
+        let down = compare_item_deltas(
+            5,
+            &inv,
+            -1,
+            0,
+            [10.0, 8.0, 8.0, 9.0],
+            [3.0, 1.0, 1.0, 2.0],
+            &weak,
+        );
+        assert!(down.dmg_pct < -20.0);
+        assert!(!down.is_net_upgrade());
     }
 }

@@ -7,9 +7,9 @@ use opend3_formats::NAV_CELL_SIZE;
 
 use crate::formula::{eval_power_damage_mult, FormulaEnv};
 use crate::items::{
-    default_craft_recipes, roll_item_for_slot, roll_random_drop_slot, roll_rarity,
-    roll_vendor_stock, DerivedStats, DropKind, EquipSlot, GroundDrop, Inventory, ItemInstance,
-    ItemRarity, ItemTemplate,
+    compare_item_deltas, default_craft_recipes, roll_item_for_slot, roll_random_drop_slot,
+    roll_rarity, roll_vendor_stock, DerivedStats, DropKind, EquipSlot, GroundDrop, Inventory,
+    ItemCompareDelta, ItemInstance, ItemRarity, ItemTemplate,
 };
 use crate::quest::{QuestEvent, QuestLog};
 use crate::save::{SaveData, SAVE_FORMAT_VERSION};
@@ -23,6 +23,9 @@ pub const HERO_WW_SPEED: f32 = 21.0;
 pub const HERO_DASH_SPEED: f32 = 86.0;
 pub const HERO_DASH_DURATION: f32 = 0.24;
 pub const HERO_DASH_COOLDOWN: f32 = 2.8;
+pub const HERO_DODGE_SPEED: f32 = 66.0;
+pub const HERO_DODGE_DURATION: f32 = 0.34;
+pub const HERO_DODGE_COOLDOWN: f32 = 1.05;
 pub const HERO_POTION_COOLDOWN: f32 = 8.0;
 pub const HERO_CLEAVE_DURATION: f32 = 0.44;
 pub const HERO_CLEAVE_HIT_TIME: f32 = 0.17;
@@ -227,6 +230,10 @@ pub struct HeroSim {
     pub dash_dmg_mult: f32,
     pub dash_knockback: f32,
     pub dash_hit_ids: Vec<u32>,
+    /// Nintendo Switch right-stick dodge roll state (evasive roll with i-frames).
+    pub dodge_timer: f32,
+    pub dodge_cd: f32,
+    pub dodge_dir: [f32; 2],
     pub buff_timer: f32,
     pub buff_dmg_bonus: f32,
     pub buff_armor_bonus: f32,
@@ -286,6 +293,9 @@ impl HeroSim {
             dash_dmg_mult: 1.15,
             dash_knockback: 5.5,
             dash_hit_ids: Vec::new(),
+            dodge_timer: 0.0,
+            dodge_cd: 0.0,
+            dodge_dir: [1.0, 0.0],
             buff_timer: 0.0,
             buff_dmg_bonus: 0.0,
             buff_armor_bonus: 0.0,
@@ -477,6 +487,21 @@ impl HeroSim {
             return self.class.accent_rgba();
         };
         rune_modifier(self.skill_runes[slot], sk.color).0
+    }
+
+    /// Compute Switch-style green/red comparison percentages (`伤害 / 坚韧 / 恢复`) if `item`
+    /// were equipped into its matching slot.
+    pub fn compare_item(&self, item: &ItemInstance) -> ItemCompareDelta {
+        let (base, growth) = self.class.base_and_growth_stats();
+        compare_item_deltas(
+            self.level,
+            &self.inventory,
+            self.default_weapon_app_sno,
+            self.class.primary_attr_idx(),
+            base,
+            growth,
+            item,
+        )
     }
 
     pub fn recompute_stats(&mut self, exp_table: &[u32]) {
@@ -716,6 +741,7 @@ pub enum SoundEvent {
     QuestComplete,
     Footstep,
     Swing,
+    Dodge,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -839,6 +865,8 @@ pub struct CombatInput {
     pub skill3_pressed: bool,
     pub skill4_pressed: bool,
     pub skill5_pressed: bool,
+    /// World-space Switch right-stick dodge roll vector (`[0.0, 0.0]` when not triggered).
+    pub dodge_dir: [f32; 2],
     pub potion_pressed: bool,
     pub pickup_pressed: bool,
     pub dt: f32,
@@ -905,6 +933,8 @@ impl CombatWorld {
         hero.state_time = 0.0;
         hero.dash_timer = 0.0;
         hero.dash_hit_ids.clear();
+        hero.dodge_timer = 0.0;
+        hero.dodge_cd = 0.0;
         if is_town {
             hero.full_heal();
         }
@@ -1812,6 +1842,7 @@ impl CombatWorld {
             *cd = (*cd - dt).max(0.0);
         }
         self.hero.dash_cd = self.hero.skill_cds[2];
+        self.hero.dodge_cd = (self.hero.dodge_cd - dt).max(0.0);
         self.hero.potion_cd = (self.hero.potion_cd - dt).max(0.0);
         self.hero.hit_flash = (self.hero.hit_flash - dt).max(0.0);
         self.hero.invuln_timer = (self.hero.invuln_timer - dt).max(0.0);
@@ -1909,6 +1940,43 @@ impl CombatWorld {
         } else {
             (0.0, 0.0)
         };
+
+        // Active Switch Right-Stick Dodge Roll (evasive tumble with i-frames).
+        if self.hero.dodge_timer > 0.0 {
+            self.hero.dodge_timer = (self.hero.dodge_timer - dt).max(0.0);
+            let dir = self.hero.dodge_dir;
+            let moved = slide_move(
+                &self.nav,
+                &mut self.hero.pos,
+                dir[0],
+                dir[1],
+                HERO_DODGE_SPEED,
+                dt,
+            );
+            if self.hero.dodge_timer <= 0.0 || !moved {
+                self.hero.dodge_timer = 0.0;
+                self.hero.set_state(AnimState::Idle);
+            }
+            return;
+        }
+
+        // Trigger Switch Right-Stick Dodge Roll (`dodge_dir` non-zero and off cooldown).
+        let dlen = (input.dodge_dir[0] * input.dodge_dir[0]
+            + input.dodge_dir[1] * input.dodge_dir[1])
+            .sqrt();
+        if dlen > 0.15 && self.hero.dodge_cd <= 0.0 && self.hero.dash_timer <= 0.0 {
+            let dir = [input.dodge_dir[0] / dlen, input.dodge_dir[1] / dlen];
+            self.hero.dodge_dir = dir;
+            self.hero.dodge_timer = HERO_DODGE_DURATION;
+            self.hero.dodge_cd = HERO_DODGE_COOLDOWN;
+            self.hero.invuln_timer = self.hero.invuln_timer.max(HERO_DODGE_DURATION + 0.06);
+            self.hero.yaw = dir[1].atan2(dir[0]);
+            self.hero.set_state(AnimState::Dash);
+            self.sound_events.push(SoundEvent::Dodge);
+            let p = self.hero.pos;
+            self.spawn_ring(p, 1.2, 6.2, [0.88, 0.82, 0.72, 0.52], 0.24);
+            return;
+        }
 
         // Active Dash (from any class's Dash skill)
         if self.hero.dash_timer > 0.0 {
@@ -3611,6 +3679,7 @@ impl CombatWorld {
                     skill3_pressed: false,
                     skill4_pressed: tick == 10,
                     skill5_pressed: tick == 20,
+                    dodge_dir: [0.0, 0.0],
                     potion_pressed: self.hero.hp < self.hero.max_hp * 0.6,
                     pickup_pressed: false,
                     dt: 1.0 / 30.0,
@@ -3804,6 +3873,7 @@ impl CombatWorld {
                         skill3_pressed: tick == 14 || tick == 110,
                         skill4_pressed: tick == 20,
                         skill5_pressed: tick == 26,
+                        dodge_dir: [0.0, 0.0],
                         potion_pressed: self.hero.hp < self.hero.max_hp * 0.65,
                         pickup_pressed: false,
                         dt: 1.0 / 30.0,
@@ -4143,6 +4213,7 @@ impl CombatWorld {
                 skill3_pressed: tick.is_multiple_of(120) && d <= 20.0,
                 skill4_pressed: tick.is_multiple_of(180),
                 skill5_pressed: tick.is_multiple_of(240),
+                dodge_dir: [0.0, 0.0],
                 potion_pressed: self.hero.hp < self.hero.max_hp * 0.75,
                 pickup_pressed: false,
                 dt: 1.0 / 30.0,
@@ -4396,5 +4467,41 @@ mod tests {
         assert_eq!(world.shake_timer, 0.0);
         assert_eq!(world.shake_offset(0.5), [0.0, 0.0]);
         assert!(world.hero.potion_cd < 3.0);
+    }
+
+    #[test]
+    fn dodge_roll_grants_iframes_and_moves_hero() {
+        let nav = flat_nav(30, 30);
+        let mut world = CombatWorld::new(nav, "cathedral".into(), [35.0, 35.0, 0.0], None);
+        let start_x = world.hero.pos[0];
+        let start_hp = world.hero.hp;
+
+        // Flick right stick +X to initiate Switch dodge roll
+        world.step(CombatInput {
+            dodge_dir: [1.0, 0.0],
+            dt: 1.0 / 30.0,
+            ..Default::default()
+        });
+        assert!(world.hero.dodge_timer > 0.0);
+        assert!(world.hero.dodge_cd > 0.5);
+        assert!(world.hero.invuln_timer >= HERO_DODGE_DURATION);
+
+        // Incoming monster hit during dodge roll is completely negated by i-frames
+        world.apply_damage_to_hero(80.0);
+        assert_eq!(world.hero.hp, start_hp);
+
+        // Step through the roll and confirm forward displacement
+        for _ in 0..12 {
+            world.step(CombatInput {
+                dt: 1.0 / 30.0,
+                ..Default::default()
+            });
+        }
+        assert!(
+            world.hero.pos[0] > start_x + 12.0,
+            "dodge roll should propel hero forward, moved {}",
+            world.hero.pos[0] - start_x
+        );
+        assert_eq!(world.hero.dodge_timer, 0.0);
     }
 }

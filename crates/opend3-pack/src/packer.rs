@@ -128,10 +128,10 @@ impl PackOptions {
                 lightmap_max_dim: 512,
                 floor_bake_size: 1024,
                 chunk_size: 120.0,
-                scene_qem_ratio: 0.72,
-                scene_qem_err: 0.18,
-                prop_qem_ratio: 0.80,
-                prop_qem_err: 0.10,
+                scene_qem_ratio: 0.80,
+                scene_qem_err: 0.12,
+                prop_qem_ratio: 0.88,
+                prop_qem_err: 0.06,
                 locale: None,
                 limit_scenes: None,
                 split_gzla: false,
@@ -382,7 +382,7 @@ pub fn build_pack<P: AsRef<Path>>(
                 spawn_hint: None,
                 default_yaw: 45.0,
                 default_pitch: 48.0,
-                default_dist: 68.0,
+                default_dist: 42.0,
                 tiles: vec![tile],
                 props,
             });
@@ -604,6 +604,13 @@ pub fn build_pack<P: AsRef<Path>>(
     let mut tex_queue = TextureQueue::default();
     let mut mesh_stats = MeshOptStats::default();
     let mut packed_apps = Vec::with_capacity(needed_apps.len());
+    let mut hero_app_snos: BTreeSet<i32> = cat_summary
+        .catalog
+        .hero_anims()
+        .into_iter()
+        .map(|h| h.app_sno)
+        .collect();
+    hero_app_snos.insert(hero_app_sno);
     let animated_app_ids: BTreeSet<i32> = needed_clips.iter().map(|&(a, _)| a).collect();
     let mut parsed_skel_apps: HashMap<i32, Appearance> = HashMap::new();
     for (idx, (&app_sno, &(is_scene, single_tile))) in needed_apps.iter().enumerate() {
@@ -613,16 +620,22 @@ pub fn build_pack<P: AsRef<Path>>(
         let Ok(app) = Appearance::parse(&raw) else {
             continue;
         };
+        let is_hero_rig = !is_scene && hero_app_snos.contains(&app_sno);
         let params = MeshOptParams {
             is_scene,
             single_tile,
+            keep_armor_tiers: is_hero_rig,
             chunk_size: opts.chunk_size,
-            qem_ratio: if is_scene {
+            qem_ratio: if is_hero_rig {
+                0.94
+            } else if is_scene {
                 opts.scene_qem_ratio
             } else {
                 opts.prop_qem_ratio
             },
-            qem_max_err: if is_scene {
+            qem_max_err: if is_hero_rig {
+                0.04
+            } else if is_scene {
                 opts.scene_qem_err
             } else {
                 opts.prop_qem_err

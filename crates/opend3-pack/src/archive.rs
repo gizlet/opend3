@@ -582,7 +582,7 @@ fn encode_appearance(app: &PackedAppearance) -> Vec<u8> {
     }
     w.write_u32(app.submeshes.len() as u32);
     for sm in &app.submeshes {
-        w.write_u8(sm.alpha_mode.to_u8());
+        w.write_u8((sm.alpha_mode.to_u8() & 0x03) | (sm.armor_tag << 2));
         w.write_bool(sm.clamp_diffuse);
         w.write_opt_str(sm.diffuse_key.as_deref());
         w.write_opt_str(sm.lightmap_key.as_deref());
@@ -647,8 +647,9 @@ fn decode_appearance(buf: &[u8]) -> Result<PackedAppearance> {
     let mut submeshes = Vec::with_capacity(n_sub);
     for _ in 0..n_sub {
         let am_raw = r.read_u8()?;
-        let alpha_mode = AlphaMode::from_u8(am_raw)
+        let alpha_mode = AlphaMode::from_u8(am_raw & 0x03)
             .ok_or_else(|| PackError::InvalidData(format!("invalid alpha_mode {am_raw}")))?;
+        let armor_tag = am_raw >> 2;
         let clamp_diffuse = r.read_bool()?;
         let diffuse_key = r.read_opt_str()?;
         let lightmap_key = r.read_opt_str()?;
@@ -684,6 +685,7 @@ fn decode_appearance(buf: &[u8]) -> Result<PackedAppearance> {
         submeshes.push(PackedSubMesh {
             alpha_mode,
             clamp_diffuse,
+            armor_tag,
             diffuse_key,
             lightmap_key,
             bounds: sb,
@@ -828,6 +830,7 @@ mod tests {
             submeshes: vec![PackedSubMesh {
                 alpha_mode: AlphaMode::AlphaTest,
                 clamp_diffuse: true,
+                armor_tag: (1 << 2) | 2,
                 diffuse_key: Some("floor/abcd".into()),
                 lightmap_key: Some("lm/99".into()),
                 bounds: Aabb {
@@ -930,6 +933,7 @@ mod tests {
         let got_app = pack.read_appearance(42).unwrap();
         assert_eq!(got_app.bones.len(), 1);
         assert_eq!(got_app.right_weapon_bone, 0);
+        assert_eq!(got_app.submeshes[0].armor_tag, (1 << 2) | 2);
         let got_clip = pack.read_clip(42, 7500).unwrap();
         assert_eq!(got_clip.frame_count, 2);
         assert_eq!(got_clip.tracks[0].rot[1][2], 1000);

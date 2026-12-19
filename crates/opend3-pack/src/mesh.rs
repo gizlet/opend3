@@ -36,6 +36,9 @@ pub struct PackedSkin {
 pub struct PackedSubMesh {
     pub alpha_mode: AlphaMode,
     pub clamp_diffuse: bool,
+    /// `0` = always visible; otherwise `(part << 2) | tier` (`part` 1..=4 = Chest/Legs/Gloves/Boots,
+    /// `tier` 0..=3 = NKD/LIT/MED/HVY) for true 3D hero paperdoll armor swapping.
+    pub armor_tag: u8,
     pub diffuse_key: Option<String>,
     pub lightmap_key: Option<String>,
     pub bounds: Aabb,
@@ -60,6 +63,8 @@ pub struct MeshOptParams {
     pub is_scene: bool,
     /// When true (single-tile interiors), merge across the whole tile to minimize draw calls.
     pub single_tile: bool,
+    /// When true (playable hero rigs), preserve all 4 sculpted 3D armor tiers (`NKD/LIT/MED/HVY`).
+    pub keep_armor_tiers: bool,
     pub chunk_size: f32,
     pub qem_ratio: f32,
     pub qem_max_err: f64,
@@ -134,6 +139,7 @@ struct BucketKey {
     by: i32,
     alpha_mode: AlphaMode,
     clamp_diffuse: bool,
+    armor_tag: u8,
     is_floor: bool,
     diffuse_key: Option<String>,
     lightmap_key: Option<String>,
@@ -181,9 +187,17 @@ pub fn optimize_appearance(
         if sub.indices.len() < 3 || sub.vertices.is_empty() {
             continue;
         }
-        if !include_all && !Appearance::is_default_visible(sub) {
-            continue;
-        }
+        let armor_tag = if params.keep_armor_tiers {
+            let Some(tag) = Appearance::hero_paperdoll_tag(sub) else {
+                continue;
+            };
+            tag
+        } else {
+            if !include_all && !Appearance::is_default_visible(sub) {
+                continue;
+            }
+            0
+        };
         stats.batches_before += 1;
         stats.tris_before += sub.indices.len() / 3;
 
@@ -248,6 +262,7 @@ pub fn optimize_appearance(
                 by,
                 alpha_mode,
                 clamp_diffuse,
+                armor_tag,
                 is_floor,
                 diffuse_key: diffuse_key.clone(),
                 lightmap_key: lightmap_key.clone(),
@@ -299,6 +314,7 @@ pub fn optimize_appearance(
     sorted.sort_by(|(a, _), (b, _)| {
         a.alpha_mode
             .cmp(&b.alpha_mode)
+            .then_with(|| a.armor_tag.cmp(&b.armor_tag))
             .then_with(|| a.bx.cmp(&b.bx))
             .then_with(|| a.by.cmp(&b.by))
             .then_with(|| a.diffuse_key.cmp(&b.diffuse_key))
@@ -357,6 +373,7 @@ pub fn optimize_appearance(
             submeshes.push(PackedSubMesh {
                 alpha_mode: key.alpha_mode,
                 clamp_diffuse: key.clamp_diffuse,
+                armor_tag: key.armor_tag,
                 diffuse_key: key.diffuse_key.clone(),
                 lightmap_key: key.lightmap_key.clone(),
                 bounds: chunk.bounds,

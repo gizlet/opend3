@@ -100,6 +100,8 @@ pub struct GpuSubMesh {
     pub diffuse: TextureId,
     pub lightmap: Option<TextureId>,
     pub alpha_mode: AlphaMode,
+    pub armor_tag: u8,
+    pub visible: bool,
     pub bounds: Aabb,
     pub mat_name: String,
     pub obj_name: String,
@@ -836,6 +838,8 @@ impl Renderer {
                 diffuse,
                 lightmap,
                 alpha_mode,
+                armor_tag: 0,
+                visible: true,
                 bounds: sb,
                 mat_name: sub.mat_name.clone(),
                 obj_name: sub.obj_name.clone(),
@@ -1019,6 +1023,8 @@ impl Renderer {
                 diffuse,
                 lightmap,
                 alpha_mode: sm.alpha_mode,
+                armor_tag: sm.armor_tag,
+                visible: true,
                 bounds: sm.bounds,
                 mat_name: String::new(),
                 obj_name: String::new(),
@@ -1255,6 +1261,9 @@ impl Renderer {
                     continue;
                 }
                 for sm in &dc.appearance.submeshes {
+                    if !sm.visible {
+                        continue;
+                    }
                     let is_trans =
                         matches!(sm.alpha_mode, AlphaMode::AlphaBlend | AlphaMode::Additive);
                     if is_trans != transparent_pass {
@@ -1399,7 +1408,7 @@ impl Renderer {
                             },
                         );
                         for sm in &dc.appearance.submeshes {
-                            if matches!(sm.alpha_mode, AlphaMode::Additive) {
+                            if !sm.visible || matches!(sm.alpha_mode, AlphaMode::Additive) {
                                 continue;
                             }
                             pass.set_bindings(&Bindings {
