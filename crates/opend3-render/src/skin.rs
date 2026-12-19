@@ -49,6 +49,7 @@ struct SkinSubTemplate {
     diffuse: TextureId,
     lightmap: Option<TextureId>,
     alpha_mode: AlphaMode,
+    armor_tag: u8,
     bounds: Aabb,
 }
 
@@ -90,6 +91,7 @@ impl SkinTemplate {
                 diffuse,
                 lightmap,
                 alpha_mode: sm.alpha_mode,
+                armor_tag: sm.armor_tag,
                 bounds: pad_bounds(sm.bounds),
             });
         }
@@ -175,6 +177,8 @@ impl SkinInstance {
                 diffuse: sm.diffuse,
                 lightmap: sm.lightmap,
                 alpha_mode: sm.alpha_mode,
+                armor_tag: sm.armor_tag,
+                visible: sm.armor_tag == 0 || (sm.armor_tag & 3) == 1,
                 bounds: sm.bounds,
                 mat_name: String::new(),
                 obj_name: String::new(),
@@ -205,6 +209,30 @@ impl SkinInstance {
             last_norm_phase: 0.0,
             phase,
         })
+    }
+
+    /// Toggle 3D paperdoll armor tiers (`[chest, legs, gloves, boots]`, each `0=NKD..=3=HVY`).
+    /// Returns `true` if any submesh visibility changed (so the caller can force an immediate skin update).
+    pub fn set_armor_tiers(&mut self, tiers: [u8; 4]) -> bool {
+        let mut changed = false;
+        for sm in &mut self.appearance.submeshes {
+            let want = if sm.armor_tag == 0 {
+                true
+            } else {
+                let part = (sm.armor_tag >> 2) as usize;
+                let tier = sm.armor_tag & 3;
+                if (1..=4).contains(&part) {
+                    tiers[part - 1].min(3) == tier
+                } else {
+                    true
+                }
+            };
+            if sm.visible != want {
+                sm.visible = want;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Evaluate and upload skinned vertices at up to 30 Hz (staggered across `frame_idx`),
@@ -347,7 +375,7 @@ impl SkinInstance {
         }
 
         for (si, sm) in tmpl.submeshes.iter().enumerate() {
-            if sm.skin.len() != sm.bind_verts.len() {
+            if !self.appearance.submeshes[si].visible || sm.skin.len() != sm.bind_verts.len() {
                 continue;
             }
             let out = &mut self.scratch[si];

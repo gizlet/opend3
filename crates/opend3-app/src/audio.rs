@@ -448,6 +448,7 @@ impl GameAudio {
                 SoundEvent::QuestComplete => ("sfx_quest_complete", 0.95),
                 SoundEvent::Footstep => ("sfx_zombie_hit", 0.10),
                 SoundEvent::Swing => ("sfx_cleave", 0.24),
+                SoundEvent::Dodge => ("sfx_charge", 0.45),
             };
             self.mixer.play_cached_with(key, gain, || {
                 let (codec, raw) = pack.read(key).ok()?;

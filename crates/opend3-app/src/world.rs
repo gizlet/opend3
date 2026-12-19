@@ -79,6 +79,7 @@ const SCANCODE_RETURN: usize = 40;
 const SCANCODE_TAB: usize = 43;
 const SCANCODE_SPACE: usize = 44;
 const SCANCODE_F5: usize = 62;
+const SCANCODE_LSHIFT: usize = 225;
 
 const AREA_CYCLE: &[&str] = &[
     "tristram",
@@ -415,7 +416,7 @@ fn prepare_drlg_area(
         spawn_hint: Some(ent_hint),
         default_yaw: 45.0,
         default_pitch: 48.0,
-        default_dist: 68.0,
+        default_dist: 42.0,
         clear_rgba: [0.03, 0.035, 0.055, 1.0],
         tile_apps_meta,
         props,
@@ -518,7 +519,7 @@ impl LoadedAreaGpu {
             clear_rgba: [0.0, 0.0, 0.0, 1.0],
             default_yaw: 45.0,
             default_pitch: 46.0,
-            default_dist: 62.0,
+            default_dist: 44.0,
             spawn: [0.0; 3],
             waypoint_pos: None,
             portals: Vec::new(),
@@ -1484,6 +1485,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                         || tick == opts.sim_ticks.saturating_sub(14).max(12),
                     skill4_pressed: tick == 6,
                     skill5_pressed: tick == opts.sim_ticks.saturating_sub(8).max(16),
+                    dodge_dir: [0.0, 0.0],
                     potion_pressed: world.hero.hp < world.hero.max_hp * 0.6,
                     pickup_pressed: false,
                     dt: 1.0 / 30.0,
@@ -1792,7 +1794,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             view_max_tex,
         );
         if let Some(hs) = hero_skin.as_mut() {
-            apply_paperdoll_dye(hs, &world);
+            apply_paperdoll_dye(hs, &world, ui.panel == UiPanel::Title);
         }
         let crt = renderer.ensure_compose_rt(&mut gpu, opts.width, opts.height)?;
         let (eff_yaw, eff_pitch, eff_dist) = if ui.panel == UiPanel::Title {
@@ -1937,6 +1939,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         let mut ui_move = (0i32, 0i32);
         let mut quick_save = false;
         let mut silent_save = false;
+        let mut kbd_dodge_pressed = false;
         let mut switch_area: Option<String> = None;
         let mut force_reload_area = false;
 
@@ -2008,6 +2011,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                                 SCANCODE_5 => skill4_pressed = true,
                                 SCANCODE_6 => skill5_pressed = true,
                                 SCANCODE_F => potion_pressed = true,
+                                SCANCODE_LSHIFT => kbd_dodge_pressed = true,
                                 SCANCODE_R => respawn_pressed = true,
                                 SCANCODE_M => toggle_map = true,
                                 SCANCODE_O => {
@@ -2609,6 +2613,22 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         let wx = right.0 * sx + fwd.0 * sy;
         let wy = right.1 * sx + fwd.1 * sy;
 
+        // Nintendo Switch Right-Stick Dodge Roll (flick magnitude > 0.62) or keyboard Shift
+        let rx = inp.mapped.sticks[1].0;
+        let ry = -inp.mapped.sticks[1].1;
+        let rmag = (rx * rx + ry * ry).sqrt();
+        let dodge_dir = if rmag > 0.62 {
+            [right.0 * rx + fwd.0 * ry, right.1 * rx + fwd.1 * ry]
+        } else if kbd_dodge_pressed {
+            if wx * wx + wy * wy > 0.04 {
+                [wx, wy]
+            } else {
+                [world.hero.yaw.cos(), world.hero.yaw.sin()]
+            }
+        } else {
+            [0.0, 0.0]
+        };
+
         if !ui.is_open() {
             world.step(CombatInput {
                 move_x: wx,
@@ -2620,6 +2640,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 skill3_pressed,
                 skill4_pressed,
                 skill5_pressed,
+                dodge_dir,
                 potion_pressed,
                 pickup_pressed: false,
                 dt,
@@ -2767,8 +2788,9 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             &world,
             view_max_tex,
         );
+        let mut armor_changed = false;
         if let Some(hs) = hero_skin.as_mut() {
-            apply_paperdoll_dye(hs, &world);
+            armor_changed = apply_paperdoll_dye(hs, &world, ui.panel == UiPanel::Title);
         }
         let (eff_yaw, eff_pitch, eff_dist) = if ui.panel == UiPanel::Title {
             (45.0 + 13.0 * (now_sec as f32 * 0.45).sin(), 13.0, 15.8)
@@ -2815,7 +2837,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             is_packed,
             now_sec,
             frame_idx,
-            frame_idx == 0,
+            frame_idx == 0 || armor_changed,
             None,
         )?;
         gpu.commit();
@@ -3182,7 +3204,7 @@ fn render_frame(
             model: *mat,
             tint: [1.0, 1.0, 1.0, 1.0],
             use_lightmap,
-            lm_gain: 1.2,
+            lm_gain: 0.94,
         });
     }
 
@@ -3403,7 +3425,19 @@ fn render_frame(
     } else {
         world.hero.yaw
     };
-    let hero_model = from_quat_pos_scale(rotation_z(hero_yaw), world.hero.pos, 1.0);
+    let hero_pos = if world.hero.dodge_timer > 0.0 {
+        let frac = 1.0
+            - (world.hero.dodge_timer / opend3_sim::combat::HERO_DODGE_DURATION).clamp(0.0, 1.0);
+        let hop = (frac * std::f32::consts::PI).sin() * 1.4;
+        [
+            world.hero.pos[0],
+            world.hero.pos[1],
+            world.hero.pos[2] + hop,
+        ]
+    } else {
+        world.hero.pos
+    };
+    let hero_model = from_quat_pos_scale(rotation_z(hero_yaw), hero_pos, 1.0);
     let hero_tint = if world.hero.hit_flash > 0.0 {
         [2.6, 1.1, 1.0, 1.0]
     } else if !world.hero.is_alive() {
@@ -5031,10 +5065,37 @@ fn switch_hero_visuals(
     }
 }
 
-fn apply_paperdoll_dye(hs: &mut SkinInstance, world: &CombatWorld) {
+fn armor_tier_for_slot(world: &CombatWorld, slot: EquipSlot, empty_tier: u8) -> u8 {
+    match world.hero.inventory.equipped_at(slot) {
+        None => empty_tier,
+        Some(it) => match it.rarity {
+            ItemRarity::Common | ItemRarity::Magic => 1,
+            ItemRarity::Rare => 2,
+            ItemRarity::Set | ItemRarity::Legendary => 3,
+        },
+    }
+}
+
+fn apply_paperdoll_dye(hs: &mut SkinInstance, world: &CombatWorld, is_title: bool) -> bool {
+    let tiers = if is_title {
+        // Showcase every class in authentic Blizzard sculpted Character-Select armor.
+        match world.hero.class {
+            HeroClass::Crusader | HeroClass::Necromancer => [3, 3, 3, 3],
+            _ => [2, 2, 2, 2],
+        }
+    } else {
+        // Real-time 3D paperdoll tier swapping based on equipped gear rarity (NKD/LIT/MED/HVY).
+        let chest = armor_tier_for_slot(world, EquipSlot::Chest, 1);
+        let gloves = armor_tier_for_slot(world, EquipSlot::Gloves, 1);
+        let boots = armor_tier_for_slot(world, EquipSlot::Boots, 1);
+        let legs = chest.max(boots).clamp(1, 3);
+        [chest, legs, gloves, boots]
+    };
+    let changed = hs.set_armor_tiers(tiers);
+
     let n = hs.appearance.submeshes.len();
     if n == 0 {
-        return;
+        return changed;
     }
     let slots = [
         EquipSlot::Chest,
@@ -5048,24 +5109,25 @@ fn apply_paperdoll_dye(hs: &mut SkinInstance, world: &CombatWorld) {
         if let Some(it) = world.hero.inventory.equipped_at(s) {
             if it.rarity >= ItemRarity::Magic {
                 let c = it.rarity.color_rgba();
-                // Blend dye gracefully toward white so original armor details remain readable.
+                // Subtle metallic rarity accent while preserving authentic Blizzard armor textures.
                 tints.push([
-                    ((0.52 + c[0] * 0.48) * 255.0) as u8,
-                    ((0.52 + c[1] * 0.48) * 255.0) as u8,
-                    ((0.52 + c[2] * 0.48) * 255.0) as u8,
+                    ((0.68 + c[0] * 0.32) * 255.0) as u8,
+                    ((0.68 + c[1] * 0.32) * 255.0) as u8,
+                    ((0.68 + c[2] * 0.32) * 255.0) as u8,
                     255,
                 ]);
             }
         }
     }
-    if tints.is_empty() {
+    if tints.is_empty() || is_title {
         hs.submesh_colors.clear();
-        return;
+        return changed;
     }
     hs.submesh_colors.resize(n, [255, 255, 255, 255]);
     for i in 0..n {
         hs.submesh_colors[i] = tints[i % tints.len()];
     }
+    changed
 }
 
 fn resolve_offhand_loaded(
@@ -5219,7 +5281,15 @@ fn emit_combat_particles(
     }
     let hpos = world.hero.pos;
     let ac = world.hero.class.accent_rgba();
-    if matches!(world.hero.state, AnimState::Dash | AnimState::Whirlwind) {
+    if world.hero.dodge_timer > 0.0 {
+        ps.emit_trail_tile(
+            [hpos[0], hpos[1], hpos[2] + 0.8],
+            1.4,
+            0.30,
+            [0.82, 0.76, 0.66, 0.65],
+            fx_tile::DUST,
+        );
+    } else if matches!(world.hero.state, AnimState::Dash | AnimState::Whirlwind) {
         let tile = if world.hero.state == AnimState::Whirlwind {
             fx_tile::WHIRLWIND
         } else {
@@ -5248,6 +5318,19 @@ fn emit_combat_particles(
             }
             SoundEvent::Charge => {
                 ps.emit_shockwave(hpos, 1.8, 28.0, 0.28, ac);
+            }
+            SoundEvent::Dodge => {
+                ps.emit_burst_tile(
+                    [hpos[0], hpos[1], hpos[2] + 0.9],
+                    8,
+                    10.0,
+                    1.2,
+                    0.34,
+                    [0.85, 0.78, 0.66, 0.70],
+                    8.0,
+                    fx_tile::DUST,
+                    Some(hpos[2] + 0.15),
+                );
             }
             SoundEvent::BossRoar => {
                 if let Some(b) = world.monsters.iter().find(|m| m.is_boss) {

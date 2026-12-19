@@ -472,4 +472,86 @@ impl Appearance {
         }
         true
     }
+
+    /// Classify a hero subobject for multi-tier 3D paperdoll armor swapping.
+    /// Returns `None` if the subobject should be excluded (gibs/skeleton/effect shells/duplicate variants),
+    /// `Some(0)` if always visible (hair/face/base), or `Some((part << 2) | tier)` where:
+    /// - `part`: `1` = Chest (`n_trs_`), `2` = Legs (`n_leg_`), `3` = Gloves (`n_glv_`), `4` = Boots (`n_bts_`)
+    /// - `tier`: `0` = NKD, `1` = LIT, `2` = MED, `3` = HVY
+    pub fn hero_paperdoll_tag(sub: &SubObject) -> Option<u8> {
+        if sub.indices.len() < 3 || sub.vertices.is_empty() {
+            return None;
+        }
+        let l = sub.obj_name.to_ascii_lowercase();
+        let ml = sub.mat_name.to_ascii_lowercase();
+        if l == "hc"
+            || l.contains("decap")
+            || l.contains("dismember")
+            || l.contains("splitshape")
+            || l.contains("wrath_")
+            || l.contains("collision")
+            || l.contains("shadowproxy")
+            || l.contains("onebatch")
+            || ml.contains("onebatch")
+            || l.contains("skeleton")
+            || ml.contains("skeleton")
+            || l.contains("naked_geoshape")
+            || l.contains("fx_emitter")
+            || l.contains("glow_emitter")
+            || l.contains("occlud")
+            || l.contains("nodraw")
+            || l.contains("blocker")
+            || l.contains("fogplane")
+            || l.contains("archon")
+            || l.contains("stonearmour")
+            || l.contains("mirror_geo")
+            || l.contains("epiphany_")
+            || l.contains("ironskin_")
+            || l.contains("vengeance_")
+            || l.contains("bonearmor")
+            || l.contains("muscle_mesh")
+            || l.contains("organs_mesh")
+            || l.contains("dead_geo")
+            || ml.contains("invis")
+            || ml.contains("nodraw")
+            || ml.contains("collision")
+        {
+            return None;
+        }
+        if l.starts_with("hair_hlm") {
+            return None;
+        }
+        let part = if l.starts_with("n_trs_") {
+            // Skip class-cloak duplicates (`n_trs_cls_*`) and Monk B/C torso variants (`_bshape`, `_cshape`)
+            if l.starts_with("n_trs_cls_")
+                || l.contains("_bshape")
+                || l.contains("_b_cloth")
+                || l.contains("_cshape")
+                || l.contains("_c_cloth")
+            {
+                return None;
+            }
+            1u8
+        } else if l.starts_with("n_leg_") {
+            2u8
+        } else if l.starts_with("n_glv_") {
+            3u8
+        } else if l.starts_with("n_bts_") {
+            4u8
+        } else {
+            return Some(0);
+        };
+        let tier = if l.contains("_nkd") {
+            0u8
+        } else if l.contains("_lit") {
+            1u8
+        } else if l.contains("_med") {
+            2u8
+        } else if l.contains("_hvy") {
+            3u8
+        } else {
+            return None;
+        };
+        Some((part << 2) | tier)
+    }
 }
