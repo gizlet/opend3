@@ -752,8 +752,21 @@ pub struct Toast {
 #[derive(Clone, Copy, Debug)]
 pub struct DamagePopup {
     pub pos: [f32; 3],
+    pub vel: [f32; 3],
     pub value: i32,
     pub kind: PopupKind,
+    pub color: Option<[u8; 4]>,
+    pub age: f32,
+    pub max_age: f32,
+}
+
+/// Non-blocking Switch-style NPC portrait voice banner displayed above the bottom HUD while
+/// exploring or fighting without pausing combat.
+#[derive(Clone, Debug)]
+pub struct VoiceBanner {
+    pub speaker: String,
+    pub portrait_key: String,
+    pub text: String,
     pub age: f32,
     pub max_age: f32,
 }
@@ -869,6 +882,8 @@ pub struct CombatWorld {
     pub streak_banner_timer: f32,
     /// Red-X skill error notice (`"该技能尚未就绪。"` / `"怒气不足。"`).
     pub not_ready_msg: Option<(String, f32)>,
+    /// Non-blocking NPC portrait voice subtitle banner (Switch-style bottom radio bar).
+    pub voice_banner: Option<VoiceBanner>,
     pub boss_defeated_ids: Vec<String>,
     pub pending_boss_phase_event: Option<u8>,
     pub boss_phases_seen: u8,
@@ -929,6 +944,7 @@ impl CombatWorld {
             streak_banner_kills: 0,
             streak_banner_timer: 0.0,
             not_ready_msg: None,
+            voice_banner: None,
             boss_defeated_ids: Vec::new(),
             pending_boss_phase_event: None,
             boss_phases_seen: 0,
@@ -1691,8 +1707,10 @@ impl CombatWorld {
             let hp = self.hero.pos;
             self.popups.push(DamagePopup {
                 pos: [hp[0], hp[1], hp[2] + 10.0],
+                vel: [0.0, 0.0, 8.5],
                 value: self.hero.level as i32,
                 kind: PopupKind::LevelUp,
+                color: None,
                 age: 0.0,
                 max_age: 1.4,
             });
@@ -1719,23 +1737,49 @@ impl CombatWorld {
         });
     }
 
+    pub fn show_voice_banner(
+        &mut self,
+        speaker: impl Into<String>,
+        portrait_key: impl Into<String>,
+        text: impl Into<String>,
+        duration: f32,
+    ) {
+        self.voice_banner = Some(VoiceBanner {
+            speaker: speaker.into(),
+            portrait_key: portrait_key.into(),
+            text: text.into(),
+            age: 0.0,
+            max_age: duration.max(1.5),
+        });
+    }
+
     pub fn step(&mut self, input: CombatInput) {
         let dt = input.dt.clamp(0.0, 0.08);
         if dt <= 0.0 {
             return;
         }
 
-        // Age popups & VFX rings
+        // Age popups (ballistic arc for combat damage, smooth float for heal/gold/level-up)
         for p in &mut self.popups {
             p.age += dt;
-            p.pos[2] += dt
-                * if p.kind == PopupKind::LevelUp {
-                    8.5
-                } else {
-                    6.0
-                };
+            p.pos[0] += p.vel[0] * dt;
+            p.pos[1] += p.vel[1] * dt;
+            p.pos[2] += p.vel[2] * dt;
+            if matches!(
+                p.kind,
+                PopupKind::Normal | PopupKind::Crit | PopupKind::HeroHit
+            ) {
+                p.vel[2] -= 22.0 * dt;
+            }
         }
         self.popups.retain(|p| p.age < p.max_age);
+
+        if let Some(vb) = self.voice_banner.as_mut() {
+            vb.age += dt;
+            if vb.age >= vb.max_age {
+                self.voice_banner = None;
+            }
+        }
 
         for r in &mut self.rings {
             r.age += dt;
@@ -1847,8 +1891,10 @@ impl CombatWorld {
             let p = self.hero.pos;
             self.popups.push(DamagePopup {
                 pos: [p[0], p[1], p[2] + 8.5],
+                vel: [0.0, 0.0, 6.2],
                 value: heal as i32,
                 kind: PopupKind::Heal,
+                color: None,
                 age: 0.0,
                 max_age: 0.85,
             });
@@ -2712,9 +2758,9 @@ impl CombatWorld {
             let kb = if m.is_boss {
                 0.0
             } else if m.is_elite {
-                kb_dist * 0.45
+                kb_dist * if is_crit { 0.65 } else { 0.45 }
             } else {
-                kb_dist
+                kb_dist * if is_crit { 1.45 } else { 1.0 }
             };
             if kb > 0.05 {
                 let mut p = m.pos;
@@ -2752,21 +2798,36 @@ impl CombatWorld {
         };
 
         self.target_monster_id = Some(mid);
-        let jx = (self.next_f32() - 0.5) * 2.4;
-        let jy = (self.next_f32() - 0.5) * 2.4;
+        let jx = (self.next_f32() - 0.5) * 2.6;
+        let jy = (self.next_f32() - 0.5) * 2.6;
+        let vx = (self.next_f32() - 0.5) * 11.5;
+        let vy = (self.next_f32() - 0.5) * 11.5;
+        let vz = if is_crit { 15.5 } else { 11.5 };
+        let ac = self.hero.class.accent_rgba();
+        let elem_col = if is_crit {
+            None
+        } else {
+            // Subtle elemental class tint blended toward bright ivory so normal hits stay legible.
+            Some([
+                ((0.62 + ac[0] * 0.38).clamp(0.0, 1.0) * 255.0) as u8,
+                ((0.62 + ac[1] * 0.38).clamp(0.0, 1.0) * 255.0) as u8,
+                ((0.62 + ac[2] * 0.38).clamp(0.0, 1.0) * 255.0) as u8,
+                255,
+            ])
+        };
         self.popups.push(DamagePopup {
             pos: [mpos[0] + jx, mpos[1] + jy, mpos[2] + 7.5],
+            vel: [vx, vy, vz],
             value: dmg as i32,
             kind: if is_crit {
                 PopupKind::Crit
             } else {
                 PopupKind::Normal
             },
+            color: elem_col,
             age: 0.0,
-            max_age: 0.72,
+            max_age: if is_crit { 0.88 } else { 0.72 },
         });
-
-        let ac = self.hero.class.accent_rgba();
         self.hit_bursts.push(HitBurst {
             pos: mpos,
             color: ac,
@@ -2876,8 +2937,10 @@ impl CombatWorld {
             self.sound_events.push(SoundEvent::GoldPickup);
             self.popups.push(DamagePopup {
                 pos: [hpos[0], hpos[1], hpos[2] + 7.5],
+                vel: [0.0, 0.0, 6.2],
                 value: collected_gold as i32,
                 kind: PopupKind::Gold,
+                color: None,
                 age: 0.0,
                 max_age: 0.75,
             });
@@ -3428,10 +3491,14 @@ impl CombatWorld {
         self.trigger_shake(0.95, 0.15);
         self.sound_events.push(SoundEvent::HeroHit);
         let p = self.hero.pos;
+        let hvx = (self.next_f32() - 0.5) * 6.0;
+        let hvy = (self.next_f32() - 0.5) * 6.0;
         self.popups.push(DamagePopup {
             pos: [p[0], p[1], p[2] + 8.5],
+            vel: [hvx, hvy, 11.0],
             value: dmg as i32,
             kind: PopupKind::HeroHit,
+            color: None,
             age: 0.0,
             max_age: 0.75,
         });

@@ -222,6 +222,41 @@ impl HudRenderer {
         true
     }
 
+    /// Draw the left `fill` fraction (`0.0..=1.0`) of a menu atlas sprite (e.g. Boss HP bar fill).
+    #[allow(clippy::too_many_arguments)]
+    pub fn menu_sprite_clipped_left(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        uv: [f32; 4],
+        fill: f32,
+        color: [u8; 4],
+    ) -> bool {
+        if self.menu_atlas_tex.is_none() {
+            return false;
+        }
+        let f = fill.clamp(0.0, 1.0);
+        if f <= 0.002 {
+            return true;
+        }
+        let u1 = uv[0] + (uv[2] - uv[0]) * f;
+        self.push_quad_tex(
+            HudTexKind::MenuAtlas,
+            x,
+            y,
+            x + w * f,
+            y + h,
+            uv[0],
+            uv[1],
+            u1,
+            uv[3],
+            color,
+        );
+        true
+    }
+
     /// Bind (or clear) a temporary full-color RGBA texture (e.g. cutscene video frame).
     /// Lifetime is owned by the caller.
     pub fn set_custom_tex(&mut self, tex: Option<TextureId>) {

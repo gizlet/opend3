@@ -18,7 +18,7 @@ struct FrameParams {
 struct DrawParams {
     model: mat4x4<f32>,
     tint: vec4<f32>,
-    flags: vec4<f32>, // x = use_lightmap, y = alpha_cutoff, z = 0 none / 1 vcolor dye / 2 unlit particle, w = lm_gain
+    flags: vec4<f32>, // x = use_lightmap, y = alpha_cutoff, z = 0 none / 1 vcolor dye / 2 unlit particle / 3 planar shadow, w = lm_gain
 };
 
 @group(0) @binding(0) var<uniform> frame_u: FrameParams;
@@ -54,6 +54,14 @@ fn vs_mesh(in: MeshIn) -> MeshOut {
     out.clip_pos = frame_u.view_proj * wp;
     out.uv0 = in.uv0;
     out.uv1 = in.uv1;
+
+    if (draw_u.flags.z > 2.5) {
+        out.pt_lit = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        out.w_norm = vec3<f32>(0.0, 0.0, 1.0);
+        out.view_dir = vec3<f32>(0.0, 0.0, 1.0);
+        out.v_dye = vec3<f32>(1.0, 1.0, 1.0);
+        return out;
+    }
 
     if (draw_u.flags.z > 1.5) {
         out.pt_lit = vec4<f32>(in.color.rgb * in.color.a, 0.0);
@@ -107,6 +115,10 @@ fn vs_mesh(in: MeshIn) -> MeshOut {
 
 @fragment
 fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
+    // Fast planar projected silhouette shadow: 0 texture fetches, 1-instruction fill.
+    if (draw_u.flags.z > 2.5) {
+        return draw_u.tint;
+    }
     let albedo = textureSample(tex_diff, smp_diff, in.uv0);
     if (draw_u.flags.z > 1.5) {
         let c = albedo.rgb * in.pt_lit.rgb * draw_u.tint.rgb;
@@ -137,25 +149,28 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     let s4 = s2 * s2;
     let s8 = s4 * s4;
     let s16 = s8 * s8;
+    // Carved stone / hammered steel micro-contrast glint derived cheaply from albedo luma.
+    let micro = clamp(luma * 1.24 - 0.12, 0.0, 1.0);
 
     if (draw_u.flags.x > 0.5) {
-        // Lightmapped static architecture/floor: moody gothic stone occlusion + warm torch pools.
+        // Lightmapped static architecture/floor: deep Diablo III shadows + warm flickering torch pools.
         let lm_raw = textureSample(tex_lm, smp_lm, in.uv1).rgb * draw_u.flags.w;
-        // S-curve deepens stone shadows & prevents cathedral tiles from washing out to pale grey.
+        // Gothic contrast curve deepens shadows while keeping torchlit stone & gold trim glowing.
         let lm_c = clamp(lm_raw, vec3<f32>(0.0), vec3<f32>(1.5));
-        let lm_shaped = lm_c * mix(vec3<f32>(0.56), vec3<f32>(0.90), clamp(lm_c, vec3<f32>(0.0), vec3<f32>(1.0)));
-        let dyn_l = (frame_u.sun_color.rgb * (ndl * 0.22) + in.pt_lit.rgb * 0.52);
-        light = max(lm_shaped, frame_u.hemi_ground.rgb * 0.18) + dyn_l / (vec3<f32>(1.0) + dyn_l * 0.35);
-        let floor_spec = s16 * (0.06 + luma * 0.11);
-        spec_add = (frame_u.sun_color.rgb * 0.65 + in.pt_lit.rgb * 0.35) * floor_spec;
+        let lm_shaped = lm_c * mix(vec3<f32>(0.38), vec3<f32>(0.86), clamp(lm_c, vec3<f32>(0.0), vec3<f32>(1.0)));
+        let dyn_l = (frame_u.sun_color.rgb * (ndl * 0.24) + in.pt_lit.rgb * 0.88);
+        light = max(lm_shaped, frame_u.hemi_ground.rgb * 0.14) + dyn_l / (vec3<f32>(1.0) + dyn_l * 0.28);
+        let floor_spec = s16 * (0.05 + micro * 0.14);
+        spec_add = (frame_u.sun_color.rgb * 0.55 + in.pt_lit.rgb * 0.55) * floor_spec;
     } else {
-        // Dynamic heroes, monsters, weapons & props: crisp metallic specular + gothic Fresnel rim.
-        light = light / (vec3<f32>(1.0) + light * 0.26);
-        let gloss = 0.16 + luma * 0.28;
+        // Dynamic heroes, monsters, weapons & props: crisp metallic specular + torchlit Fresnel rim.
+        light = light / (vec3<f32>(1.0) + light * 0.25);
+        let gloss = 0.16 + micro * 0.34;
         let spec = s16 * gloss;
         let f1 = clamp(1.0 - max(dot(wn, vd), 0.0), 0.0, 1.0);
-        let rim = (f1 * f1 * f1) * 0.34;
-        spec_add = frame_u.sun_color.rgb * spec + mix(frame_u.hemi_sky.rgb, vec3<f32>(0.85, 0.68, 0.46), 0.28) * rim;
+        let rim = (f1 * f1 * f1) * 0.36;
+        spec_add = (frame_u.sun_color.rgb + in.pt_lit.rgb * 0.45) * spec
+            + mix(frame_u.hemi_sky.rgb, vec3<f32>(0.90, 0.66, 0.40), 0.34) * rim;
     }
 
     var rgb = (albedo.rgb * in.v_dye * draw_u.tint.rgb) * light + spec_add;

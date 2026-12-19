@@ -24,7 +24,7 @@ use game_kit_pack::Aabb;
 use opend3_formats::appearance::{AlphaMode, Appearance};
 use opend3_formats::casc::CascArchive;
 use opend3_formats::texture::decode_texture_sno;
-use opend3_pack::{PackedAppearance, UI_ATLAS_KEY, UI_MENU_ATLAS_KEY};
+use opend3_pack::{PackedAppearance, FX_ATLAS_KEY, UI_ATLAS_KEY, UI_MENU_ATLAS_KEY};
 
 use crate::hud::HudRenderer;
 use crate::math::{mul_mat4, normalize3, transform_aabb, Frustum, Mat4, MAT4_IDENTITY};
@@ -178,8 +178,11 @@ pub struct Renderer {
     ring_tex: TextureId,
     beam_tex: TextureId,
     glow_tex: TextureId,
+    fx_atlas_tex: Option<TextureId>,
     shadow_vbo: BufferId,
     shadow_ibo: BufferId,
+    decal_vbo: BufferId,
+    decal_ibo: BufferId,
     beam_vbo: BufferId,
     beam_ibo: BufferId,
     particle_vbo: BufferId,
@@ -409,6 +412,65 @@ impl Renderer {
             label: "shadow_ibo",
         })?;
 
+        // Two ground decal quads sampling `fx/atlas` tiles 11 (BloodDecal: col=3, row=2)
+        // and 12 (ScorchDecal: col=0, row=3) with 0.004 UV inset.
+        let decal_quad = |tile: u8| -> [MeshVertex; 4] {
+            let col = (tile % 4) as f32;
+            let row = (tile / 4) as f32;
+            let u0 = col * 0.25 + 0.004;
+            let v0 = row * 0.25 + 0.004;
+            let u1 = (col + 1.0) * 0.25 - 0.004;
+            let v1 = (row + 1.0) * 0.25 - 0.004;
+            [
+                MeshVertex {
+                    pos: [-1.0, -1.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    uv0: [u0, v0],
+                    uv1: [0.0, 0.0],
+                    color: [255; 4],
+                },
+                MeshVertex {
+                    pos: [1.0, -1.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    uv0: [u1, v0],
+                    uv1: [0.0, 0.0],
+                    color: [255; 4],
+                },
+                MeshVertex {
+                    pos: [1.0, 1.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    uv0: [u1, v1],
+                    uv1: [0.0, 0.0],
+                    color: [255; 4],
+                },
+                MeshVertex {
+                    pos: [-1.0, 1.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    uv0: [u0, v1],
+                    uv1: [0.0, 0.0],
+                    color: [255; 4],
+                },
+            ]
+        };
+        let mut d_verts = Vec::with_capacity(8);
+        d_verts.extend_from_slice(&decal_quad(11));
+        d_verts.extend_from_slice(&decal_quad(12));
+        let d_idx: [u16; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let decal_vbo = gpu.create_buffer(&BufferDesc {
+            kind: BufferKind::Vertex,
+            usage: BufferUsage::Immutable,
+            size: 0,
+            data: Some(slice_as_bytes(&d_verts)),
+            label: "decal_vbo",
+        })?;
+        let decal_ibo = gpu.create_buffer(&BufferDesc {
+            kind: BufferKind::Index,
+            usage: BufferUsage::Immutable,
+            size: 0,
+            data: Some(slice_as_bytes(&d_idx)),
+            label: "decal_ibo",
+        })?;
+
         // Procedural vertical light-beam texture (bright narrow core, fades upward).
         let mut b_rgba = vec![0u8; SD * SD * 4];
         let mut g_rgba = vec![0u8; SD * SD * 4];
@@ -578,8 +640,11 @@ impl Renderer {
             ring_tex,
             beam_tex,
             glow_tex,
+            fx_atlas_tex: None,
             shadow_vbo,
             shadow_ibo,
+            decal_vbo,
+            decal_ibo,
             beam_vbo,
             beam_ibo,
             particle_vbo,
@@ -998,6 +1063,7 @@ impl Renderer {
             right[2] * fwd[0] - right[0] * fwd[2],
             right[0] * fwd[1] - right[1] * fwd[0],
         ]);
+        let has_fx_atlas = self.fx_atlas_tex.is_some();
         for (i, q) in quads.iter().take(n).enumerate() {
             let hw = q.width * 0.5;
             let hh = q.height * 0.5;
@@ -1006,6 +1072,11 @@ impl Renderer {
                     (0.0, 0.0, hh, right[0] * hw, right[1] * hw, right[2] * hw)
                 }
                 ParticleOrient::Ground => (0.0, hh, 0.0, hw, 0.0, 0.0),
+                ParticleOrient::Ribbon { yaw } => {
+                    let (sy, cy) = yaw.sin_cos();
+                    // Tangent along the slash arc (width) × radial/tilted blade sweep (height)
+                    (cy * hh, sy * hh, hh * 0.22, -sy * hw, cy * hw, 0.0)
+                }
                 ParticleOrient::Billboard => (
                     up[0] * hh,
                     up[1] * hh,
@@ -1015,13 +1086,26 @@ impl Renderer {
                     right[2] * hw,
                 ),
             };
+            let (u0, v0, u1, v1) = if has_fx_atlas {
+                let tile = q.fx_tile & 15;
+                let col = (tile % 4) as f32;
+                let row = (tile / 4) as f32;
+                (
+                    col * 0.25 + 0.004,
+                    row * 0.25 + 0.004,
+                    (col + 1.0) * 0.25 - 0.004,
+                    (row + 1.0) * 0.25 - 0.004,
+                )
+            } else {
+                (0.0, 0.0, 1.0, 1.0)
+            };
             let b = i * 4;
             let c = q.pos;
             let corners = [
-                ([c[0] - rx - ux, c[1] - ry - uy, c[2] - rz - uz], [0.0, 0.0]),
-                ([c[0] + rx - ux, c[1] + ry - uy, c[2] + rz - uz], [1.0, 0.0]),
-                ([c[0] + rx + ux, c[1] + ry + uy, c[2] + rz + uz], [1.0, 1.0]),
-                ([c[0] - rx + ux, c[1] - ry + uy, c[2] - rz + uz], [0.0, 1.0]),
+                ([c[0] - rx - ux, c[1] - ry - uy, c[2] - rz - uz], [u0, v0]),
+                ([c[0] + rx - ux, c[1] + ry - uy, c[2] + rz - uz], [u1, v0]),
+                ([c[0] + rx + ux, c[1] + ry + uy, c[2] + rz + uz], [u1, v1]),
+                ([c[0] - rx + ux, c[1] - ry + uy, c[2] - rz + uz], [u0, v1]),
             ];
             for (k, (pos, uv0)) in corners.into_iter().enumerate() {
                 self.particle_scratch[b + k] = MeshVertex {
@@ -1075,6 +1159,15 @@ impl Renderer {
         }
     }
 
+    pub fn load_fx_atlas(&mut self, gpu: &mut GfxDevice, tex_pack: &TexturePack) -> bool {
+        if let Some(tid) = self.get_or_load_packed_texture(gpu, tex_pack, FX_ATLAS_KEY, true) {
+            self.fx_atlas_tex = Some(tid);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Evict every cached packed texture whose `TextureId` is not in `keep`, freeing GPU/unified RAM.
     /// Returns `(evicted_count, freed_vram_bytes)`.
     pub fn evict_unused_textures(
@@ -1088,10 +1181,12 @@ impl Renderer {
         let white = self.white_tex;
         let ui_atlas = self.hud.ui_atlas_id();
         let menu_atlas = self.hud.menu_atlas_id();
+        let fx_atlas = self.fx_atlas_tex;
         self.packed_tex_cache.retain(|_, entry| {
             if entry.id == white
                 || ui_atlas == Some(entry.id)
                 || menu_atlas == Some(entry.id)
+                || fx_atlas == Some(entry.id)
                 || keep.contains(&entry.id)
             {
                 true
@@ -1142,6 +1237,10 @@ impl Renderer {
         let mut active_pipe: Option<PipelineId> = None;
         for transparent_pass in [false, true] {
             for dc in draws {
+                // `lm_gain <= -1.5` marks planar projected silhouette shadows rendered in the shadow phase.
+                if !dc.use_lightmap && dc.lm_gain <= -1.5 {
+                    continue;
+                }
                 let (obj_min, obj_max) = transform_aabb(
                     &dc.model,
                     dc.appearance.bounds.min,
@@ -1211,19 +1310,27 @@ impl Renderer {
                     stats.triangles += (sm.index_count / 3) as usize;
                 }
             }
-            if !transparent_pass && (!shadows.is_empty() || !self.decals.is_empty()) {
+            let has_proj_shadows = !transparent_pass
+                && draws
+                    .iter()
+                    .any(|dc| !dc.use_lightmap && dc.lm_gain <= -1.5);
+            if !transparent_pass
+                && (!shadows.is_empty() || has_proj_shadows || !self.decals.is_empty())
+            {
                 if active_pipe != Some(self.pipe_blend) {
                     pass.set_pipeline(self.pipe_blend);
                     active_pipe = Some(self.pipe_blend);
                 }
                 pass.set_uniform(0, frame);
                 frame_bound = true;
-                pass.set_bindings(&Bindings {
-                    vertex_buffers: &[self.shadow_vbo],
-                    vertex_offsets: &[],
-                    index_buffer: Some((self.shadow_ibo, IndexType::U16, 0)),
-                    textures: &[self.shadow_tex, self.white_tex],
-                });
+                if !shadows.is_empty() || !self.decals.is_empty() {
+                    pass.set_bindings(&Bindings {
+                        vertex_buffers: &[self.shadow_vbo],
+                        vertex_offsets: &[],
+                        index_buffer: Some((self.shadow_ibo, IndexType::U16, 0)),
+                        textures: &[self.shadow_tex, self.white_tex],
+                    });
+                }
                 let sdir = frame.sun_dir;
                 let s_len = (sdir[0] * sdir[0] + sdir[1] * sdir[1]).sqrt().max(0.001);
                 let sx_off = -sdir[0] / s_len;
@@ -1268,6 +1375,71 @@ impl Renderer {
                     stats.draws += 1;
                     stats.triangles += 2;
                 }
+                if has_proj_shadows {
+                    for dc in draws {
+                        if dc.use_lightmap || dc.lm_gain > -1.5 {
+                            continue;
+                        }
+                        let (obj_min, obj_max) = transform_aabb(
+                            &dc.model,
+                            dc.appearance.bounds.min,
+                            dc.appearance.bounds.max,
+                        );
+                        if !frustum.intersects_aabb(obj_min, obj_max)
+                            || !cull_sphere_intersects_xy(cull, obj_min, obj_max)
+                        {
+                            continue;
+                        }
+                        pass.set_uniform(
+                            1,
+                            &DrawParams {
+                                model: dc.model,
+                                tint: dc.tint,
+                                flags: [0.0, 0.0, 3.0, 1.0],
+                            },
+                        );
+                        for sm in &dc.appearance.submeshes {
+                            if matches!(sm.alpha_mode, AlphaMode::Additive) {
+                                continue;
+                            }
+                            pass.set_bindings(&Bindings {
+                                vertex_buffers: &[sm.vbo],
+                                vertex_offsets: &[],
+                                index_buffer: Some((sm.ibo, IndexType::U16, 0)),
+                                textures: &[self.white_tex, self.white_tex],
+                            });
+                            pass.draw_indexed(0, sm.index_count, 1);
+                            stats.draws += 1;
+                            stats.triangles += (sm.index_count / 3) as usize;
+                        }
+                    }
+                    if !self.decals.is_empty() {
+                        if let Some(fx_tex) = self.fx_atlas_tex {
+                            pass.set_bindings(&Bindings {
+                                vertex_buffers: &[self.decal_vbo],
+                                vertex_offsets: &[],
+                                index_buffer: Some((self.decal_ibo, IndexType::U16, 0)),
+                                textures: &[fx_tex, self.white_tex],
+                            });
+                        } else {
+                            pass.set_bindings(&Bindings {
+                                vertex_buffers: &[self.shadow_vbo],
+                                vertex_offsets: &[],
+                                index_buffer: Some((self.shadow_ibo, IndexType::U16, 0)),
+                                textures: &[self.shadow_tex, self.white_tex],
+                            });
+                        }
+                    }
+                } else if !self.decals.is_empty() {
+                    if let Some(fx_tex) = self.fx_atlas_tex {
+                        pass.set_bindings(&Bindings {
+                            vertex_buffers: &[self.decal_vbo],
+                            vertex_offsets: &[],
+                            index_buffer: Some((self.decal_ibo, IndexType::U16, 0)),
+                            textures: &[fx_tex, self.white_tex],
+                        });
+                    }
+                }
                 for &(pos, radius, color) in self.decals.iter().take(28) {
                     if radius <= 0.05 || color[3] <= 0.02 {
                         continue;
@@ -1283,17 +1455,34 @@ impl Renderer {
                         [radius, 0.0, 0.0, 0.0],
                         [0.0, radius, 0.0, 0.0],
                         [0.0, 0.0, 1.0, 0.0],
-                        [pos[0], pos[1], pos[2] + 0.10, 1.0],
+                        [pos[0], pos[1], pos[2] + 0.11, 1.0],
                     ];
+                    let use_scorch = self.fx_atlas_tex.is_some()
+                        && !(color[0] > color[1] * 1.6 && color[0] > 0.2);
+                    let first_idx = if use_scorch { 6 } else { 0 };
+                    let tint = if self.fx_atlas_tex.is_some() {
+                        if use_scorch {
+                            [
+                                (color[0] * 1.45 + 0.35).min(1.0),
+                                (color[1] * 1.45 + 0.25).min(1.0),
+                                (color[2] * 1.45 + 0.25).min(1.0),
+                                (color[3] * 1.18).min(0.95),
+                            ]
+                        } else {
+                            [1.0, 0.85, 0.85, (color[3] * 1.25).min(0.95)]
+                        }
+                    } else {
+                        color
+                    };
                     pass.set_uniform(
                         1,
                         &DrawParams {
                             model,
-                            tint: color,
-                            flags: [0.0, 0.01, 0.0, 1.0],
+                            tint,
+                            flags: [0.0, 0.02, 0.0, 1.0],
                         },
                     );
-                    pass.draw_indexed(0, 6, 1);
+                    pass.draw_indexed(first_idx, 6, 1);
                     stats.draws += 1;
                     stats.triangles += 2;
                 }
@@ -1441,7 +1630,7 @@ impl Renderer {
                 vertex_buffers: &[self.particle_vbo],
                 vertex_offsets: &[],
                 index_buffer: Some((self.particle_ibo, IndexType::U16, 0)),
-                textures: &[self.glow_tex, self.white_tex],
+                textures: &[self.fx_atlas_tex.unwrap_or(self.glow_tex), self.white_tex],
             });
             pass.draw_indexed(0, (self.particle_count * 6) as u32, 1);
             stats.draws += 1;
@@ -1600,6 +1789,8 @@ impl Renderer {
         gpu.destroy_texture(self.glow_tex);
         gpu.destroy_buffer(self.shadow_vbo);
         gpu.destroy_buffer(self.shadow_ibo);
+        gpu.destroy_buffer(self.decal_vbo);
+        gpu.destroy_buffer(self.decal_ibo);
         gpu.destroy_buffer(self.beam_vbo);
         gpu.destroy_buffer(self.beam_ibo);
         gpu.destroy_buffer(self.particle_vbo);

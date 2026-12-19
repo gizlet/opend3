@@ -39,7 +39,9 @@ use crate::preset::{
     resolve_area_title, resolve_hero_anims, resolve_hero_appearance_sno, resolve_monster_names,
     ALL_SUBSET_AREAS, HERO_WEAPON_APP_SNO, MONSTER_DEFS,
 };
-use crate::ui_atlas::{build_menu_atlas, build_ui_atlas, UI_ATLAS_KEY, UI_MENU_ATLAS_KEY};
+use crate::ui_atlas::{
+    build_fx_atlas, build_menu_atlas, build_ui_atlas, FX_ATLAS_KEY, UI_ATLAS_KEY, UI_MENU_ATLAS_KEY,
+};
 use crate::video::{build_video_pack_from_casc, VideoPack, PACK_VIDEO_FILE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -757,6 +759,13 @@ pub fn build_pack<P: AsRef<Path>>(
         );
         all_ui_sprites.extend(menu.sprites);
         decoded.push((UI_MENU_ATLAS_KEY.to_string(), menu.texture, true));
+    }
+    if let Some(fx_tex) = build_fx_atlas(&arc) {
+        eprintln!(
+            "Pack: built CASC VFX 4x4 sprite atlas ({}x{})",
+            fx_tex.width, fx_tex.height
+        );
+        decoded.push((FX_ATLAS_KEY.to_string(), fx_tex, true));
     }
     if !all_ui_sprites.is_empty() {
         cat_summary.catalog.set_ui_sprites(&all_ui_sprites);
