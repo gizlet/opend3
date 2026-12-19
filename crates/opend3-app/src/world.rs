@@ -32,7 +32,7 @@ use opend3_render::skin::{SkinInstance, SkinTemplate};
 use opend3_render::{CullSphere, DrawCall, FrameStats, FxBeam, FxOrb, GpuAppearance, Renderer};
 use opend3_sim::combat::{
     AnimState, CombatInput, CombatWorld, HeroSim, MonsterBehavior, MonsterStats, PopupKind,
-    SoundEvent, WorldPropKind, HERO_CLEAVE_RANGE,
+    ShrineKind, SoundEvent, WorldPropKind, HERO_CLEAVE_RANGE, HERO_POTION_COOLDOWN,
 };
 use opend3_sim::drlg::{generate_dungeon, verify_nav_connected, DrlgTileDef};
 use opend3_sim::items::{DropKind, EquipSlot, Inventory, ItemRarity, ItemTemplate};
@@ -40,6 +40,7 @@ use opend3_sim::quest::{filter_dialogue_for_class, LoreEntry, QuestEvent, QuestL
 use opend3_sim::save::{SaveData, DEFAULT_SAVE_FILE, SAVE_FORMAT_VERSION};
 use opend3_sim::skills::{
     rune_modifier, synthesize_skill_spec, HeroClass, PassiveSpec, SkillEffect, SkillSpec,
+    ACTIVE_SKILL_SLOTS,
 };
 use opend3_sim::{NavTile, NavWorld};
 
@@ -70,6 +71,8 @@ const SCANCODE_1: usize = 30;
 const SCANCODE_2: usize = 31;
 const SCANCODE_3: usize = 32;
 const SCANCODE_4: usize = 33;
+const SCANCODE_5: usize = 34;
+const SCANCODE_6: usize = 35;
 const SCANCODE_RETURN: usize = 40;
 const SCANCODE_TAB: usize = 43;
 const SCANCODE_SPACE: usize = 44;
@@ -1183,6 +1186,15 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     let mut renderer = Renderer::new(&mut gpu)?;
     drop(initial_meta);
 
+    let mut ui_sprites: HashMap<String, [f32; 4]> = HashMap::new();
+    let mut has_ui_atlas = false;
+    if let WorldSource::Pack(pack) = &source {
+        for sp in pack.catalog.ui_sprites() {
+            ui_sprites.insert(sp.key, [sp.u0, sp.v0, sp.u1, sp.v1]);
+        }
+        has_ui_atlas = renderer.load_ui_atlas(&mut gpu, &pack.textures);
+    }
+
     let view_max_tex = opts.max_tex.unwrap_or(512);
     let mut skin_templates: HashMap<i32, SkinTemplate> = HashMap::new();
     let mut clips: HashMap<(i32, i32), PackedAnimClip> = HashMap::new();
@@ -1304,10 +1316,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         if opts.hero_class.is_none()
             || HeroClass::from_str_loose(&sv.hero_class) == Some(desired_class)
         {
-            for (slot, &sno) in sv.skill_snos.iter().take(4).enumerate() {
+            for (slot, &sno) in sv.skill_snos.iter().take(ACTIVE_SKILL_SLOTS).enumerate() {
                 let _ = world.hero.equip_skill_by_sno(slot, sno as i32);
             }
-            for (slot, &rn) in sv.skill_runes.iter().take(4).enumerate() {
+            for (slot, &rn) in sv.skill_runes.iter().take(ACTIVE_SKILL_SLOTS).enumerate() {
                 world.hero.skill_runes[slot] = rn.min(5);
             }
         }
@@ -1370,7 +1382,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     let initial_muted = loaded_save.as_ref().is_some_and(|s| s.muted);
 
     eprintln!(
-        "World `{}`: {} tiles, {} walkable squares, {} props ({} animated), {} monsters, clips={}, font=`{}`, etc2_hw={}",
+        "World `{}`: {} tiles, {} walkable squares, {} props ({} animated), {} monsters, clips={}, ui_sprites={} (atlas={}), font=`{}`, etc2_hw={}",
         area_gpu.area_title,
         world.nav.tiles.len(),
         world.nav.walkable_count(),
@@ -1378,6 +1390,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         area_gpu.npc_skins.len(),
         world.monsters.len(),
         clips.len(),
+        ui_sprites.len(),
+        has_ui_atlas,
         renderer.hud.font_name(),
         gpu.caps().supports_etc2
     );
@@ -1389,7 +1403,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     } else {
         area_gpu.default_dist
     };
-    let mut show_telemetry = !opts.no_hud;
+    let mut show_telemetry = opts.show_telemetry && !opts.no_hud;
     let mut win_w = opts.width;
     let mut win_h = opts.height;
 
@@ -1419,6 +1433,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     dash_pressed: tick == 4 && d > 18.0,
                     skill3_pressed: (is_summon && tick == 10)
                         || tick == opts.sim_ticks.saturating_sub(14).max(12),
+                    skill4_pressed: tick == 6,
+                    skill5_pressed: tick == opts.sim_ticks.saturating_sub(8).max(16),
                     potion_pressed: world.hero.hp < world.hero.max_hp * 0.6,
                     pickup_pressed: false,
                     dt: 1.0 / 30.0,
@@ -1512,6 +1528,25 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         world.drops.clear();
         world.hero.recompute_stats(&world.exp_table.clone());
         world.hero.hp = world.hero.max_hp;
+    }
+    if opts.demo_hud {
+        world.kill_streak = 22;
+        world.streak_timer = 4.2;
+        world.streak_banner_kills = 22;
+        world.streak_banner_timer = 2.6;
+        world.hero.shrine_buff = Some((ShrineKind::Frenzied, 24.0));
+        world.hero.buff_timer = 7.5;
+        world.hero.shield_hp = (world.hero.max_hp * 0.16).round();
+        world.hero.hp = (world.hero.max_hp * 0.84).round();
+        world.hero.fury = (world.hero.max_fury * 0.72).round();
+        world.hero.xp = (world.hero.xp_next as f32 * 0.62) as u32;
+        world.hero.skill_cd_max[2] = 2.8;
+        world.hero.skill_cds[2] = 1.45;
+        world.hero.skill_cd_max[4] = 8.0;
+        world.hero.skill_cds[4] = 3.2;
+        world.hero.skill_runes[0] = 1;
+        world.hero.skill_runes[3] = 2;
+        world.not_ready_msg = Some(("该技能尚未就绪。".to_string(), 1.3));
     }
     if opts.start_title && opts.ui_panel.is_none() {
         ui.open(UiPanel::Title, &mut world);
@@ -1647,6 +1682,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         let stats = render_frame(
             &mut renderer,
             &mut gpu,
+            &ui_sprites,
             &world,
             &qlog,
             &mut area_gpu,
@@ -1754,6 +1790,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     let mut prev_y = false;
     let mut prev_l1 = false;
     let mut prev_r1 = false;
+    let mut prev_l2 = false;
+    let mut prev_r2 = false;
     let mut prev_dpad = [false; 4];
     let mut frame_idx: u32 = 0;
 
@@ -1761,6 +1799,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         let mut cleave_pressed = false;
         let mut dash_pressed = false;
         let mut skill3_pressed = false;
+        let mut skill4_pressed = false;
+        let mut skill5_pressed = false;
         let mut potion_pressed = false;
         let mut interact_pressed = false;
         let mut respawn_pressed = false;
@@ -1845,6 +1885,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                                 SCANCODE_J => cleave_pressed = true,
                                 SCANCODE_SPACE => dash_pressed = true,
                                 SCANCODE_U => skill3_pressed = true,
+                                SCANCODE_5 => skill4_pressed = true,
+                                SCANCODE_6 => skill5_pressed = true,
                                 SCANCODE_F => potion_pressed = true,
                                 SCANCODE_R => respawn_pressed = true,
                                 SCANCODE_M => toggle_map = true,
@@ -1920,6 +1962,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         let btn_y = inp.mapped.down(Button::Y);
         let btn_l1 = inp.mapped.down(Button::L1);
         let btn_r1 = inp.mapped.down(Button::R1);
+        let btn_l2 = inp.mapped.down(Button::L2);
+        let btn_r2 = inp.mapped.down(Button::R2);
         let dpad = [
             inp.mapped.down(Button::Left),
             inp.mapped.down(Button::Right),
@@ -2018,6 +2062,12 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             if btn_r1 && !prev_r1 {
                 skill3_pressed = true;
             }
+            if btn_l2 && !prev_l2 {
+                skill4_pressed = true;
+            }
+            if btn_r2 && !prev_r2 {
+                skill5_pressed = true;
+            }
         }
         prev_select = sel;
         prev_start = start_btn;
@@ -2027,6 +2077,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         prev_y = btn_y;
         prev_l1 = btn_l1;
         prev_r1 = btn_r1;
+        prev_l2 = btn_l2;
+        prev_r2 = btn_r2;
         prev_dpad = dpad;
 
         if toggle_inv {
@@ -2138,7 +2190,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             }
             if ui_salvage_bulk {
                 if ui.panel == UiPanel::Skills && ui.tab == 0 {
-                    let slot = ui.skill_slot.min(3);
+                    let slot = ui.skill_slot.min(ACTIVE_SKILL_SLOTS - 1);
                     let next_r = world.hero.cycle_skill_rune(slot);
                     let rlabel = if next_r == 0 {
                         "无符文".to_string()
@@ -2423,10 +2475,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         if keys[SCANCODE_E] {
             yaw += 75.0 * dt;
         }
-        if inp.mapped.down(Button::R2) || keys[SCANCODE_EQUALS] {
+        if keys[SCANCODE_EQUALS] {
             dist = (dist * (1.0 - 0.9 * dt)).max(22.0);
         }
-        if inp.mapped.down(Button::L2) || keys[SCANCODE_MINUS] {
+        if keys[SCANCODE_MINUS] {
             dist = (dist * (1.0 + 0.9 * dt)).min(180.0);
         }
 
@@ -2445,6 +2497,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 whirlwind_held: btn_x || keys[SCANCODE_K] || mouse_right,
                 dash_pressed,
                 skill3_pressed,
+                skill4_pressed,
+                skill5_pressed,
                 potion_pressed,
                 pickup_pressed: false,
                 dt,
@@ -2596,6 +2650,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         render_frame(
             &mut renderer,
             &mut gpu,
+            &ui_sprites,
             &world,
             &qlog,
             &mut area_gpu,
@@ -2683,6 +2738,7 @@ fn cleanup_gpu(
 fn render_frame(
     renderer: &mut Renderer,
     gpu: &mut GfxDevice,
+    ui_sprites: &HashMap<String, [f32; 4]>,
     world: &CombatWorld,
     qlog: &QuestLog,
     area_gpu: &mut LoadedAreaGpu,
@@ -3387,6 +3443,7 @@ fn render_frame(
         let ui_scale: f32 = if sh <= 480 { 0.95 } else { 1.25 };
         draw_modal_panel(
             &mut renderer.hud,
+            ui_sprites,
             ui,
             world,
             qlog,
@@ -3398,8 +3455,10 @@ fn render_frame(
         return Ok(stats);
     }
 
+    let modal_blocks_hud = ui.is_open() && ui.panel != UiPanel::Dialogue;
     build_hud(
         renderer,
+        ui_sprites,
         world,
         &area_gpu.area_title,
         archetypes,
@@ -3410,6 +3469,7 @@ fn render_frame(
         stats,
         show_telemetry,
         is_packed,
+        !modal_blocks_hud,
     );
     let ui_scale: f32 = if sh <= 480 { 0.95 } else { 1.25 };
     draw_world_overlays(
@@ -3423,13 +3483,14 @@ fn render_frame(
         sw as f32,
         sh as f32,
         ui_scale,
-        ui.is_open() && ui.panel != UiPanel::Dialogue,
+        modal_blocks_hud,
     );
-    if ui.is_open() && ui.panel != UiPanel::Dialogue {
+    if modal_blocks_hud {
         renderer.hud.clear_minimap();
     }
     draw_modal_panel(
         &mut renderer.hud,
+        ui_sprites,
         ui,
         world,
         qlog,
@@ -3555,6 +3616,7 @@ fn update_minimap(
 #[allow(clippy::too_many_arguments)]
 fn build_hud(
     renderer: &mut Renderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
     world: &CombatWorld,
     area_title: &str,
     archetypes: &[PackedMonsterArchetype],
@@ -3564,7 +3626,8 @@ fn build_hud(
     fps: f32,
     stats: FrameStats,
     show_telemetry: bool,
-    is_packed: bool,
+    _is_packed: bool,
+    show_minimap: bool,
 ) {
     let hud = &mut renderer.hud;
     hud.begin();
@@ -3588,7 +3651,7 @@ fn build_hud(
         }
         let head = [m.pos[0], m.pos[1], m.pos[2] + 9.2 * m.scale()];
         if let Some([sx, sy]) = project_to_screen(vp, head, sw, sh) {
-            if sx < -40.0 || sx > swf + 40.0 || sy < top_bar_guard || sy > shf - 70.0 * scale {
+            if sx < -40.0 || sx > swf + 40.0 || sy < top_bar_guard || sy > shf - 90.0 * scale {
                 continue;
             }
             let bw = (if m.is_elite { 48.0 } else { 36.0 }) * scale;
@@ -3639,7 +3702,7 @@ fn build_hud(
         }
     }
 
-    // 3. Top-left telemetry & hero progress pill
+    // 3. Optional top-left debug telemetry (hidden by default; toggleable via H / --telemetry)
     if show_telemetry {
         let line1 = if world.is_town {
             format!(
@@ -3680,29 +3743,37 @@ fn build_hud(
             )
         };
         let lw = hud
-            .measure_text(&line1, scale * 0.92)
-            .max(hud.measure_text(&line2, scale * 0.84))
-            + pad * 1.8;
-        let bh = lh * 1.9 + pad * 1.1;
-        hud.rect(pad, pad, lw, bh, [12, 14, 18, 175]);
-        hud.rect_outline(pad, pad, lw, bh, 1.0, [145, 118, 72, 195]);
+            .measure_text(&line1, scale * 0.86)
+            .max(hud.measure_text(&line2, scale * 0.78))
+            + pad * 1.6;
+        let bh = lh * 1.75 + pad;
+        hud.rect(pad, pad, lw, bh, [10, 12, 16, 165]);
+        hud.rect_outline(pad, pad, lw, bh, 1.0, [138, 112, 68, 175]);
         hud.text(
-            pad * 1.7,
-            pad * 1.4,
-            scale * 0.92,
+            pad * 1.6,
+            pad * 1.3,
+            scale * 0.86,
             &line1,
-            [242, 224, 176, 255],
+            [242, 224, 176, 250],
         );
         hud.text(
-            pad * 1.7,
-            pad * 1.4 + lh * 0.95,
-            scale * 0.84,
+            pad * 1.6,
+            pad * 1.3 + lh * 0.90,
+            scale * 0.78,
             &line2,
-            [185, 180, 166, 235],
+            [185, 180, 166, 230],
         );
     }
 
-    // 4. Top-center Boss HP bar OR target HP bar OR area banner
+    // 4. Top-center borderless Switch area title (e.g. "大教堂一层" / "新崔斯特姆")
+    let title_sc = scale * 1.02;
+    let atw = hud.measure_text(area_title, title_sc);
+    let atx = (swf - atw) * 0.5;
+    hud.text(atx + 1.5, pad + 1.5, title_sc, area_title, [6, 5, 8, 225]);
+    hud.text(atx, pad, title_sc, area_title, [246, 240, 226, 248]);
+
+    // 5. Below top-center area title: Death banner OR Boss HP bar OR Target HP bar
+    let top_sub_y = pad + lh * 1.15 + 2.0;
     let active_boss = world.active_boss();
     let target_m = world
         .target_monster_id
@@ -3711,7 +3782,7 @@ fn build_hud(
         draw_banner(
             hud,
             swf,
-            pad,
+            top_sub_y,
             scale,
             "你已阵亡 — 按 R / Start 复活",
             [255, 110, 100, 255],
@@ -3721,37 +3792,37 @@ fn build_hud(
         let bname = b.boss_name.as_deref().unwrap_or("骷髅王");
         let title = format!("◆ {bname} [P{}/3] ◆", b.boss_phase);
         let bw = if sw <= 660 {
-            (208.0 * scale).min(swf * 0.34)
+            (204.0 * scale).min(swf * 0.36)
         } else {
-            (280.0 * scale).min(swf * 0.44)
+            (272.0 * scale).min(swf * 0.42)
         };
-        let bh = (15.0 * scale).round();
+        let bh = (13.0 * scale).round();
         let bx = (swf - bw) * 0.5;
-        let by = pad + lh * 1.05 + 4.0;
-        let tw = hud.measure_text(&title, scale * 1.02);
+        let by = top_sub_y + lh * 0.95 + 3.0;
+        let tw = hud.measure_text(&title, scale * 0.94);
         hud.rect(
             bx - 8.0,
-            pad,
+            top_sub_y,
             bw + 16.0,
-            lh * 1.05 + bh + 12.0,
-            [16, 10, 12, 215],
+            lh * 0.95 + bh + 10.0,
+            [14, 9, 11, 205],
         );
         hud.rect_outline(
             bx - 8.0,
-            pad,
+            top_sub_y,
             bw + 16.0,
-            lh * 1.05 + bh + 12.0,
-            1.8,
-            [238, 178, 72, 245],
+            lh * 0.95 + bh + 10.0,
+            1.6,
+            [232, 174, 70, 235],
         );
         hud.text(
             (swf - tw) * 0.5,
-            pad + 2.0,
-            scale * 1.02,
+            top_sub_y + 2.0,
+            scale * 0.94,
             &title,
-            [255, 196, 118, 255],
+            [255, 198, 122, 255],
         );
-        hud.rect(bx, by, bw, bh, [38, 12, 14, 235]);
+        hud.rect(bx, by, bw, bh, [36, 11, 14, 235]);
         let frac = (b.hp / b.max_hp.max(1.0)).clamp(0.0, 1.0);
         let bar_col = if b.boss_phase >= 3 {
             [232, 34, 28, 250]
@@ -3761,15 +3832,14 @@ fn build_hud(
             [198, 28, 36, 250]
         };
         hud.rect(bx, by, bw * frac, bh, bar_col);
-        // Phase tick markers at 30% and 65%
         hud.rect(bx + bw * 0.30, by, 1.5, bh, [255, 224, 140, 210]);
         hud.rect(bx + bw * 0.65, by, 1.5, bh, [255, 224, 140, 210]);
         let hp_txt = format!("{:.0} / {:.0}", b.hp, b.max_hp);
-        let hw = hud.measure_text(&hp_txt, scale * 0.78);
+        let hw = hud.measure_text(&hp_txt, scale * 0.74);
         hud.text(
             (swf - hw) * 0.5,
-            by + 1.0,
-            scale * 0.78,
+            by + 0.5,
+            scale * 0.74,
             &hp_txt,
             [255, 248, 242, 250],
         );
@@ -3783,11 +3853,11 @@ fn build_hud(
         } else {
             base_name.to_string()
         };
-        let bw = (190.0 * scale).min(swf * 0.36);
-        let bh = (11.0 * scale).round();
+        let bw = (176.0 * scale).min(swf * 0.34);
+        let bh = (9.5 * scale).round();
         let bx = (swf - bw) * 0.5;
-        let by = pad + lh * 0.95 + 3.0;
-        let tw = hud.measure_text(&title, scale * 0.92);
+        let by = top_sub_y + lh * 0.88 + 2.0;
+        let tw = hud.measure_text(&title, scale * 0.84);
         let affix_line = if m.is_elite && !m.affixes.is_empty() {
             m.affixes
                 .iter()
@@ -3797,34 +3867,17 @@ fn build_hud(
         } else {
             String::new()
         };
-        let extra_h = if affix_line.is_empty() {
-            0.0
-        } else {
-            lh * 0.78 + 2.0
-        };
-        hud.rect(
-            bx - 6.0,
-            pad,
-            bw + 12.0,
-            lh * 0.95 + bh + 9.0 + extra_h,
-            [12, 12, 16, 185],
-        );
-        hud.rect_outline(
-            bx - 6.0,
-            pad,
-            bw + 12.0,
-            lh * 0.95 + bh + 9.0 + extra_h,
-            1.0,
-            if m.is_elite {
-                [235, 185, 64, 230]
-            } else {
-                [145, 118, 72, 200]
-            },
+        hud.text(
+            (swf - tw) * 0.5 + 1.0,
+            top_sub_y + 1.0,
+            scale * 0.84,
+            &title,
+            [6, 6, 8, 220],
         );
         hud.text(
             (swf - tw) * 0.5,
-            pad + 2.0,
-            scale * 0.92,
+            top_sub_y,
+            scale * 0.84,
             &title,
             if m.is_elite {
                 [255, 218, 96, 255]
@@ -3832,7 +3885,7 @@ fn build_hud(
                 [242, 228, 210, 255]
             },
         );
-        hud.rect(bx, by, bw, bh, [32, 14, 16, 220]);
+        hud.rect(bx - 1.0, by - 1.0, bw + 2.0, bh + 2.0, [14, 10, 12, 225]);
         let frac = (m.hp / m.max_hp.max(1.0)).clamp(0.0, 1.0);
         hud.rect(
             bx,
@@ -3845,304 +3898,566 @@ fn build_hud(
                 [196, 32, 34, 245]
             },
         );
-        let hp_txt = format!("{:.0}/{:.0}", m.hp, m.max_hp);
-        let hw = hud.measure_text(&hp_txt, scale * 0.72);
-        hud.text(
-            (swf - hw) * 0.5,
-            by,
-            scale * 0.72,
-            &hp_txt,
-            [252, 246, 240, 245],
-        );
         if !affix_line.is_empty() {
-            let aw = hud.measure_text(&affix_line, scale * 0.70);
+            let aw = hud.measure_text(&affix_line, scale * 0.66);
             hud.text(
                 (swf - aw) * 0.5,
                 by + bh + 2.0,
-                scale * 0.70,
+                scale * 0.66,
                 &affix_line,
-                [168, 224, 255, 245],
+                [168, 224, 255, 240],
             );
         }
     } else if !world.is_town && world.alive_monsters() == 0 && !archetypes.is_empty() {
-        let msg = format!("第 {} 波已清空！按 R / Start 下一波 · 1 回城", world.wave);
+        let msg = format!("第 {} 波已清空！按 R / Start 下一波", world.wave);
         draw_banner(
             hud,
             swf,
-            pad,
+            top_sub_y,
             scale,
             &msg,
             [255, 224, 118, 255],
-            [198, 158, 68, 225],
-        );
-    } else if world.area_id == "tristram" && is_packed {
-        draw_banner(
-            hud,
-            swf,
-            pad,
-            scale,
-            "按 2 / Start 前往李奥瑞克的密道战斗",
-            [185, 228, 252, 245],
-            [92, 148, 185, 195],
+            [198, 158, 68, 215],
         );
     }
 
-    // 5. Top-right area title + minimap
-    let mm_px = (90.0 * scale).round();
-    let tw = hud.measure_text(area_title, scale * 1.05);
-    let rw_box = (mm_px + pad).max(tw + pad * 1.5);
-    let rx = swf - pad - rw_box;
-    let title_h = lh * 1.2 + pad * 0.65;
-    let mm_x = rx + (rw_box - mm_px) * 0.5;
-    let mm_y = pad + title_h;
-    hud.rect(
-        rx,
-        pad,
-        rw_box,
-        title_h + mm_px + pad * 0.55,
-        [12, 14, 18, 180],
-    );
-    hud.rect_outline(
-        rx,
-        pad,
-        rw_box,
-        title_h + mm_px + pad * 0.55,
-        1.0,
-        [145, 118, 72, 200],
-    );
-    hud.rect_outline(
-        mm_x - 1.0,
-        mm_y - 1.0,
-        mm_px + 2.0,
-        mm_px + 2.0,
-        1.0,
-        [92, 78, 52, 175],
-    );
-    hud.text(
-        rx + (rw_box - tw) * 0.5,
-        pad + pad * 0.35,
-        scale * 1.05,
-        area_title,
-        [244, 208, 128, 255],
-    );
-    hud.place_minimap(mm_x, mm_y, mm_px, mm_px);
-
-    // 6. Bottom-center Diablo-style HP globe + 5-slot skill/potion bar + class resource globe
-    let globe_r = (30.0 * scale).round();
-    let slot_w = (44.0 * scale).round();
-    let slot_h = (38.0 * scale).round();
-    let slot_gap = (5.0 * scale).round();
-    let bar_w = slot_w * 5.0 + slot_gap * 4.0 + pad * 1.4;
-    let bar_h = slot_h + (14.0 * scale).round();
-    let bottom_margin = if show_telemetry {
-        pad + lh * 0.85 + 6.0
-    } else {
-        pad
-    };
-    let bar_x = (swf - bar_w) * 0.5;
-    let bar_y = shf - bottom_margin - bar_h;
-    let globe_cy = bar_y + bar_h - globe_r + 2.0;
-
-    // Center skill panel & XP strip
-    hud.rect(bar_x, bar_y, bar_w, bar_h, [14, 13, 16, 205]);
-    hud.rect_outline(bar_x, bar_y, bar_w, bar_h, 1.0, [152, 122, 72, 215]);
-    let xp_y = bar_y + bar_h - (6.0 * scale).round();
-    let xp_h = (4.0 * scale).round().max(3.0);
-    let xp_w = bar_w - pad;
-    let xp_frac = (world.hero.xp as f32 / world.hero.xp_next.max(1) as f32).clamp(0.0, 1.0);
-    hud.rect(bar_x + pad * 0.5, xp_y, xp_w, xp_h, [28, 24, 34, 220]);
-    hud.rect(
-        bar_x + pad * 0.5,
-        xp_y,
-        xp_w * xp_frac,
-        xp_h,
-        [198, 152, 58, 240],
-    );
-
-    let tint_of = |c: [f32; 4]| -> [u8; 4] {
-        [
-            (c[0] * 172.0).clamp(24.0, 215.0) as u8,
-            (c[1] * 172.0).clamp(24.0, 215.0) as u8,
-            (c[2] * 172.0).clamp(24.0, 215.0) as u8,
-            215,
-        ]
-    };
-    let skills: [(&str, &str, bool, f32, [u8; 4]); 5] = [
-        (
-            "A/J",
-            &world.hero.skills[0].short_name,
-            world.hero.is_skill_ready(0),
-            world.hero.skill_cds[0],
-            tint_of(world.hero.skill_color(0)),
-        ),
-        (
-            "X/K",
-            &world.hero.skills[1].short_name,
-            world.hero.is_skill_ready(1),
-            world.hero.skill_cds[1],
-            tint_of(world.hero.skill_color(1)),
-        ),
-        (
-            "B/Spc",
-            &world.hero.skills[2].short_name,
-            world.hero.is_skill_ready(2),
-            world.hero.skill_cds[2],
-            tint_of(world.hero.skill_color(2)),
-        ),
-        (
-            "R1/U",
-            &world.hero.skills[3].short_name,
-            world.hero.is_skill_ready(3),
-            world.hero.skill_cds[3],
-            tint_of(world.hero.skill_color(3)),
-        ),
-        (
-            "Y/F",
-            "血瓶",
-            world.hero.potion_cd <= 0.0,
-            world.hero.potion_cd,
-            [168, 30, 38, 215],
-        ),
-    ];
-    let sx0 = bar_x + pad * 0.7;
-    let sy0 = bar_y + (5.0 * scale).round();
-    for (i, (bind, label, ready, cd, tint)) in skills.iter().enumerate() {
-        let x = sx0 + i as f32 * (slot_w + slot_gap);
-        let bg = if *ready { *tint } else { [36, 36, 40, 200] };
-        hud.rect(x, sy0, slot_w, slot_h, bg);
+    // 6. Top-right compact translucent minimap (no heavy outer box)
+    if show_minimap {
+        let mm_px = (78.0 * scale).round();
+        let mm_x = swf - pad - mm_px;
+        let mm_y = pad;
+        hud.draw_minimap(mm_x, mm_y, mm_px, mm_px, 186);
         hud.rect_outline(
-            x,
-            sy0,
-            slot_w,
-            slot_h,
+            mm_x - 1.0,
+            mm_y - 1.0,
+            mm_px + 2.0,
+            mm_px + 2.0,
             1.0,
-            if *ready {
-                [215, 178, 102, 230]
-            } else {
-                [88, 84, 78, 190]
-            },
+            [156, 128, 76, 130],
         );
-        let bw = hud.measure_text(bind, scale * 0.62);
-        hud.text(
-            x + (slot_w - bw) * 0.5,
-            sy0 + 2.0,
-            scale * 0.62,
-            bind,
-            [236, 224, 196, 225],
-        );
-        let sub = if *cd > 0.05 {
-            format!("{:.1}s", cd)
-        } else {
-            (*label).to_string()
-        };
-        let lw_s = hud.measure_text(&sub, scale * 0.85);
-        hud.text(
-            x + (slot_w - lw_s) * 0.5,
-            sy0 + slot_h * 0.44,
-            scale * 0.85,
-            &sub,
-            if *ready {
-                [255, 246, 228, 255]
-            } else {
-                [168, 168, 172, 220]
-            },
-        );
-    }
-    if let Some((sk, rem)) = world.hero.shrine_buff {
-        let c = sk.color_rgba();
-        let cu = [
-            (c[0] * 255.0) as u8,
-            (c[1] * 255.0) as u8,
-            (c[2] * 255.0) as u8,
-            255,
-        ];
-        let txt = format!("★ {} · {:.0}s", sk.name_zh(), rem.ceil());
-        let tw = hud.measure_text(&txt, scale * 0.68);
-        let bw = tw + 12.0;
-        let bh = 16.0 * scale;
-        let bx = (swf - bw) * 0.5;
-        let by = bar_y - bh - 4.0 * scale;
-        hud.rect(bx, by, bw, bh, [16, 14, 18, 215]);
-        hud.rect_outline(bx, by, bw, bh, 1.2, cu);
-        hud.text(bx + 6.0, by + 2.5 * scale, scale * 0.68, &txt, cu);
     }
 
-    // Left red HP globe
-    let hp_cx = bar_x - globe_r - pad * 0.6;
+    // 7. Bottom-left Nintendo Switch / Console HUD cluster:
+    //    Swirling Class Resource Orb + Level Badge + Buff Row + Horizontal Crimson HP Bar +
+    //    Segmented Cyan XP Bar + 6 Circular Blizzard Skill Buttons (A/X/B/R1/L2/R2) + Potion
+    let orb_r = (28.0 * scale).round();
+    let orb_cx = 12.0 * scale + orb_r;
+    let orb_cy = shf - 12.0 * scale - orb_r;
+
+    let sk_r = (14.5 * scale).round();
+    let sk_gap = (5.0 * scale).round();
+    let sk_step = sk_r * 2.0 + sk_gap;
+    let sk_x0 = orb_cx + orb_r + 12.0 * scale + sk_r;
+    let sk_cy = shf - 17.0 * scale - sk_r;
+    let sk_right = sk_x0 + (ACTIVE_SKILL_SLOTS as f32 - 1.0) * sk_step + sk_r;
+
+    let xp_h = (4.0 * scale).round().max(3.0);
+    let xp_y = sk_cy - sk_r - xp_h - 5.5 * scale;
+    let hp_h = (10.5 * scale).round().max(8.0);
+    let hp_y = xp_y - hp_h - 3.0 * scale;
+    let hp_x = orb_cx + orb_r * 0.58;
+    let hp_w = (sk_right - hp_x).max(120.0 * scale);
+
+    // 7a. Horizontal Crimson HP Bar (tucked behind orb's right edge)
     let hp_frac = (world.hero.hp / world.hero.max_hp.max(1.0)).clamp(0.0, 1.0);
-    hud.globe(
-        hp_cx,
-        globe_cy,
-        globe_r,
-        hp_frac,
-        [24, 10, 12, 230],
-        [128, 14, 18, 245],
-        [228, 42, 46, 245],
-        [168, 134, 78, 235],
+    hud.rect(
+        hp_x - 1.5,
+        hp_y - 1.5,
+        hp_w + 3.0,
+        hp_h + 3.0,
+        [14, 7, 9, 232],
     );
-    let hp_str = format!("{:.0}", world.hero.hp);
-    let htw = hud.measure_text(&hp_str, scale * 0.88);
+    hud.rect_outline(
+        hp_x - 1.5,
+        hp_y - 1.5,
+        hp_w + 3.0,
+        hp_h + 3.0,
+        1.0,
+        [142, 110, 62, 220],
+    );
+    let fill_w = hp_w * hp_frac;
+    if fill_w > 1.0 {
+        hud.rect(hp_x, hp_y, fill_w, hp_h, [176, 16, 22, 250]);
+        hud.rect(hp_x, hp_y, fill_w, hp_h * 0.44, [232, 54, 46, 225]);
+    }
+    if world.hero.shield_hp > 0.5 {
+        let sh_frac = (world.hero.shield_hp / world.hero.max_hp.max(1.0)).clamp(0.0, 0.35);
+        let sw_b = hp_w * sh_frac;
+        let sx_b = (hp_x + fill_w - sw_b * 0.4).clamp(hp_x, hp_x + hp_w - sw_b);
+        hud.rect(sx_b, hp_y, sw_b, hp_h, [110, 212, 255, 165]);
+    }
+    let hp_txt = format!("{:.0}/{:.0}", world.hero.hp, world.hero.max_hp);
+    let htw = hud.measure_text(&hp_txt, scale * 0.56);
     hud.text(
-        hp_cx - htw * 0.5,
-        globe_cy - lh * 0.45,
-        scale * 0.88,
-        &hp_str,
-        [255, 244, 240, 250],
+        hp_x + hp_w - htw - 4.0 * scale,
+        hp_y - 0.5,
+        scale * 0.56,
+        &hp_txt,
+        [255, 242, 236, 235],
     );
 
-    // Right class-tinted resource globe
-    let (res_dark, res_bright) = world.hero.class.resource_colors();
-    let fury_cx = bar_x + bar_w + globe_r + pad * 0.6;
+    // 7b. Thin Segmented Cerulean XP Bar directly under HP bar (matching Switch HUD)
+    let xp_frac = (world.hero.xp as f32 / world.hero.xp_next.max(1) as f32).clamp(0.0, 1.0);
+    hud.rect(hp_x, xp_y, hp_w, xp_h, [14, 18, 28, 225]);
+    hud.rect_outline(hp_x, xp_y, hp_w, xp_h, 0.8, [72, 92, 128, 195]);
+    if xp_frac > 0.005 {
+        hud.rect(
+            hp_x + 1.0,
+            xp_y + 1.0,
+            (hp_w - 2.0) * xp_frac,
+            (xp_h - 2.0).max(1.5),
+            [48, 164, 246, 245],
+        );
+    }
+    for tick in 1..5 {
+        let tx = hp_x + hp_w * (tick as f32 / 5.0);
+        hud.rect(tx, xp_y, 1.0, xp_h, [12, 14, 20, 205]);
+    }
+
+    // 7c. Compact circular Potion button right next to the HP bar (`Y`)
+    let pot_r = (11.0 * scale).round();
+    let pot_cx = hp_x + hp_w + 15.0 * scale;
+    let pot_cy = hp_y + hp_h * 0.55;
+    let pot_ready = world.hero.potion_cd <= 0.05;
+    hud.circle_disc(pot_cx, pot_cy, pot_r + 1.5, 20, [14, 9, 10, 225]);
+    if let Some(&uv) = ui_sprites.get("icon:potion") {
+        let tint = if pot_ready {
+            [255, 255, 255, 255]
+        } else {
+            [120, 118, 128, 230]
+        };
+        hud.sprite(
+            pot_cx - pot_r,
+            pot_cy - pot_r,
+            pot_r * 2.0,
+            pot_r * 2.0,
+            uv,
+            tint,
+        );
+    } else {
+        hud.circle_disc(
+            pot_cx,
+            pot_cy,
+            pot_r - 1.0,
+            20,
+            if pot_ready {
+                [188, 28, 36, 240]
+            } else {
+                [64, 34, 38, 220]
+            },
+        );
+    }
+    if !pot_ready {
+        let frac = (world.hero.potion_cd / HERO_POTION_COOLDOWN).clamp(0.0, 1.0);
+        hud.radial_cooldown(pot_cx, pot_cy, pot_r, frac, [8, 8, 14, 185]);
+        let cds = format!("{:.0}", world.hero.potion_cd.ceil());
+        let cw = hud.measure_text(&cds, scale * 0.56);
+        hud.text(
+            pot_cx - cw * 0.5,
+            pot_cy - 5.0 * scale,
+            scale * 0.56,
+            &cds,
+            [255, 240, 220, 245],
+        );
+    }
+    hud.circle_ring(
+        pot_cx,
+        pot_cy,
+        pot_r - 1.0,
+        pot_r + 1.2,
+        20,
+        if pot_ready {
+            [208, 166, 90, 240]
+        } else {
+            [92, 82, 74, 210]
+        },
+    );
+    draw_keycap_pill(hud, pot_cx, pot_cy + pot_r - 1.5, "Y", scale * 0.54);
+
+    // 7d. Buff Icons Row directly above the HP bar (Shrine + Combat Buff + Shield + Passives)
+    let mut buffs: Vec<(String, Option<String>, [u8; 4])> = Vec::with_capacity(6);
+    if let Some((sk, rem)) = world.hero.shrine_buff {
+        let key = match sk {
+            ShrineKind::Blessed => "buff:blessed",
+            ShrineKind::Frenzied => "buff:frenzied",
+            ShrineKind::Enlightened => "buff:enlightened",
+            ShrineKind::Fortune => "buff:fortune",
+            ShrineKind::Healing => "buff:healing",
+        };
+        buffs.push((
+            key.to_string(),
+            Some(format!("{:.0}", rem.ceil())),
+            [255, 224, 96, 255],
+        ));
+    }
+    if world.hero.buff_timer > 0.05 {
+        let buff_sno = world
+            .hero
+            .skills
+            .iter()
+            .find(|s| matches!(s.effect, SkillEffect::Buff { .. }))
+            .map(|s| s.power_sno)
+            .unwrap_or(world.hero.skills[4].power_sno);
+        let sk_key = format!("skill:{buff_sno}");
+        let key = if ui_sprites.contains_key(&sk_key) {
+            sk_key
+        } else {
+            "buff:hero".to_string()
+        };
+        buffs.push((
+            key,
+            Some(format!("{:.0}", world.hero.buff_timer.ceil())),
+            [255, 196, 86, 255],
+        ));
+    }
+    if world.hero.shield_hp > 0.5 {
+        let key = format!("skill:{}", world.hero.skills[5].power_sno);
+        let key = if ui_sprites.contains_key(&key) {
+            key
+        } else {
+            "buff:shield".to_string()
+        };
+        buffs.push((key, None, [118, 224, 255, 255]));
+    }
+    for &psno in &world.hero.equipped_passives {
+        if buffs.len() >= 6 {
+            break;
+        }
+        let sk_key = format!("skill:{psno}");
+        let key = if ui_sprites.contains_key(&sk_key) {
+            sk_key
+        } else {
+            "buff:blessed".to_string()
+        };
+        buffs.push((key, None, [168, 212, 118, 255]));
+    }
+    let buff_sz = (18.5 * scale).round();
+    let buff_gap = (4.0 * scale).round();
+    let buff_x0 = orb_cx + orb_r + 10.0 * scale;
+    let buff_y = hp_y - buff_sz - 5.0 * scale;
+    for (bi, (bkey, timer, rim)) in buffs.iter().enumerate() {
+        let bx = buff_x0 + bi as f32 * (buff_sz + buff_gap);
+        hud.rect(bx, buff_y, buff_sz, buff_sz, [22, 18, 12, 232]);
+        if let Some(&uv) = ui_sprites.get(bkey.as_str()) {
+            hud.sprite(
+                bx + 1.5,
+                buff_y + 1.5,
+                buff_sz - 3.0,
+                buff_sz - 3.0,
+                uv,
+                [255, 255, 255, 255],
+            );
+        }
+        hud.rect_outline(bx, buff_y, buff_sz, buff_sz, 1.2, *rim);
+        // Subtle green upward buff indicator pip at bottom-center (echoing Switch buff tiles)
+        let pip = (4.5 * scale).round();
+        hud.rect(
+            bx + (buff_sz - pip) * 0.5,
+            buff_y + buff_sz - pip - 1.0,
+            pip,
+            pip,
+            [68, 238, 96, 248],
+        );
+        if let Some(ref ts) = timer {
+            let tw = hud.measure_text(ts, scale * 0.50);
+            hud.text(
+                bx + (buff_sz - tw) * 0.5 + 1.0,
+                buff_y + 1.0,
+                scale * 0.50,
+                ts,
+                [6, 6, 8, 235],
+            );
+            hud.text(
+                bx + (buff_sz - tw) * 0.5,
+                buff_y,
+                scale * 0.50,
+                ts,
+                [255, 248, 210, 255],
+            );
+        }
+    }
+
+    // 7e. 6 Circular Switch Skill Slots (`A / X / B / R1 / L2 / R2`) with Blizzard `*_Round` icons
+    const SLOT_BINDS: [&str; ACTIVE_SKILL_SLOTS] = ["A", "X", "B", "R1", "L2", "R2"];
+    for i in 0..ACTIVE_SKILL_SLOTS {
+        let cx = sk_x0 + i as f32 * sk_step;
+        let sk = &world.hero.skills[i];
+        let ready = world.hero.is_skill_ready(i);
+        let cd = world.hero.skill_cds[i];
+        let cd_max = world.hero.skill_cd_max[i].max(sk.cooldown).max(0.28);
+        let rune = world.hero.skill_runes[i];
+        let scol = world.hero.skill_color(i);
+        let scol_u8 = [
+            (scol[0].clamp(0.0, 1.0) * 255.0) as u8,
+            (scol[1].clamp(0.0, 1.0) * 255.0) as u8,
+            (scol[2].clamp(0.0, 1.0) * 255.0) as u8,
+            245,
+        ];
+
+        hud.circle_disc(cx, sk_cy, sk_r + 1.8, 24, [10, 8, 9, 235]);
+        let sk_key = format!("skill:{}", sk.power_sno);
+        if let Some(&uv) = ui_sprites.get(&sk_key) {
+            let tint = if ready {
+                [255, 255, 255, 255]
+            } else {
+                [128, 128, 138, 240]
+            };
+            hud.sprite(cx - sk_r, sk_cy - sk_r, sk_r * 2.0, sk_r * 2.0, uv, tint);
+        } else {
+            let fallback_col = if ready {
+                [
+                    (scol[0] * 175.0) as u8,
+                    (scol[1] * 175.0) as u8,
+                    (scol[2] * 175.0) as u8,
+                    235,
+                ]
+            } else {
+                [42, 40, 44, 225]
+            };
+            hud.circle_disc(cx, sk_cy, sk_r - 1.0, 24, fallback_col);
+            let lbl = &sk.short_name;
+            let lw = hud.measure_text(lbl, scale * 0.56);
+            hud.text(
+                cx - lw * 0.5,
+                sk_cy - 5.5 * scale,
+                scale * 0.56,
+                lbl,
+                [252, 246, 230, 245],
+            );
+        }
+
+        if cd > 0.05 {
+            let frac = (cd / cd_max).clamp(0.0, 1.0);
+            hud.radial_cooldown(cx, sk_cy, sk_r, frac, [8, 8, 16, 192]);
+            let cd_txt = if cd >= 9.5 {
+                format!("{:.0}", cd.ceil())
+            } else {
+                format!("{:.1}", cd)
+            };
+            let cw = hud.measure_text(&cd_txt, scale * 0.62);
+            hud.text(
+                cx - cw * 0.5 + 1.0,
+                sk_cy - 5.5 * scale + 1.0,
+                scale * 0.62,
+                &cd_txt,
+                [6, 6, 8, 240],
+            );
+            hud.text(
+                cx - cw * 0.5,
+                sk_cy - 5.5 * scale,
+                scale * 0.62,
+                &cd_txt,
+                [255, 242, 206, 255],
+            );
+        }
+
+        let rim_col = if !ready {
+            [92, 84, 76, 215]
+        } else if rune > 0 {
+            scol_u8
+        } else {
+            [202, 164, 92, 248]
+        };
+        hud.circle_ring(cx, sk_cy, sk_r - 1.2, sk_r + 1.5, 24, rim_col);
+        draw_keycap_pill(
+            hud,
+            cx,
+            sk_cy + sk_r - 1.0 * scale,
+            SLOT_BINDS[i],
+            scale * 0.56,
+        );
+    }
+
+    // 7f. Swirling Class Resource Orb (drawn LAST in the cluster so it overlaps HP/XP left edge cleanly)
     let fury_frac = (world.hero.fury / world.hero.max_fury.max(1.0)).clamp(0.0, 1.0);
-    hud.globe(
-        fury_cx,
-        globe_cy,
-        globe_r,
-        fury_frac,
-        [24, 16, 18, 230],
-        res_dark,
-        res_bright,
-        [168, 134, 78, 235],
+    let globe_key = format!("globe:{}", world.hero.class.id().to_ascii_lowercase());
+    hud.circle_disc(orb_cx, orb_cy, orb_r + 3.0, 32, [10, 8, 10, 242]);
+    if let Some(&uv) = ui_sprites.get(&globe_key) {
+        let ox = orb_cx - orb_r;
+        let oy = orb_cy - orb_r;
+        let od = orb_r * 2.0;
+        // Darkened empty orb backdrop
+        hud.sprite(ox, oy, od, od, uv, [52, 48, 56, 175]);
+        // Vibrant rising resource fill clipped cleanly from bottom
+        hud.sprite_clipped_bottom(ox, oy, od, od, uv, fury_frac, [255, 255, 255, 255]);
+        if let Some(&sw_uv) = ui_sprites.get("fx:cast_sweep") {
+            hud.sprite(ox, oy, od, od, sw_uv, [255, 255, 255, 58]);
+        }
+    } else {
+        let (res_dark, res_bright) = world.hero.class.resource_colors();
+        hud.globe(
+            orb_cx,
+            orb_cy,
+            orb_r,
+            fury_frac,
+            [24, 16, 18, 230],
+            res_dark,
+            res_bright,
+            [168, 134, 78, 235],
+        );
+    }
+    hud.circle_ring(
+        orb_cx,
+        orb_cy,
+        orb_r - 1.0,
+        orb_r + 2.2,
+        32,
+        [196, 160, 92, 248],
+    );
+    hud.circle_ring(
+        orb_cx,
+        orb_cy,
+        orb_r + 2.2,
+        orb_r + 3.5,
+        32,
+        [82, 64, 38, 235],
     );
     let f_str = format!("{:.0}", world.hero.fury);
-    let ftw = hud.measure_text(&f_str, scale * 0.86);
+    let ftw = hud.measure_text(&f_str, scale * 0.72);
     hud.text(
-        fury_cx - ftw * 0.5,
-        globe_cy - lh * 0.62,
-        scale * 0.86,
+        orb_cx - ftw * 0.5 + 1.0,
+        orb_cy - 6.0 * scale + 1.0,
+        scale * 0.72,
         &f_str,
-        [255, 248, 236, 250],
+        [6, 6, 8, 235],
     );
-    let rlbl = world.hero.class.resource_name_zh();
-    let rlw = hud.measure_text(rlbl, scale * 0.58);
     hud.text(
-        fury_cx - rlw * 0.5,
-        globe_cy + lh * 0.16,
-        scale * 0.58,
-        rlbl,
-        [235, 226, 206, 230],
+        orb_cx - ftw * 0.5,
+        orb_cy - 6.0 * scale,
+        scale * 0.72,
+        &f_str,
+        [255, 248, 236, 245],
     );
+    // Cyan/gold level badge tucked at bottom-right of orb (matching Switch paragon/level badge)
+    let lv_str = format!("{}", world.hero.level);
+    let lv_sc = scale * 0.78;
+    let lvw = hud.measure_text(&lv_str, lv_sc);
+    let lvx = orb_cx + orb_r - 3.0 * scale;
+    let lvy = orb_cy + orb_r - 12.0 * scale;
+    hud.rect(
+        lvx - 3.0,
+        lvy - 1.0,
+        lvw + 6.0,
+        hud.text_height(lv_sc) + 2.0,
+        [10, 12, 18, 210],
+    );
+    hud.text(lvx + 1.0, lvy + 1.0, lv_sc, &lv_str, [6, 8, 14, 240]);
+    hud.text(lvx, lvy, lv_sc, &lv_str, [132, 198, 255, 255]);
 
-    // 7. Compact bottom hint strip
-    if show_telemetry {
-        let hint = if sw <= 660 {
-            "A/X/B/R1技能 Y血瓶 L1任务 Sel背包 Start地图"
-        } else {
-            "WASD移动 J/K/Spc/U技能 F血瓶 G拾取/交互 I背包 P技能/C换职 L任务 M地图 1-4切图 F5存档 O静音"
-        };
-        let hw = hud.measure_text(hint, scale * 0.72) + pad * 1.4;
-        let hh = lh * 0.78 + 4.0;
-        let hx = ((swf - hw) * 0.5).max(4.0);
-        let hy = shf - hh - 3.0;
-        hud.rect(hx, hy, hw.min(swf - 8.0), hh, [10, 12, 16, 150]);
+    // 8. Left red `X` skill-not-ready prompt cleanly above the buff row & orb (matching Switch screenshot)
+    if let Some((ref msg, rem)) = world.not_ready_msg {
+        let fade = (rem / 0.35).clamp(0.0, 1.0);
+        let a = (fade * 255.0) as u8;
+        let nx = 14.0 * scale;
+        let ny = (buff_y - 22.0 * scale).min(orb_cy - orb_r - 24.0 * scale);
+        let ir = 7.5 * scale;
+        hud.circle_disc(nx + ir, ny + ir, ir, 16, [186, 26, 26, a]);
+        hud.circle_ring(nx + ir, ny + ir, ir - 1.0, ir + 0.8, 16, [252, 124, 112, a]);
+        let xw = hud.measure_text("X", scale * 0.64);
         hud.text(
-            hx + pad * 0.7,
-            hy + 1.0,
-            scale * 0.72,
-            hint,
-            [196, 190, 174, 225],
+            nx + ir - xw * 0.5,
+            ny + 1.5 * scale,
+            scale * 0.64,
+            "X",
+            [255, 246, 244, a],
+        );
+        hud.text(
+            nx + ir * 2.0 + 7.0 * scale + 1.0,
+            ny + 1.0 * scale + 1.0,
+            scale * 0.78,
+            msg,
+            [6, 4, 6, a],
+        );
+        hud.text(
+            nx + ir * 2.0 + 7.0 * scale,
+            ny + 1.0 * scale,
+            scale * 0.78,
+            msg,
+            [248, 242, 234, a],
         );
     }
+
+    // 9. Center-bottom Switch Kill-Streak / Massacre Crimson Glow Banner ("22杀！")
+    if world.streak_banner_timer > 0.0 && world.streak_banner_kills >= 3 {
+        let fade = (world.streak_banner_timer / 0.55).clamp(0.0, 1.0);
+        let a = (fade * 255.0) as u8;
+        let bw = 204.0 * scale;
+        let bh = 38.0 * scale;
+        let bx = (swf - bw) * 0.5;
+        let by = shf - 108.0 * scale;
+        let is_gold = world.streak_banner_kills >= 50;
+        let (c_outer, c_mid, c_core, sprite_tint) = if is_gold {
+            (
+                [146, 92, 14, (fade * 95.0) as u8],
+                [188, 126, 20, (fade * 150.0) as u8],
+                [218, 158, 32, (fade * 185.0) as u8],
+                [255, 214, 96, a],
+            )
+        } else {
+            (
+                [118, 10, 14, (fade * 100.0) as u8],
+                [168, 16, 22, (fade * 162.0) as u8],
+                [208, 24, 28, (fade * 198.0) as u8],
+                [255, 64, 58, a],
+            )
+        };
+        // Feathered crimson brush smear matching Switch's iconic massacre ribbon
+        hud.rect(
+            bx + 8.0 * scale,
+            by + 11.0 * scale,
+            bw - 16.0 * scale,
+            bh - 22.0 * scale,
+            c_outer,
+        );
+        hud.rect(
+            bx + 26.0 * scale,
+            by + 7.5 * scale,
+            bw - 52.0 * scale,
+            bh - 15.0 * scale,
+            c_mid,
+        );
+        hud.rect(
+            bx + 46.0 * scale,
+            by + 5.5 * scale,
+            bw - 92.0 * scale,
+            bh - 11.0 * scale,
+            c_core,
+        );
+        let fx_key = if is_gold {
+            "fx:streak_gold"
+        } else {
+            "fx:streak_red"
+        };
+        if let Some(&uv) = ui_sprites.get(fx_key) {
+            hud.sprite(bx, by, bw, bh, uv, sprite_tint);
+        }
+        let stxt = format!("{}杀！", world.streak_banner_kills);
+        let ssc = scale * 1.12;
+        let stw = hud.measure_text(&stxt, ssc);
+        let sth = hud.text_height(ssc);
+        let stx = (swf - stw) * 0.5;
+        let sty = by + (bh - sth) * 0.5;
+        hud.text(stx + 1.5, sty + 1.5, ssc, &stxt, [12, 4, 4, a]);
+        hud.text(stx, sty, ssc, &stxt, [255, 248, 242, a]);
+    }
+}
+
+fn draw_keycap_pill(
+    hud: &mut opend3_render::hud::HudRenderer,
+    cx: f32,
+    cy: f32,
+    label: &str,
+    sc: f32,
+) {
+    let tw = hud.measure_text(label, sc);
+    let th = hud.text_height(sc);
+    let pw = (tw + 7.0).max(th + 3.0);
+    let ph = th + 2.0;
+    let x = cx - pw * 0.5;
+    let y = cy - ph * 0.35;
+    hud.rect(x, y, pw, ph, [16, 15, 20, 236]);
+    hud.rect_outline(x, y, pw, ph, 1.0, [182, 166, 128, 225]);
+    hud.text(cx - tw * 0.5, y + 0.5, sc, label, [246, 240, 224, 255]);
 }
 
 fn draw_banner(

@@ -13,7 +13,9 @@ use crate::items::{
 };
 use crate::quest::{QuestEvent, QuestLog};
 use crate::save::{SaveData, SAVE_FORMAT_VERSION};
-use crate::skills::{rune_modifier, EliteAffix, HeroClass, PassiveSpec, SkillEffect, SkillSpec};
+use crate::skills::{
+    rune_modifier, EliteAffix, HeroClass, PassiveSpec, SkillEffect, SkillSpec, ACTIVE_SKILL_SLOTS,
+};
 use crate::{NavWorld, PlayerState};
 
 pub const HERO_BASE_SPEED: f32 = 27.0;
@@ -193,13 +195,14 @@ pub struct MonsterStats {
 #[derive(Clone, Debug)]
 pub struct HeroSim {
     pub class: HeroClass,
-    pub skills: [SkillSpec; 4],
-    pub skill_runes: [u8; 4],
+    pub skills: [SkillSpec; ACTIVE_SKILL_SLOTS],
+    pub skill_runes: [u8; ACTIVE_SKILL_SLOTS],
     pub skill_pool: Vec<SkillSpec>,
     pub passive_pool: Vec<PassiveSpec>,
     pub equipped_passives: Vec<i32>,
     pub shrine_buff: Option<(ShrineKind, f32)>,
-    pub skill_cds: [f32; 4],
+    pub skill_cds: [f32; ACTIVE_SKILL_SLOTS],
+    pub skill_cd_max: [f32; ACTIVE_SKILL_SLOTS],
     pub pos: [f32; 3],
     pub yaw: f32,
     pub hp: f32,
@@ -247,17 +250,18 @@ impl HeroSim {
         let class = HeroClass::Barbarian;
         let inventory = Inventory::new();
         let stats = DerivedStats::compute(1, &inventory, -1);
-        let skills = class.build_skills(&HashMap::new());
+        let skills = class.build_six_skills(&HashMap::new());
         let skill_pool = skills.to_vec();
         Self {
             class,
             skills,
-            skill_runes: [0; 4],
+            skill_runes: [0; ACTIVE_SKILL_SLOTS],
             skill_pool,
             passive_pool: Vec::new(),
             equipped_passives: Vec::new(),
             shrine_buff: None,
-            skill_cds: [0.0; 4],
+            skill_cds: [0.0; ACTIVE_SKILL_SLOTS],
+            skill_cd_max: [1.0; ACTIVE_SKILL_SLOTS],
             pos: spawn,
             yaw: 0.35,
             hp: stats.max_hp,
@@ -308,12 +312,13 @@ impl HeroSim {
         exp_table: &[u32],
     ) {
         self.class = class;
-        self.skills = class.build_skills(power_names);
-        self.skill_runes = [0; 4];
+        self.skills = class.build_six_skills(power_names);
+        self.skill_runes = [0; ACTIVE_SKILL_SLOTS];
         self.skill_pool = self.skills.to_vec();
         self.passive_pool.clear();
         self.equipped_passives.clear();
-        self.skill_cds = [0.0; 4];
+        self.skill_cds = [0.0; ACTIVE_SKILL_SLOTS];
+        self.skill_cd_max = [1.0; ACTIVE_SKILL_SLOTS];
         self.dash_cd = 0.0;
         self.dash_timer = 0.0;
         self.buff_timer = 0.0;
@@ -329,7 +334,7 @@ impl HeroSim {
     }
 
     pub fn refresh_skill_names(&mut self, power_names: &HashMap<i32, String>) {
-        self.skills = self.class.build_skills(power_names);
+        self.skills = self.class.build_six_skills(power_names);
         self.skill_pool = self.skills.to_vec();
     }
 
@@ -340,6 +345,40 @@ impl HeroSim {
             for slot in &mut self.skills {
                 if let Some(found) = actives.iter().find(|a| a.power_sno == slot.power_sno) {
                     *slot = found.clone();
+                }
+            }
+            // If slots 4 or 5 didn't match a real catalog skill, pick thematic unused skills from `actives`.
+            for si in 4..ACTIVE_SKILL_SLOTS {
+                if !actives
+                    .iter()
+                    .any(|a| a.power_sno == self.skills[si].power_sno)
+                {
+                    let used: Vec<i32> = self.skills.iter().take(si).map(|s| s.power_sno).collect();
+                    let pick = if si == 4 {
+                        actives
+                            .iter()
+                            .find(|a| {
+                                !used.contains(&a.power_sno)
+                                    && matches!(a.effect, SkillEffect::Buff { .. })
+                            })
+                            .or_else(|| actives.iter().find(|a| !used.contains(&a.power_sno)))
+                    } else {
+                        actives
+                            .iter()
+                            .find(|a| {
+                                !used.contains(&a.power_sno)
+                                    && matches!(
+                                        a.effect,
+                                        SkillEffect::GroundDot { .. }
+                                            | SkillEffect::CrowdControl { .. }
+                                            | SkillEffect::Summon { .. }
+                                    )
+                            })
+                            .or_else(|| actives.iter().find(|a| !used.contains(&a.power_sno)))
+                    };
+                    if let Some(found) = pick {
+                        self.skills[si] = found.clone();
+                    }
                 }
             }
             self.skill_pool = actives;
@@ -355,7 +394,7 @@ impl HeroSim {
     }
 
     pub fn equip_skill_from_pool(&mut self, slot: usize, pool_idx: usize) -> Option<String> {
-        if slot >= 4 {
+        if slot >= ACTIVE_SKILL_SLOTS {
             return None;
         }
         let spec = self.skill_pool.get(pool_idx)?.clone();
@@ -366,7 +405,7 @@ impl HeroSim {
     }
 
     pub fn equip_skill_by_sno(&mut self, slot: usize, power_sno: i32) -> bool {
-        if slot >= 4 {
+        if slot >= ACTIVE_SKILL_SLOTS {
             return false;
         }
         if let Some(spec) = self.skill_pool.iter().find(|s| s.power_sno == power_sno) {
@@ -377,7 +416,7 @@ impl HeroSim {
     }
 
     pub fn cycle_skill_rune(&mut self, slot: usize) -> u8 {
-        if slot >= 4 {
+        if slot >= ACTIVE_SKILL_SLOTS {
             return 0;
         }
         let next = (self.skill_runes[slot] + 1) % 6;
@@ -547,7 +586,7 @@ impl HeroSim {
         self.hit_flash = 0.0;
         self.potion_cd = 0.0;
         self.dash_cd = 0.0;
-        self.skill_cds = [0.0; 4];
+        self.skill_cds = [0.0; ACTIVE_SKILL_SLOTS];
         if self.state == AnimState::Death {
             self.state = AnimState::Idle;
             self.state_time = 0.0;
@@ -563,7 +602,7 @@ impl HeroSim {
         self.state_time = 0.0;
         self.dash_timer = 0.0;
         self.dash_cd = 0.0;
-        self.skill_cds = [0.0; 4];
+        self.skill_cds = [0.0; ACTIVE_SKILL_SLOTS];
         self.potion_cd = 0.0;
         self.hit_flash = 0.0;
         self.invuln_timer = 1.0;
@@ -785,6 +824,8 @@ pub struct CombatInput {
     pub whirlwind_held: bool,
     pub dash_pressed: bool,
     pub skill3_pressed: bool,
+    pub skill4_pressed: bool,
+    pub skill5_pressed: bool,
     pub potion_pressed: bool,
     pub pickup_pressed: bool,
     pub dt: f32,
@@ -821,6 +862,13 @@ pub struct CombatWorld {
     pub exp_table: Vec<u32>,
     pub target_monster_id: Option<u32>,
     pub recent_kills: u32,
+    /// Massacre / Kill Streak state (Console/Switch HUD `"22杀！"` banner).
+    pub kill_streak: u32,
+    pub streak_timer: f32,
+    pub streak_banner_kills: u32,
+    pub streak_banner_timer: f32,
+    /// Red-X skill error notice (`"该技能尚未就绪。"` / `"怒气不足。"`).
+    pub not_ready_msg: Option<(String, f32)>,
     pub boss_defeated_ids: Vec<String>,
     pub pending_boss_phase_event: Option<u8>,
     pub boss_phases_seen: u8,
@@ -876,6 +924,11 @@ impl CombatWorld {
             exp_table: Vec::new(),
             target_monster_id: None,
             recent_kills: 0,
+            kill_streak: 0,
+            streak_timer: 0.0,
+            streak_banner_kills: 0,
+            streak_banner_timer: 0.0,
+            not_ready_msg: None,
             boss_defeated_ids: Vec::new(),
             pending_boss_phase_event: None,
             boss_phases_seen: 0,
@@ -1731,6 +1784,29 @@ impl CombatWorld {
             let next = rem - dt;
             self.hero.shrine_buff = if next > 0.0 { Some((sk, next)) } else { None };
         }
+        if self.streak_timer > 0.0 {
+            self.streak_timer = (self.streak_timer - dt).max(0.0);
+            if self.streak_timer <= 0.0 {
+                if self.kill_streak >= 5 {
+                    let bonus = self.kill_streak.saturating_mul(12);
+                    self.grant_hero_xp(bonus);
+                    self.push_toast(
+                        format!("大屠杀 {} 杀！经验 +{}", self.kill_streak, bonus),
+                        [1.0, 0.84, 0.34, 1.0],
+                    );
+                }
+                self.kill_streak = 0;
+            }
+        }
+        if self.streak_banner_timer > 0.0 {
+            self.streak_banner_timer = (self.streak_banner_timer - dt).max(0.0);
+        }
+        if let Some((_, rem)) = self.not_ready_msg.as_mut() {
+            *rem -= dt;
+            if *rem <= 0.0 {
+                self.not_ready_msg = None;
+            }
+        }
         self.hero.state_time += dt;
 
         if self.hero.is_alive() {
@@ -1832,6 +1908,16 @@ impl CombatWorld {
 
         // Slot 3 (Signature / CC / Summon / GroundDot)
         if input.skill3_pressed && self.try_cast_instant_skill(3, has_move, mx, my) {
+            return;
+        }
+
+        // Slot 4 (Defensive / Buff — Switch ZL / L2)
+        if input.skill4_pressed && self.try_cast_instant_skill(4, has_move, mx, my) {
+            return;
+        }
+
+        // Slot 5 (Ultimate / AoE — Switch ZR / R2)
+        if input.skill5_pressed && self.try_cast_instant_skill(5, has_move, mx, my) {
             return;
         }
 
@@ -2009,7 +2095,7 @@ impl CombatWorld {
 
     fn execute_primary_hit(&mut self) {
         let slot = self.hero.pending_skill_slot as usize;
-        if slot >= 4 {
+        if slot >= ACTIVE_SKILL_SLOTS {
             return;
         }
         let spec = self.hero.skills[slot].clone();
@@ -2022,7 +2108,16 @@ impl CombatWorld {
     }
 
     fn try_cast_instant_skill(&mut self, slot: usize, has_move: bool, mx: f32, my: f32) -> bool {
+        if slot >= ACTIVE_SKILL_SLOTS {
+            return false;
+        }
         if !self.hero.is_skill_ready(slot) {
+            let msg = if self.hero.skill_cds[slot] > 0.05 {
+                "该技能尚未就绪。".to_string()
+            } else {
+                format!("{}不足。", self.hero.class.resource_name_zh())
+            };
+            self.not_ready_msg = Some((msg, 1.5));
             return false;
         }
         let spec = self.hero.skills[slot].clone();
@@ -2033,7 +2128,9 @@ impl CombatWorld {
         } else if spec.resource_delta > 0.0 {
             self.hero.fury = (self.hero.fury + spec.resource_delta).min(self.hero.max_fury);
         }
-        self.hero.skill_cds[slot] = (spec.cooldown * cd_scale).max(0.28);
+        let eff_cd = (spec.cooldown * cd_scale).max(0.28);
+        self.hero.skill_cds[slot] = eff_cd;
+        self.hero.skill_cd_max[slot] = eff_cd;
         if slot == 2 {
             self.hero.dash_cd = self.hero.skill_cds[2];
         }
@@ -2700,6 +2797,12 @@ impl CombatWorld {
             self.spawn_decal(mpos, if is_boss { 7.5 } else { 3.2 }, decal_col, 14.0);
             self.hero.kills += 1;
             self.recent_kills += 1;
+            self.kill_streak = self.kill_streak.saturating_add(1);
+            self.streak_timer = 4.6;
+            if self.kill_streak >= 3 {
+                self.streak_banner_kills = self.kill_streak;
+                self.streak_banner_timer = 2.8;
+            }
             self.hero.fury = (self.hero.fury + 6.0).min(self.hero.max_fury);
             self.spawn_ring(
                 mpos,
@@ -3439,6 +3542,8 @@ impl CombatWorld {
                     whirlwind_held: d <= HERO_WW_RANGE && self.hero.fury >= 30.0,
                     dash_pressed: !dashed && d > 16.0,
                     skill3_pressed: false,
+                    skill4_pressed: tick == 10,
+                    skill5_pressed: tick == 20,
                     potion_pressed: self.hero.hp < self.hero.max_hp * 0.6,
                     pickup_pressed: false,
                     dt: 1.0 / 30.0,
@@ -3630,6 +3735,8 @@ impl CombatWorld {
                         whirlwind_held: d <= pref + 4.0 && tick % 24 < 12,
                         dash_pressed: tick == 8 || tick == 96,
                         skill3_pressed: tick == 14 || tick == 110,
+                        skill4_pressed: tick == 20,
+                        skill5_pressed: tick == 26,
                         potion_pressed: self.hero.hp < self.hero.max_hp * 0.65,
                         pickup_pressed: false,
                         dt: 1.0 / 30.0,
@@ -3741,7 +3848,7 @@ impl CombatWorld {
                 self.hero.pos = spawn;
                 self.hero.yaw = 0.0;
                 self.hero.fury = self.hero.max_fury;
-                self.hero.skill_cds = [0.0; 4];
+                self.hero.skill_cds = [0.0; ACTIVE_SKILL_SLOTS];
                 self.hero.skills[1] = spec.clone();
                 let rune = (idx % 6) as u8;
                 self.hero.skill_runes[1] = rune;
@@ -3967,6 +4074,8 @@ impl CombatWorld {
                 whirlwind_held: d <= 15.0 && self.hero.fury >= 12.0,
                 dash_pressed: tick.is_multiple_of(90) && d > 16.0,
                 skill3_pressed: tick.is_multiple_of(120) && d <= 20.0,
+                skill4_pressed: tick.is_multiple_of(180),
+                skill5_pressed: tick.is_multiple_of(240),
                 potion_pressed: self.hero.hp < self.hero.max_hp * 0.75,
                 pickup_pressed: false,
                 dt: 1.0 / 30.0,

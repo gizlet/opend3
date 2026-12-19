@@ -79,6 +79,8 @@ fn usage() -> ! {
            --spawn-boss          Spawn the Skeleton King boss immediately in the current area\n\
            --title               Start on the live 3D Title / Character Select screen\n\
            --demo-gear           Equip sample Legendary/Set/Rare/Magic gear + offhand before --screenshot\n\
+           --demo-hud            Seed Switch HUD kill-streak, shrine buffs, radial CDs & notice before --screenshot\n\
+           --telemetry           Show top-left FPS/VRAM debug overlay at startup (also toggleable via H)\n\
            --no-audio            Disable runtime audio playback\n\
            --save-dir <dir>      Directory for save.json (defaults to $GIZLET_SAVE_DIR)\n\
            --sim-ticks <n>       Advance deterministic combat AI for N ticks before --screenshot\n\
@@ -134,6 +136,8 @@ pub(crate) struct Opts {
     pub(crate) spawn_boss: bool,
     pub(crate) start_title: bool,
     pub(crate) demo_gear: bool,
+    pub(crate) demo_hud: bool,
+    pub(crate) show_telemetry: bool,
     pub(crate) no_audio: bool,
     pub(crate) demo_loot: bool,
     pub(crate) save_dir: Option<String>,
@@ -202,6 +206,8 @@ fn parse_opts(args: &[String]) -> Opts {
             "--spawn-boss" => o.spawn_boss = true,
             "--title" => o.start_title = true,
             "--demo-gear" => o.demo_gear = true,
+            "--demo-hud" => o.demo_hud = true,
+            "--telemetry" => o.show_telemetry = true,
             "--no-audio" => o.no_audio = true,
             "--demo-loot" => o.demo_loot = true,
             "--save-dir" => o.save_dir = Some(next(&mut i).to_string()),

@@ -24,7 +24,7 @@ use game_kit_pack::Aabb;
 use opend3_formats::appearance::{AlphaMode, Appearance};
 use opend3_formats::casc::CascArchive;
 use opend3_formats::texture::decode_texture_sno;
-use opend3_pack::PackedAppearance;
+use opend3_pack::{PackedAppearance, UI_ATLAS_KEY};
 
 use crate::hud::HudRenderer;
 use crate::math::{mul_mat4, normalize3, transform_aabb, Frustum, Mat4, MAT4_IDENTITY};
@@ -1055,6 +1055,17 @@ impl Renderer {
         }
     }
 
+    /// Load the packed Console/Switch 2DUI sprite atlas (`ui/atlas`) from `textures.od3tex`
+    /// and bind it into `self.hud` (protected from texture cache eviction).
+    pub fn load_ui_atlas(&mut self, gpu: &mut GfxDevice, tex_pack: &TexturePack) -> bool {
+        if let Some(tid) = self.get_or_load_packed_texture(gpu, tex_pack, UI_ATLAS_KEY, true) {
+            self.hud.set_ui_atlas(Some(tid));
+            true
+        } else {
+            false
+        }
+    }
+
     /// Evict every cached packed texture whose `TextureId` is not in `keep`, freeing GPU/unified RAM.
     /// Returns `(evicted_count, freed_vram_bytes)`.
     pub fn evict_unused_textures(
@@ -1066,8 +1077,9 @@ impl Renderer {
         let mut freed_vram = 0usize;
         let mut freed_etc2 = 0usize;
         let white = self.white_tex;
+        let ui_atlas = self.hud.ui_atlas_id();
         self.packed_tex_cache.retain(|_, entry| {
-            if entry.id == white || keep.contains(&entry.id) {
+            if entry.id == white || ui_atlas == Some(entry.id) || keep.contains(&entry.id) {
                 true
             } else {
                 gpu.destroy_texture(entry.id);
@@ -1489,7 +1501,7 @@ impl Renderer {
         screen_h: u32,
         draw_hud: bool,
     ) {
-        let hud_batch = if draw_hud {
+        let hud_mm = if draw_hud {
             Some(self.hud.upload(gpu))
         } else {
             None
@@ -1511,9 +1523,8 @@ impl Renderer {
             textures: &[rt_tex],
         });
         pass.draw(0, 3, 1);
-        if let Some((main_quads, mm_first)) = hud_batch {
-            self.hud
-                .draw(&mut pass, screen_w, screen_h, main_quads, mm_first);
+        if let Some(mm_first) = hud_mm {
+            self.hud.draw(&mut pass, screen_w, screen_h, mm_first);
         }
         pass.end();
     }
