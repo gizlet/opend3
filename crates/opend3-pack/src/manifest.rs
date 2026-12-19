@@ -3,7 +3,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::archive::{PACK_DIR_NAME, PACK_FORMAT_VERSION, PACK_MANIFEST_FILE};
+use crate::archive::{
+    PACK_DIR_NAME, PACK_FORMAT_VERSION, PACK_MANIFEST_FILE, PACK_MIN_READ_VERSION,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PackManifest {
@@ -126,7 +128,7 @@ impl PackManifest {
 
     pub fn from_json(text: &str) -> Result<Self, String> {
         let version = parse_u64_field(text, "version")? as u32;
-        if version != PACK_FORMAT_VERSION {
+        if !(PACK_MIN_READ_VERSION..=PACK_FORMAT_VERSION).contains(&version) {
             return Err(format!("unsupported pack.json version {version}"));
         }
         Ok(Self {

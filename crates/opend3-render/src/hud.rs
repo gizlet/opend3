@@ -21,6 +21,7 @@ enum HudTexKind {
     Font,
     UiAtlas,
     Minimap,
+    Custom,
 }
 
 #[derive(Clone, Copy)]
@@ -50,6 +51,7 @@ pub struct HudRenderer {
     atlas: FontAtlas,
     font_tex: TextureId,
     ui_atlas_tex: Option<TextureId>,
+    custom_tex: Option<TextureId>,
     minimap_tex: TextureId,
     sh_hud: ShaderId,
     pipe_hud: PipelineId,
@@ -154,6 +156,7 @@ impl HudRenderer {
             atlas,
             font_tex,
             ui_atlas_tex: None,
+            custom_tex: None,
             minimap_tex,
             sh_hud,
             pipe_hud,
@@ -173,6 +176,32 @@ impl HudRenderer {
 
     pub fn ui_atlas_id(&self) -> Option<TextureId> {
         self.ui_atlas_tex
+    }
+
+    /// Bind (or clear) a temporary full-color RGBA texture (e.g. cutscene video frame).
+    /// Lifetime is owned by the caller.
+    pub fn set_custom_tex(&mut self, tex: Option<TextureId>) {
+        self.custom_tex = tex;
+    }
+
+    /// Draw a quad sampled from the currently bound `custom_tex` in painter's order.
+    pub fn draw_custom(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) -> bool {
+        if self.custom_tex.is_none() {
+            return false;
+        }
+        self.push_quad_tex(
+            HudTexKind::Custom,
+            x,
+            y,
+            x + w,
+            y + h,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            color,
+        );
+        true
     }
 
     pub fn has_ui_atlas(&self) -> bool {
@@ -610,6 +639,7 @@ impl HudRenderer {
                 HudTexKind::Font => self.font_tex,
                 HudTexKind::UiAtlas => self.ui_atlas_tex.unwrap_or(self.font_tex),
                 HudTexKind::Minimap => self.minimap_tex,
+                HudTexKind::Custom => self.custom_tex.unwrap_or(self.font_tex),
             };
             pass.set_bindings(&Bindings {
                 vertex_buffers: &[self.vbo],

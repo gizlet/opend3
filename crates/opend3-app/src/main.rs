@@ -1,7 +1,9 @@
 //! `opend3` CLI and interactive client built on `gizlet/game-kit`.
 
 mod audio;
+mod missing_data;
 mod ui;
+mod video;
 mod world;
 
 use std::env;
@@ -72,12 +74,15 @@ fn usage() -> ! {
            --test-props          Test destructibles, chests, shrines & all 8 monster behaviors\n\
            --test-quest          Run headless Act I quest chain + 3-phase Skeleton King smoke test\n\
            --test-audio          Decode every packed SFX/BGM clip and verify non-silent PCM\n\
+           --test-video          Decode sample cutscene frames + audio from video.od3vid\n\
            --test-drlg           Run headless seeded DRLG generation & NavMesh connectivity test\n\
            --test-world-graph    Traverse all connected Act I areas/portals headlessly\n\
            --seed <u64>          Override DRLG dungeon seed for the target area\n\
            --class <name>        Hero class: barbarian|demonhunter|wizard|witchdoctor|monk|crusader|necromancer\n\
            --spawn-boss          Spawn the Skeleton King boss immediately in the current area\n\
            --title               Start on the live 3D Title / Character Select screen\n\
+           --play-intro          Play opening cinematic from video.od3vid before entering the game\n\
+           --no-intro            Skip automatic opening cinematic when launching with --title\n\
            --demo-gear           Equip sample Legendary/Set/Rare/Magic gear + offhand before --screenshot\n\
            --demo-hud            Seed Switch HUD kill-streak, shrine buffs, radial CDs & notice before --screenshot\n\
            --telemetry           Show top-left FPS/VRAM debug overlay at startup (also toggleable via H)\n\
@@ -98,7 +103,8 @@ fn usage() -> ! {
            --chunk-size <units>  Override static chunk batch size (default: 120)\n\
            --qem-ratio <f32>     Override scene QEM surviving triangle ratio (0.1..=1.0)\n\
            --limit-scenes <n>    Cap extra scenes in `full` mode\n\
-           --split-gzla          Also emit Gizlet `.gzla` Schema 1 staging dirs under `<out>/gzla/`"
+           --split-gzla          Also emit Gizlet `.gzla` Schema 1 staging dirs under `<out>/gzla/`\n\
+           --with-videos         Transcode CASC `.ogv` opening cinematic into `.opend3/video.od3vid` (requires host `ffmpeg`)"
     );
     process::exit(2);
 }
@@ -128,15 +134,20 @@ pub(crate) struct Opts {
     pub(crate) test_props: bool,
     pub(crate) test_quest: bool,
     pub(crate) test_audio: bool,
+    pub(crate) test_video: bool,
     pub(crate) test_drlg: bool,
     pub(crate) test_world_graph: bool,
     pub(crate) drlg_seed: Option<u64>,
     pub(crate) split_gzla: bool,
+    pub(crate) with_videos: bool,
     pub(crate) hero_class: Option<String>,
     pub(crate) spawn_boss: bool,
     pub(crate) start_title: bool,
+    pub(crate) play_intro: bool,
+    pub(crate) no_intro: bool,
     pub(crate) demo_gear: bool,
     pub(crate) demo_hud: bool,
+    pub(crate) demo_missing_data: bool,
     pub(crate) show_telemetry: bool,
     pub(crate) no_audio: bool,
     pub(crate) demo_loot: bool,
@@ -198,15 +209,20 @@ fn parse_opts(args: &[String]) -> Opts {
             "--test-props" => o.test_props = true,
             "--test-quest" => o.test_quest = true,
             "--test-audio" => o.test_audio = true,
+            "--test-video" => o.test_video = true,
             "--test-drlg" => o.test_drlg = true,
             "--test-world-graph" => o.test_world_graph = true,
             "--seed" => o.drlg_seed = Some(next(&mut i).parse().unwrap_or_else(|_| usage())),
             "--split-gzla" => o.split_gzla = true,
+            "--with-videos" => o.with_videos = true,
             "--class" => o.hero_class = Some(next(&mut i).to_string()),
             "--spawn-boss" => o.spawn_boss = true,
             "--title" => o.start_title = true,
+            "--play-intro" => o.play_intro = true,
+            "--no-intro" => o.no_intro = true,
             "--demo-gear" => o.demo_gear = true,
             "--demo-hud" => o.demo_hud = true,
+            "--demo-missing-data" => o.demo_missing_data = true,
             "--telemetry" => o.show_telemetry = true,
             "--no-audio" => o.no_audio = true,
             "--demo-loot" => o.demo_loot = true,
@@ -275,8 +291,12 @@ fn main() {
     let cmd = args[0].as_str();
     let opts = parse_opts(&args[1..]);
     let data = opts.data.as_deref().unwrap_or_else(|| {
-        eprintln!("Missing required --data <dir>");
-        usage();
+        if cmd == "world" && opts.demo_missing_data {
+            ""
+        } else {
+            eprintln!("Missing required --data <dir>");
+            usage();
+        }
     });
 
     let res = match cmd {
@@ -286,26 +306,50 @@ fn main() {
             run_audit(&arc, &opts)
         }
         "world" => {
-            let t0 = Instant::now();
-            match PackRuntime::try_open(data) {
-                Ok(Some(pack)) => {
-                    eprintln!(
-                        "Opened pack v{} ({}/{}, source={} {}, locale={}) in {:.2}s",
-                        pack.manifest.version,
-                        pack.manifest.mode,
-                        pack.manifest.profile,
-                        pack.manifest.source_branch,
-                        pack.manifest.source_version,
-                        pack.manifest.locale,
-                        t0.elapsed().as_secs_f32()
-                    );
-                    run_world(WorldSource::Pack(Box::new(pack)), &opts)
+            let is_headless_smoke = opts.test_walk
+                || opts.test_combat
+                || opts.test_loot
+                || opts.test_skills
+                || opts.test_skills_all
+                || opts.test_props
+                || opts.test_quest
+                || opts.test_audio
+                || opts.test_video
+                || opts.test_drlg
+                || opts.test_world_graph;
+            if opts.demo_missing_data {
+                missing_data::show_missing_data_screen(data, &opts)
+            } else {
+                let t0 = Instant::now();
+                match PackRuntime::try_open(data) {
+                    Ok(Some(pack)) => {
+                        eprintln!(
+                            "Opened pack v{} ({}/{}, source={} {}, locale={}) in {:.2}s",
+                            pack.manifest.version,
+                            pack.manifest.mode,
+                            pack.manifest.profile,
+                            pack.manifest.source_branch,
+                            pack.manifest.source_version,
+                            pack.manifest.locale,
+                            t0.elapsed().as_secs_f32()
+                        );
+                        run_world(WorldSource::Pack(Box::new(pack)), &opts)
+                    }
+                    Ok(None) => {
+                        let has_casc = std::path::Path::new(data).join(".build.info").is_file();
+                        if has_casc {
+                            let arc = open_casc(data, opts.locale.as_deref());
+                            run_world(WorldSource::Casc(Box::new(arc)), &opts)
+                        } else if !is_headless_smoke {
+                            missing_data::show_missing_data_screen(data, &opts)
+                        } else {
+                            Err(format!(
+                                "no `.opend3/pack.json` or `.build.info` found in `{data}`"
+                            ))
+                        }
+                    }
+                    Err(e) => Err(e),
                 }
-                Ok(None) => {
-                    let arc = open_casc(data, opts.locale.as_deref());
-                    run_world(WorldSource::Casc(Box::new(arc)), &opts)
-                }
-                Err(e) => Err(e),
             }
         }
         "inspect" => match PackRuntime::try_open(data) {
@@ -401,6 +445,7 @@ fn run_pack(data: &str, opts: &Opts) -> Result<(), String> {
     po.locale = opts.locale.clone();
     po.limit_scenes = opts.limit_scenes;
     po.split_gzla = opts.split_gzla;
+    po.with_videos = opts.with_videos;
 
     let report = build_pack(data, out, &po)?;
     let m = &report.manifest;

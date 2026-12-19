@@ -8,5 +8,6 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+flate2.workspace = true
 game-kit-pack.workspace = true
 opend3-formats.workspace = true

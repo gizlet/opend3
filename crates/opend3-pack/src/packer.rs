@@ -40,6 +40,7 @@ use crate::preset::{
     ALL_SUBSET_AREAS, HERO_WEAPON_APP_SNO, MONSTER_DEFS,
 };
 use crate::ui_atlas::{build_ui_atlas, UI_ATLAS_KEY};
+use crate::video::{build_video_pack_from_casc, VideoPack, PACK_VIDEO_FILE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackMode {
@@ -111,6 +112,8 @@ pub struct PackOptions {
     pub limit_scenes: Option<usize>,
     /// Also emit Gizlet `.gzla` Schema 1 split-asset staging directories (`<out>/gzla/`).
     pub split_gzla: bool,
+    /// Also transcode CASC `.ogv` cutscenes into `.opend3/video.od3vid` using host `ffmpeg`.
+    pub with_videos: bool,
 }
 
 impl PackOptions {
@@ -130,6 +133,7 @@ impl PackOptions {
                 locale: None,
                 limit_scenes: None,
                 split_gzla: false,
+                with_videos: false,
             },
             PackProfile::H700 => Self {
                 mode: PackMode::Subset,
@@ -145,6 +149,7 @@ impl PackOptions {
                 locale: None,
                 limit_scenes: None,
                 split_gzla: false,
+                with_videos: false,
             },
             PackProfile::Desktop => Self {
                 mode: PackMode::Subset,
@@ -160,6 +165,7 @@ impl PackOptions {
                 locale: None,
                 limit_scenes: None,
                 split_gzla: false,
+                with_videos: false,
             },
         }
     }
@@ -187,6 +193,7 @@ pub struct PackRuntime {
     pub textures: TexturePack,
     pub catalog: CatalogPack,
     pub audio: Option<AudioPack>,
+    pub video: Option<VideoPack>,
 }
 
 impl PackRuntime {
@@ -222,12 +229,28 @@ impl PackRuntime {
         } else {
             None
         };
+        let vid_path = pack_dir.join(PACK_VIDEO_FILE);
+        let vid_split = pack_dir.join("videos").join(PACK_VIDEO_FILE);
+        let video = if vid_path.is_file() {
+            Some(
+                VideoPack::open(&vid_path)
+                    .map_err(|e| format!("failed to open {PACK_VIDEO_FILE}: {e}"))?,
+            )
+        } else if vid_split.is_file() {
+            Some(
+                VideoPack::open(&vid_split)
+                    .map_err(|e| format!("failed to open videos/{PACK_VIDEO_FILE}: {e}"))?,
+            )
+        } else {
+            None
+        };
         Ok(Some(Self {
             manifest,
             world,
             textures,
             catalog,
             audio,
+            video,
         }))
     }
 }
@@ -812,6 +835,26 @@ pub fn build_pack<P: AsRef<Path>>(
         t_aud.elapsed().as_secs_f32()
     );
 
+    let mut video_bytes = 0u64;
+    if opts.with_videos {
+        let t_vid = Instant::now();
+        let (vw, vh, vfps, vq) = match opts.profile {
+            PackProfile::Rk3326 => (426, 240, 16, 10),
+            PackProfile::H700 => (480, 270, 18, 9),
+            PackProfile::Desktop => (480, 270, 20, 8),
+        };
+        if let Some((vcnt, vbytes)) =
+            build_video_pack_from_casc(&arc, &pack_dir.join(PACK_VIDEO_FILE), vw, vh, vfps, vq)?
+        {
+            video_bytes = vbytes;
+            eprintln!(
+                "Pack: transcoded {vcnt} cutscene(s) ({vw}x{vh} @ {vfps}fps, {:.2} MiB) in {:.2}s",
+                vbytes as f64 / (1024.0 * 1024.0),
+                t_vid.elapsed().as_secs_f32()
+            );
+        }
+    }
+
     let manifest_path = pack_dir.join(PACK_MANIFEST_FILE);
     let mut manifest = PackManifest {
         version: PACK_FORMAT_VERSION,
@@ -844,7 +887,7 @@ pub fn build_pack<P: AsRef<Path>>(
     };
     let manifest_len = manifest.to_json().len() as u64;
     manifest.total_bytes =
-        textures_bytes + world_bytes + catalog_bytes + audio_bytes + manifest_len;
+        textures_bytes + world_bytes + catalog_bytes + audio_bytes + video_bytes + manifest_len;
     manifest.write_to_file(&manifest_path)?;
 
     let gzla_shards = if opts.split_gzla {
