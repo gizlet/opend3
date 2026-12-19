@@ -1529,6 +1529,21 @@ impl Renderer {
         pass.end();
     }
 
+    /// Render queued HUD/video primitives directly over a solid clear color without a 3D scene pass.
+    pub fn compose_hud_only(
+        &mut self,
+        gpu: &mut GfxDevice,
+        target: Option<RenderTargetId>,
+        screen_w: u32,
+        screen_h: u32,
+        clear_rgba: [f32; 4],
+    ) {
+        let mm_first = self.hud.upload(gpu);
+        let mut pass = gpu.begin_pass(target, PassAction::clear(clear_rgba));
+        self.hud.draw(&mut pass, screen_w, screen_h, mm_first);
+        pass.end();
+    }
+
     pub fn save_screenshot<P: AsRef<Path>>(
         &self,
         gpu: &mut GfxDevice,

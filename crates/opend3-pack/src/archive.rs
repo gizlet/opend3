@@ -4,9 +4,12 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use game_kit_pack::binio::{BinReader, BinWriter};
 use game_kit_pack::texpack::TexPackSpec;
 use game_kit_pack::{Aabb, PackError, Result};
@@ -16,7 +19,10 @@ use opend3_formats::scene::NavGridSquare;
 use crate::anim::{PackedAnimClip, PackedBone, PackedBoneTrack, ANIM_SLOT_COUNT};
 use crate::mesh::{PackedAppearance, PackedSkin, PackedSubMesh, PackedVertex};
 
-pub const PACK_FORMAT_VERSION: u32 = 3;
+/// World pack format version (`v4` = zlib-compressed appearances, clips & index table;
+/// `WorldPack::open` also reads uncompressed `v3` packs for backward compatibility).
+pub const PACK_FORMAT_VERSION: u32 = 4;
+pub const PACK_MIN_READ_VERSION: u32 = 3;
 pub const PACK_DIR_NAME: &str = ".opend3";
 pub const PACK_MANIFEST_FILE: &str = "pack.json";
 pub const PACK_TEXTURES_FILE: &str = "textures.od3tex";
@@ -121,7 +127,8 @@ pub fn write_world_pack<P: AsRef<Path>>(path: P, input: &WorldPackInput<'_>) -> 
 
     index.write_u32(sorted_apps.len() as u32);
     for app in &sorted_apps {
-        let blob = encode_appearance(app);
+        let raw_blob = encode_appearance(app);
+        let blob = zlib_compress(&raw_blob)?;
         let pad = ((8 - (cur_offset % 8)) % 8) as usize;
         if pad > 0 {
             file.write_all(&[0u8; 8][..pad])?;
@@ -139,7 +146,8 @@ pub fn write_world_pack<P: AsRef<Path>>(path: P, input: &WorldPackInput<'_>) -> 
 
     index.write_u32(sorted_clips.len() as u32);
     for clip in &sorted_clips {
-        let blob = encode_clip(clip);
+        let raw_blob = encode_clip(clip);
+        let blob = zlib_compress(&raw_blob)?;
         let pad = ((8 - (cur_offset % 8)) % 8) as usize;
         if pad > 0 {
             file.write_all(&[0u8; 8][..pad])?;
@@ -170,7 +178,7 @@ pub fn write_world_pack<P: AsRef<Path>>(path: P, input: &WorldPackInput<'_>) -> 
     }
 
     let table_offset = cur_offset;
-    let table_bytes = index.into_bytes();
+    let table_bytes = zlib_compress(&index.into_bytes())?;
     file.write_all(&table_bytes)?;
     cur_offset += table_bytes.len() as u64;
 
@@ -191,6 +199,7 @@ pub struct WorldPack {
     file: File,
     #[cfg(not(unix))]
     lock: std::sync::Mutex<()>,
+    compressed: bool,
     hero_app_sno: i32,
     hero_weapon_app_sno: i32,
     hero_anims: [i32; ANIM_SLOT_COUNT],
@@ -214,11 +223,12 @@ impl WorldPack {
             return Err(PackError::InvalidData("bad world pack magic".into()));
         }
         let version = hr.read_u32()?;
-        if version != PACK_FORMAT_VERSION {
+        if !(PACK_MIN_READ_VERSION..=PACK_FORMAT_VERSION).contains(&version) {
             return Err(PackError::Unsupported(format!(
-                "unsupported world pack version {version} (expected {PACK_FORMAT_VERSION}; re-run `opend3 pack`)"
+                "unsupported world pack version {version} (expected {PACK_MIN_READ_VERSION}..={PACK_FORMAT_VERSION}; re-run `opend3 pack`)"
             )));
         }
+        let compressed = version >= 4;
         let _app_count = hr.read_u32()?;
         let table_offset = hr.read_u64()?;
         let table_len = hr.read_u64()?;
@@ -227,8 +237,13 @@ impl WorldPack {
                 "world pack table out of bounds".into(),
             ));
         }
-        let mut table_buf = vec![0u8; table_len as usize];
-        read_at(&file, table_offset, &mut table_buf)?;
+        let mut raw_table_buf = vec![0u8; table_len as usize];
+        read_at(&file, table_offset, &mut raw_table_buf)?;
+        let table_buf = if compressed {
+            zlib_decompress(&raw_table_buf)?
+        } else {
+            raw_table_buf
+        };
         let mut tr = BinReader::new(&table_buf);
 
         let hero_app_sno = tr.read_i32()?;
@@ -283,6 +298,7 @@ impl WorldPack {
             file,
             #[cfg(not(unix))]
             lock: std::sync::Mutex::new(()),
+            compressed,
             hero_app_sno,
             hero_weapon_app_sno,
             hero_anims,
@@ -342,7 +358,12 @@ impl WorldPack {
         #[cfg(not(unix))]
         let _guard = self.lock.lock().unwrap();
         read_at(&self.file, off, &mut buf)?;
-        decode_appearance(&buf)
+        if self.compressed {
+            let dec = zlib_decompress(&buf)?;
+            decode_appearance(&dec)
+        } else {
+            decode_appearance(&buf)
+        }
     }
 
     pub fn read_clip(&self, app_sno: i32, anim_sno: i32) -> Result<PackedAnimClip> {
@@ -353,8 +374,26 @@ impl WorldPack {
         #[cfg(not(unix))]
         let _guard = self.lock.lock().unwrap();
         read_at(&self.file, off, &mut buf)?;
-        decode_clip(&buf)
+        if self.compressed {
+            let dec = zlib_decompress(&buf)?;
+            decode_clip(&dec)
+        } else {
+            decode_clip(&buf)
+        }
     }
+}
+
+fn zlib_compress(input: &[u8]) -> Result<Vec<u8>> {
+    let mut enc = ZlibEncoder::new(Vec::with_capacity(input.len() / 2), Compression::fast());
+    enc.write_all(input)?;
+    Ok(enc.finish()?)
+}
+
+fn zlib_decompress(input: &[u8]) -> Result<Vec<u8>> {
+    let mut dec = ZlibDecoder::new(input);
+    let mut out = Vec::with_capacity(input.len().saturating_mul(2));
+    dec.read_to_end(&mut out)?;
+    Ok(out)
 }
 
 fn encode_monster(w: &mut BinWriter, m: &PackedMonsterArchetype) {

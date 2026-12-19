@@ -245,6 +245,56 @@ impl GameAudio {
         }
     }
 
+    /// Play a non-looping Ogg Vorbis cutscene track on the music channel (mono downmix for low RAM).
+    pub fn play_cutscene_ogg(&mut self, ogg_bytes: &[u8]) {
+        if ogg_bytes.is_empty() || !self.mixer.is_active() || self.mixer.is_muted() {
+            return;
+        }
+        if let Ok(clip) = decode_ogg_vorbis(ogg_bytes) {
+            let frames = clip.samples.len() / 2;
+            let mut mono = Vec::with_capacity(frames);
+            for f in 0..frames {
+                let m = (clip.samples[f * 2] as i32 + clip.samples[f * 2 + 1] as i32) / 2;
+                mono.push(m as i16);
+            }
+            self.current_bgm.clear();
+            self.pending_bgm = None;
+            self.mixer.play_music_source(
+                Box::new(LoopingClipSource {
+                    samples: mono,
+                    cursor: 0,
+                    label: "cutscene".to_string(),
+                    looping: false,
+                    mono: true,
+                }),
+                0.85,
+                0.0,
+                None,
+            );
+        }
+    }
+
+    /// Silence any active cutscene track immediately before starting normal gameplay BGM.
+    pub fn stop_cutscene_audio(&mut self) {
+        if !self.mixer.is_active() {
+            return;
+        }
+        self.current_bgm.clear();
+        self.pending_bgm = None;
+        self.mixer.play_music_source(
+            Box::new(LoopingClipSource {
+                samples: Vec::new(),
+                cursor: 0,
+                label: String::new(),
+                looping: false,
+                mono: true,
+            }),
+            0.0,
+            0.0,
+            None,
+        );
+    }
+
     pub fn play_events(&mut self, events: &[SoundEvent], pack: Option<&AudioPack>) {
         if !self.mixer.is_active() || self.mixer.is_muted() || events.is_empty() {
             return;

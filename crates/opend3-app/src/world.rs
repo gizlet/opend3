@@ -46,6 +46,7 @@ use opend3_sim::{NavTile, NavWorld};
 
 use crate::audio::{verify_audio_pack, GameAudio};
 use crate::ui::{draw_modal_panel, draw_world_overlays, UiPanel, UiState};
+use crate::video::{play_cutscene_interactive, render_cutscene_frame_to_target, verify_video_pack};
 
 use crate::{
     make_frame, Opts, SCANCODE_A, SCANCODE_D, SCANCODE_DOWN, SCANCODE_E, SCANCODE_EQUALS,
@@ -970,6 +971,18 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         return Ok(());
     }
 
+    if opts.test_video {
+        let WorldSource::Pack(pack) = &source else {
+            return Err("--test-video requires a packed `.opend3/` dataset".into());
+        };
+        let Some(vp) = pack.video.as_ref() else {
+            return Err("no `video.od3vid` present (re-pack with `--with-videos`)".into());
+        };
+        let n = verify_video_pack(vp)?;
+        println!("PASS --test-video | verified {n} cutscene(s)");
+        return Ok(());
+    }
+
     if opts.test_skills_all {
         if monster_stats.is_empty() {
             return Err("--test-skills-all requires a packed `.opend3/` dataset".into());
@@ -1651,6 +1664,41 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     }
 
     if let Some(out_ppm) = &opts.screenshot {
+        if opts.play_intro {
+            if let WorldSource::Pack(pack) = &source {
+                if let Some(vp) = pack.video.as_ref() {
+                    let crt = renderer.ensure_compose_rt(&mut gpu, opts.width, opts.height)?;
+                    render_cutscene_frame_to_target(
+                        vp,
+                        "intro",
+                        0.25,
+                        &mut renderer,
+                        &mut gpu,
+                        Some(crt),
+                        opts.width,
+                        opts.height,
+                    )?;
+                    renderer.save_screenshot(&mut gpu, crt, opts.width, opts.height, out_ppm)?;
+                    gpu.commit();
+                    println!(
+                        "Saved {out_ppm} ({}x{}) | cutscene `intro` frame capture",
+                        opts.width, opts.height
+                    );
+                    cleanup_gpu(
+                        renderer,
+                        &mut gpu,
+                        area_gpu,
+                        hero_skin,
+                        hero_static,
+                        skin_templates,
+                        weapon_apps,
+                    );
+                    drop(gpu);
+                    drop(win);
+                    return Ok(());
+                }
+            }
+        }
         let active_weapon = ensure_weapon_loaded(
             &source,
             &mut renderer,
@@ -1771,6 +1819,35 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     } else {
         GameAudio::open(&win, initial_muted)
     };
+    let mut win = win;
+    if opts.play_intro || (opts.start_title && !opts.no_intro) {
+        if let WorldSource::Pack(pack) = &source {
+            if let Some(vp) = pack.video.as_ref() {
+                let quit = play_cutscene_interactive(
+                    vp,
+                    "intro",
+                    &mut win,
+                    &mut gpu,
+                    &mut renderer,
+                    &mut audio,
+                    &mut win_w,
+                    &mut win_h,
+                )?;
+                if quit {
+                    cleanup_gpu(
+                        renderer,
+                        &mut gpu,
+                        area_gpu,
+                        hero_skin,
+                        hero_static,
+                        skin_templates,
+                        weapon_apps,
+                    );
+                    return Ok(());
+                }
+            }
+        }
+    }
     if let WorldSource::Pack(pack) = &source {
         audio.set_area_bgm(&world.area_id, pack.audio.as_ref());
     }

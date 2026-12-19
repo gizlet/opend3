@@ -1,0 +1,80 @@
+id = "io.gizlet.opend3"
+name = "OpenD3"
+version = "0.1.0"
+category = "game"
+platform = "port"
+subcategories = ["rpg", "action"]
+color = "#7a1c1c"
+license = "MIT"
+runtime = 1
+description = "Clean-room pure-Rust isometric ARPG engine for Gizlet handhelds (requires user-supplied local game data)."
+
+[names]
+zh-CN = "OpenD3 · 庇护之地"
+
+[descriptions]
+zh-CN = "纯 Rust 净室等距 ARPG 引擎，面向 Gizlet 掌机（需用户自备本地正版打包素材）。"
+
+[[controls]]
+button = "dpad"
+action = "Move / Navigate menus"
+actions = { zh-CN = "移动 / 菜单导航" }
+
+[[controls]]
+button = "a"
+action = "Primary skill / Interact / Confirm"
+actions = { zh-CN = "主技能 / 交互 / 确认" }
+
+[[controls]]
+button = "x"
+action = "Secondary skill"
+actions = { zh-CN = "次技能" }
+
+[[controls]]
+button = "b"
+action = "Mobility skill / Cancel"
+actions = { zh-CN = "位移技能 / 返回" }
+
+[[controls]]
+button = "y"
+action = "Health potion / Cycle rune"
+actions = { zh-CN = "生命药水 / 切换符文" }
+
+[[controls]]
+button = "l"
+action = "Quests / Sub-tab"
+actions = { zh-CN = "任务日志 / 切换子栏" }
+
+[[controls]]
+button = "r"
+action = "Signature skill / Cycle panel"
+actions = { zh-CN = "招牌技能 / 切换面板" }
+
+[[controls]]
+button = "select"
+action = "Inventory & Stats"
+actions = { zh-CN = "角色与背包" }
+
+[[controls]]
+button = "start"
+action = "World Map / Save"
+actions = { zh-CN = "世界地图 / 存档" }
+
+[[assets]]
+name = "gamedata"
+title = "Packed Game Data (.opend3)"
+titles = { zh-CN = "本地打包游戏数据 (.opend3)" }
+mount = "Data"
+kind = "dir"
+download = false
+required = true
+
+[[assets.detect]]
+dirs = ["opend3-data", "opend3"]
+files = [".opend3/pack.json", ".opend3/world.od3pak", ".opend3/textures.od3tex"]
+
+[[packages]]
+target = "aarch64-unknown-linux-gnu"
+tier = "lite"
+entry = "bin/run.sh"
+assets = ["gamedata"]

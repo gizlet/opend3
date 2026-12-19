@@ -19,6 +19,7 @@ pub mod mesh;
 pub mod packer;
 pub mod preset;
 pub mod ui_atlas;
+pub mod video;
 
 pub use anim::{
     PackedAnimClip, PackedBone, PackedBoneTrack, ANIM_ATTACK1, ANIM_ATTACK2, ANIM_DASH, ANIM_DEATH,
@@ -46,3 +47,7 @@ pub use manifest::{find_pack_dir, PackManifest};
 pub use mesh::{PackedAppearance, PackedSkin, PackedSubMesh, PackedVertex};
 pub use packer::{build_pack, PackMode, PackOptions, PackProfile, PackReport, PackRuntime};
 pub use ui_atlas::UI_ATLAS_KEY;
+pub use video::{
+    build_video_pack_from_casc, write_video_pack, VideoClipInput, VideoClipMeta, VideoPack,
+    PACK_VIDEO_FILE,
+};

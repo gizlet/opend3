@@ -20,6 +20,7 @@ publish = false
 
 [workspace.dependencies]
 flate2 = "1.0"
+zune-jpeg = "0.4"
 game-kit-gfx = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1", default-features = false }
 game-kit-host = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1", default-features = false }
 game-kit-pack = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1" }

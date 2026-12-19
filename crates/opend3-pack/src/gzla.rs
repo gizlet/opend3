@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use crate::archive::{
     PACK_AUDIO_FILE, PACK_CATALOG_FILE, PACK_MANIFEST_FILE, PACK_TEXTURES_FILE, PACK_WORLD_FILE,
 };
+use crate::video::PACK_VIDEO_FILE;
 
 pub const APP_ID: &str = "io.gizlet.opend3";
 
@@ -34,7 +35,7 @@ pub fn write_split_gzla_stages(
     out_root: &Path,
 ) -> Result<Vec<GzlaShardReport>, String> {
     let gzla_root = out_root.join("gzla");
-    let shards: &[(&str, &str, &[&str])] = &[
+    let mut shards: Vec<(&str, &str, &[&str])> = vec![
         (
             "act1-world",
             "Data/.opend3",
@@ -47,9 +48,12 @@ pub fn write_split_gzla_stages(
         ),
         ("audio", "Data/.opend3/audio", &[PACK_AUDIO_FILE]),
     ];
+    if pack_dir.join(PACK_VIDEO_FILE).is_file() {
+        shards.push(("videos", "Data/.opend3/videos", &[PACK_VIDEO_FILE]));
+    }
 
     let mut reports = Vec::with_capacity(shards.len());
-    for &(name, mount, files) in shards {
+    for &(name, mount, files) in &shards {
         let stage = gzla_root.join(name);
         if stage.exists() {
             fs::remove_dir_all(&stage)
