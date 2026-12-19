@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use game_kit_gfx::{GfxDevice, RenderTargetId, TextureId};
 use game_kit_host::input::{Button, InputHost};
@@ -24,7 +24,7 @@ use opend3_pack::{
 use opend3_render::hud::MINIMAP_SIZE;
 use opend3_render::math::{
     from_quat_pos_scale, mul_mat4, project_to_screen, rotation_z, shadow_projection_matrix,
-    translation, Mat4,
+    translation, Frustum, Mat4,
 };
 use opend3_render::particles::{
     fx_tile, ParticleQuad, ParticleSystem, MAX_PARTICLES_DESKTOP, MAX_PARTICLES_HANDHELD,
@@ -525,6 +525,10 @@ struct LoadedAreaGpu {
     waypoint_pos: Option<[f32; 3]>,
     portals: Vec<PackedPortal>,
     explored: HashSet<(i32, i32)>,
+    last_reveal_cell: Option<(i32, i32)>,
+    mm_base_rgba: Vec<u8>,
+    mm_base_key: ([i32; 2], i32, usize),
+    last_stats: FrameStats,
     hero_anim_event: bool,
 }
 
@@ -546,6 +550,10 @@ impl LoadedAreaGpu {
             waypoint_pos: None,
             portals: Vec::new(),
             explored: HashSet::new(),
+            last_reveal_cell: None,
+            mm_base_rgba: Vec::new(),
+            mm_base_key: ([i32::MIN, i32::MIN], i32::MIN, usize::MAX),
+            last_stats: FrameStats::default(),
             hero_anim_event: false,
         }
     }
@@ -712,6 +720,10 @@ fn load_area_from_meta(
         waypoint_pos,
         portals: meta.portals,
         explored: HashSet::new(),
+        last_reveal_cell: None,
+        mm_base_rgba: Vec::new(),
+        mm_base_key: ([i32::MIN, i32::MIN], i32::MIN, usize::MAX),
+        last_stats: FrameStats::default(),
         hero_anim_event: false,
     };
 
@@ -1908,6 +1920,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             0,
             true,
             Some(crt),
+            None,
         )?;
         renderer.save_screenshot(&mut gpu, crt, opts.width, opts.height, out_ppm)?;
         gpu.commit();
@@ -1968,6 +1981,15 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     let mut fps_smooth = 60.0f32;
     let mut perf_window_start = start_time;
     let mut perf_window_frames: u32 = 0;
+    let mut perf_sim_ms: f32 = 0.0;
+    let mut perf_aud_ms: f32 = 0.0;
+    let mut perf_part_ms: f32 = 0.0;
+    let mut perf_skin_ms: f32 = 0.0;
+    let mut perf_r3d_ms: f32 = 0.0;
+    let mut perf_mm_ms: f32 = 0.0;
+    let mut perf_hud_ms: f32 = 0.0;
+    let mut perf_cmp_ms: f32 = 0.0;
+    let mut perf_sw_ms: f32 = 0.0;
     let mut keys = [false; 256];
     let mut mouse_left = false;
     let mut mouse_right = false;
@@ -2730,6 +2752,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             [0.0, 0.0]
         };
 
+        let t_sim0 = Instant::now();
         if !ui.is_open() {
             world.step(CombatInput {
                 move_x: wx,
@@ -2747,6 +2770,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 dt,
             });
         }
+        perf_sim_ms += t_sim0.elapsed().as_secs_f32() * 1000.0;
 
         let rk = std::mem::take(&mut world.recent_kills);
         if let Some(ev) = qlog.on_kill_monster(rk) {
@@ -2789,7 +2813,14 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             world.show_voice_banner("骷髅王李奥瑞克", "menu:npc_sking", taunt_text, 6.2);
         }
 
-        reveal_minimap(&mut area_gpu.explored, world.hero.pos, 60.0);
+        let reveal_cell = (
+            (world.hero.pos[0] / 5.0).floor() as i32,
+            (world.hero.pos[1] / 5.0).floor() as i32,
+        );
+        if area_gpu.last_reveal_cell != Some(reveal_cell) {
+            area_gpu.last_reveal_cell = Some(reveal_cell);
+            reveal_minimap(&mut area_gpu.explored, world.hero.pos, 60.0);
+        }
         let mut sfx = world.drain_sound_events();
         if std::mem::take(&mut area_gpu.hero_anim_event) && !ui.is_open() {
             match world.hero.state {
@@ -2815,8 +2846,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         if let Some(vk) = world.pending_voice_key.take() {
             audio.play_voice_key(&vk, aud_pack);
         }
+        let t_aud0 = Instant::now();
         audio.play_events(&sfx, aud_pack);
         audio.pump(&win);
+        perf_aud_ms += t_aud0.elapsed().as_secs_f32() * 1000.0;
 
         let active_weapon = ensure_weapon_loaded(
             &source,
@@ -2901,9 +2934,12 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         } else {
             (yaw, pitch, dist)
         };
+        let t_part0 = Instant::now();
         particles.fill_quads(&mut particle_quads);
         renderer.upload_particles(&mut gpu, &particle_quads, eff_yaw, eff_pitch);
-        render_frame(
+        perf_part_ms += t_part0.elapsed().as_secs_f32() * 1000.0;
+        let mut ft = FrameTiming::default();
+        let frame_stats = render_frame(
             &mut renderer,
             &mut gpu,
             &ui_sprites,
@@ -2943,23 +2979,60 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             frame_idx,
             frame_idx == 0 || armor_changed,
             None,
+            Some(&mut ft),
         )?;
+        let t_sw0 = Instant::now();
         gpu.commit();
         win.swap();
+        let sw_ms = t_sw0.elapsed().as_secs_f32() * 1000.0;
         frame_idx = frame_idx.wrapping_add(1);
         perf_window_frames += 1;
+        perf_skin_ms += ft.skin_ms;
+        perf_r3d_ms += ft.r3d_ms;
+        perf_mm_ms += ft.mm_ms;
+        perf_hud_ms += ft.hud_ms;
+        perf_cmp_ms += ft.cmp_ms;
+        perf_sw_ms += sw_ms;
         let perf_dt = perf_window_start.elapsed().as_secs_f32();
-        if perf_dt >= 5.0 {
+        if perf_dt >= 3.0 {
+            let nf = perf_window_frames.max(1) as f32;
             let avg_fps = perf_window_frames as f32 / perf_dt;
-            let avg_ms = (perf_dt * 1000.0) / perf_window_frames.max(1) as f32;
+            let avg_ms = (perf_dt * 1000.0) / nf;
             eprintln!(
-                "[perf] area={} panel={:?} res={}x{} render={}x{} fps={:.1} avg_ms={:.1}",
-                world.area_id, ui.panel, win_w, win_h, rw, rh, avg_fps, avg_ms
+                "[perf] area={} panel={:?} res={}x{} render={}x{} fps={:.1} avg_ms={:.1} (sim={:.1} aud={:.1} part={:.1} skin={:.1} r3d={:.1} mm={:.1} hud={:.1} cmp={:.1} swap={:.1} draws={} tris={} culled={})",
+                world.area_id,
+                ui.panel,
+                win_w,
+                win_h,
+                rw,
+                rh,
+                avg_fps,
+                avg_ms,
+                perf_sim_ms / nf,
+                perf_aud_ms / nf,
+                perf_part_ms / nf,
+                perf_skin_ms / nf,
+                perf_r3d_ms / nf,
+                perf_mm_ms / nf,
+                perf_hud_ms / nf,
+                perf_cmp_ms / nf,
+                perf_sw_ms / nf,
+                frame_stats.draws,
+                frame_stats.triangles,
+                frame_stats.culled
             );
             perf_window_start = Instant::now();
             perf_window_frames = 0;
+            perf_sim_ms = 0.0;
+            perf_aud_ms = 0.0;
+            perf_part_ms = 0.0;
+            perf_skin_ms = 0.0;
+            perf_r3d_ms = 0.0;
+            perf_mm_ms = 0.0;
+            perf_hud_ms = 0.0;
+            perf_cmp_ms = 0.0;
+            perf_sw_ms = 0.0;
         }
-        std::thread::sleep(Duration::from_millis(1));
     }
 
     if let Some(ref sp) = save_path {
@@ -3000,6 +3073,15 @@ fn cleanup_gpu(
         renderer.destroy_appearance(gpu, ga);
     }
     renderer.destroy(gpu);
+}
+
+#[derive(Default, Clone, Copy)]
+struct FrameTiming {
+    skin_ms: f32,
+    r3d_ms: f32,
+    mm_ms: f32,
+    hud_ms: f32,
+    cmp_ms: f32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3043,6 +3125,7 @@ fn render_frame(
     frame_idx: u32,
     force_skin: bool,
     compose_target: Option<RenderTargetId>,
+    mut timing: Option<&mut FrameTiming>,
 ) -> Result<FrameStats, String> {
     let sh_off = world.shake_offset(now_sec);
     let target = if ui.panel == UiPanel::Title {
@@ -3201,7 +3284,10 @@ fn render_frame(
         radius: cull_r,
     };
 
-    // Evaluate CPU skinning (hero updates every frame / 30 Hz; NPCs & monsters staggered at 30 Hz).
+    // Evaluate CPU skinning (Hero & Boss at 30 Hz 2-way stagger; NPCs & normal mobs
+    // frustum-culled + 20 Hz 4-way stagger; finished dead corpses skipped).
+    let t_skin0 = Instant::now();
+    let skin_frustum = Frustum::from_view_proj_z01(&frame.view_proj);
     if let (Some(hs), Some(tmpl)) = (hero_skin.as_deref_mut(), skin_templates.get(&hero_app_sno)) {
         if let Some(clip) = pick_clip(clips, hero_app_sno, hero_anims, world.hero.state) {
             let ct = world.hero.state_time * world.hero.state.playback_speed()
@@ -3210,7 +3296,7 @@ fn render_frame(
                 } else {
                     0.0
                 };
-            let hit_evt = hs.update_staggered(
+            let hit_evt = hs.update_staggered_ex(
                 gpu,
                 tmpl,
                 clip,
@@ -3218,7 +3304,13 @@ fn render_frame(
                 world.hero.state.is_looping(),
                 now_sec,
                 frame_idx,
-                force_skin || world.hero.state != AnimState::Idle,
+                if world.hero.state != AnimState::Idle {
+                    0
+                } else {
+                    1
+                },
+                1.0 / 30.0,
+                force_skin,
             );
             if hit_evt {
                 area_gpu.hero_anim_event = true;
@@ -3234,11 +3326,19 @@ fn render_frame(
         if !force_skin && dx * dx + dy * dy > c2 {
             continue;
         }
+        if !force_skin
+            && !skin_frustum.intersects_aabb(
+                [p.pos[0] - 5.0, p.pos[1] - 5.0, p.pos[2] - 1.0],
+                [p.pos[0] + 5.0, p.pos[1] + 5.0, p.pos[2] + 10.0],
+            )
+        {
+            continue;
+        }
         if let (Some(tmpl), Some(clip)) = (
             skin_templates.get(&p.app_sno),
             clips.get(&(p.app_sno, p.idle_anim_sno)),
         ) {
-            inst.update_staggered(
+            inst.update_staggered_ex(
                 gpu,
                 tmpl,
                 clip,
@@ -3246,15 +3346,30 @@ fn render_frame(
                 true,
                 now_sec,
                 frame_idx,
+                3,
+                1.0 / 18.0,
                 force_skin,
             );
         }
     }
 
     for m in &world.monsters {
+        // Stop re-skinning dead corpses once their death animation has settled on the ground.
+        if !force_skin && !m.is_alive() && m.state_time > 1.6 {
+            continue;
+        }
         let dx = m.pos[0] - target[0];
         let dy = m.pos[1] - target[1];
         if !force_skin && !m.is_boss && dx * dx + dy * dy > c2 {
+            continue;
+        }
+        let pad = if m.is_boss { 9.0 } else { 5.5 };
+        if !force_skin
+            && !skin_frustum.intersects_aabb(
+                [m.pos[0] - pad, m.pos[1] - pad, m.pos[2] - 1.0],
+                [m.pos[0] + pad, m.pos[1] + pad, m.pos[2] + pad * 2.0],
+            )
+        {
             continue;
         }
         let (app_sno, anims_arr) = if m.is_boss {
@@ -3276,7 +3391,12 @@ fn render_frame(
                 } else {
                     1.0
                 };
-                inst.update_staggered(
+                let (slot_mask, interval) = if m.is_boss {
+                    (1, 1.0 / 30.0)
+                } else {
+                    (3, 1.0 / 20.0)
+                };
+                inst.update_staggered_ex(
                     gpu,
                     tmpl,
                     clip,
@@ -3284,10 +3404,31 @@ fn render_frame(
                     m.state.is_looping(),
                     now_sec,
                     frame_idx,
-                    force_skin || m.is_boss,
+                    slot_mask,
+                    interval,
+                    force_skin,
                 );
             }
         }
+    }
+
+    if let Some(t) = timing.as_deref_mut() {
+        t.skin_ms = t_skin0.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    // Update minimap BEFORE building `draws` (which borrows `&area_gpu.tile_apps`),
+    // skipping rasterization completely on Title screen or full-screen modal panels.
+    let modal_blocks_hud = ui.is_open() && ui.panel != UiPanel::Dialogue;
+    let t_mm0 = Instant::now();
+    if ui.panel != UiPanel::Title && !modal_blocks_hud {
+        let mm_tick = (now_sec * 5.0) as u32;
+        if force_skin || *last_mm_tick != mm_tick {
+            *last_mm_tick = mm_tick;
+            update_minimap(renderer, gpu, world, area_gpu, yaw_deg, mm_rgba);
+        }
+    }
+    if let Some(t) = timing.as_deref_mut() {
+        t.mm_ms = t_mm0.elapsed().as_secs_f32() * 1000.0;
     }
 
     // Build draw calls
@@ -3363,24 +3504,6 @@ fn render_frame(
     }
 
     let shadow_sun = [frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2]];
-    let mut nearest_shadow_monsters: Vec<(f32, u32)> = world
-        .monsters
-        .iter()
-        .filter(|m| m.is_alive() && !m.is_boss)
-        .filter_map(|m| {
-            let dx = m.pos[0] - world.hero.pos[0];
-            let dy = m.pos[1] - world.hero.pos[1];
-            let d2 = dx * dx + dy * dy;
-            (d2 <= 46.0 * 46.0).then_some((d2, m.id))
-        })
-        .collect();
-    nearest_shadow_monsters.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut shadow_monster_ids = [0u32; 4];
-    let shadow_monster_count = nearest_shadow_monsters.len().min(4);
-    for (idx, &(_, id)) in nearest_shadow_monsters.iter().take(4).enumerate() {
-        shadow_monster_ids[idx] = id;
-    }
-
     for m in &world.monsters {
         let weapon_sno = if m.is_boss {
             boss_def.map_or(-1, |b| b.weapon_app_sno)
@@ -3411,26 +3534,6 @@ fn render_frame(
                 use_lightmap: false,
                 lm_gain: 1.0,
             });
-            let cast_proj_shadow = m.is_alive()
-                && (m.is_boss || shadow_monster_ids[..shadow_monster_count].contains(&m.id));
-            let sproj = if cast_proj_shadow {
-                Some(shadow_projection_matrix(shadow_sun, m.pos[2]))
-            } else {
-                None
-            };
-            if let Some(sp) = sproj {
-                draws.push(DrawCall {
-                    appearance: &inst.appearance,
-                    model: mul_mat4(sp, model),
-                    tint: if m.is_boss {
-                        [0.015, 0.012, 0.024, 0.14]
-                    } else {
-                        [0.015, 0.012, 0.024, 0.16]
-                    },
-                    use_lightmap: false,
-                    lm_gain: -2.0,
-                });
-            }
             if weapon_sno > 0 {
                 if let (Some(wlocal), Some(wgpu)) =
                     (inst.right_weapon_local, weapon_apps.get(&weapon_sno))
@@ -3443,21 +3546,11 @@ fn render_frame(
                         use_lightmap: false,
                         lm_gain: 1.0,
                     });
-                    if let Some(sp) = sproj {
-                        if m.is_boss {
-                            draws.push(DrawCall {
-                                appearance: wgpu,
-                                model: mul_mat4(sp, wmodel),
-                                tint: [0.015, 0.012, 0.024, 0.14],
-                                use_lightmap: false,
-                                lm_gain: -2.0,
-                            });
-                        }
-                    }
                 }
             }
             if m.is_alive() {
-                shadows.push((m.pos, if cast_proj_shadow { 1.55 } else { 2.1 } * m.scale()));
+                // Directional elongated contact shadow (2 tris vs 24K+ planar boss silhouette copy).
+                shadows.push((m.pos, if m.is_boss { 2.45 } else { 2.1 } * m.scale()));
                 if m.is_boss {
                     let pulse = (now_sec as f32 * 3.4).sin() * 0.5 + 0.5;
                     let col = if m.boss_phase >= 3 {
@@ -3862,31 +3955,13 @@ fn render_frame(
         .collect();
     renderer.set_decals(decal_list);
 
-    let (rt, stats) = renderer.render_to_offscreen_fx_ex(
-        gpu,
-        rw,
-        rh,
-        area_gpu.clear_rgba,
-        &frame,
-        &draws,
-        &shadows,
-        &fx_rings,
-        &fx_beams,
-        &fx_orbs,
-        Some(cull),
-    )?;
-
-    // Update minimap at ~10 Hz (so moving red monster dots stay crisp without per-frame upload).
-    let mm_tick = (now_sec * 10.0) as u32;
-    if force_skin || *last_mm_tick != mm_tick {
-        *last_mm_tick = mm_tick;
-        update_minimap(renderer, gpu, world, area_gpu, yaw_deg, mm_rgba);
-    }
-
+    // Build HUD before rendering so when `rw == sw && rh == sh` we merge 3D + HUD into
+    // ONE single Mali-G31 swapchain pass (zero offscreen FBO copy, zero blit pass).
+    let t_hud0 = Instant::now();
+    let ui_scale: f32 = if sh <= 480 { 0.95 } else { 1.25 };
     if ui.panel == UiPanel::Title {
         renderer.hud.begin();
         renderer.hud.clear_minimap();
-        let ui_scale: f32 = if sh <= 480 { 0.95 } else { 1.25 };
         draw_modal_panel(
             &mut renderer.hud,
             ui_sprites,
@@ -3897,56 +3972,81 @@ fn render_frame(
             sh as f32,
             ui_scale,
         );
-        renderer.compose(gpu, rt, compose_target, sw, sh, true);
-        return Ok(stats);
+    } else {
+        build_hud(
+            renderer,
+            ui_sprites,
+            world,
+            &area_gpu.area_title,
+            archetypes,
+            &frame.view_proj,
+            sw,
+            sh,
+            fps,
+            area_gpu.last_stats,
+            show_telemetry,
+            is_packed,
+            !modal_blocks_hud,
+        );
+        draw_world_overlays(
+            &mut renderer.hud,
+            ui_sprites,
+            world,
+            qlog,
+            town_npcs,
+            gizmos,
+            &area_gpu.portals,
+            &frame.view_proj,
+            sw as f32,
+            sh as f32,
+            ui_scale,
+            now_sec,
+            modal_blocks_hud,
+        );
+        if modal_blocks_hud {
+            renderer.hud.clear_minimap();
+        }
+        draw_modal_panel(
+            &mut renderer.hud,
+            ui_sprites,
+            ui,
+            world,
+            qlog,
+            sw as f32,
+            sh as f32,
+            ui_scale,
+        );
+    }
+    if let Some(t) = timing.as_deref_mut() {
+        t.hud_ms = t_hud0.elapsed().as_secs_f32() * 1000.0;
     }
 
-    let modal_blocks_hud = ui.is_open() && ui.panel != UiPanel::Dialogue;
-    build_hud(
-        renderer,
-        ui_sprites,
-        world,
-        &area_gpu.area_title,
-        archetypes,
-        &frame.view_proj,
-        sw,
-        sh,
-        fps,
-        stats,
-        show_telemetry,
-        is_packed,
-        !modal_blocks_hud,
-    );
-    let ui_scale: f32 = if sh <= 480 { 0.95 } else { 1.25 };
-    draw_world_overlays(
-        &mut renderer.hud,
-        ui_sprites,
-        world,
-        qlog,
-        town_npcs,
-        gizmos,
-        &area_gpu.portals,
-        &frame.view_proj,
-        sw as f32,
-        sh as f32,
-        ui_scale,
-        now_sec,
-        modal_blocks_hud,
-    );
-    if modal_blocks_hud {
-        renderer.hud.clear_minimap();
-    }
-    draw_modal_panel(
-        &mut renderer.hud,
-        ui_sprites,
-        ui,
-        world,
-        qlog,
-        sw as f32,
-        sh as f32,
-        ui_scale,
-    );
+    let (rt, stats) = {
+        let t_r3d0 = Instant::now();
+        let res = renderer.render_to_offscreen_fx_ex(
+            gpu,
+            rw,
+            rh,
+            area_gpu.clear_rgba,
+            &frame,
+            &draws,
+            &shadows,
+            &fx_rings,
+            &fx_beams,
+            &fx_orbs,
+            Some(cull),
+        )?;
+        if let Some(t) = timing.as_deref_mut() {
+            t.r3d_ms = t_r3d0.elapsed().as_secs_f32() * 1000.0;
+        }
+        res
+    };
+    let t_cmp0 = Instant::now();
     renderer.compose(gpu, rt, compose_target, sw, sh, true);
+    if let Some(t) = timing {
+        t.cmp_ms = t_cmp0.elapsed().as_secs_f32() * 1000.0;
+    }
+    area_gpu.last_stats = stats;
     Ok(stats)
 }
 
@@ -3954,7 +4054,7 @@ fn update_minimap(
     renderer: &mut Renderer,
     gpu: &mut GfxDevice,
     world: &CombatWorld,
-    area_gpu: &LoadedAreaGpu,
+    area_gpu: &mut LoadedAreaGpu,
     yaw_deg: f32,
     buf: &mut [u8],
 ) {
@@ -3965,33 +4065,67 @@ fn update_minimap(
     let step = NAV_CELL_SIZE * 1.45;
     let hpos = world.hero.pos;
 
-    for py in 0..MINIMAP_SIZE {
-        let dy = (half - py as f32) * step;
-        for px in 0..MINIMAP_SIZE {
-            let dx = (px as f32 - half) * step;
-            let wx = hpos[0] + right.0 * dx + fwd.0 * dy;
-            let wy = hpos[1] + right.1 * dx + fwd.1 * dy;
-            let i = (py * MINIMAP_SIZE + px) * 4;
-            let fog_key = ((wx / 5.0).floor() as i32, (wy / 5.0).floor() as i32);
-            let in_sight = (wx - hpos[0]).powi(2) + (wy - hpos[1]).powi(2) <= 62.0 * 62.0;
-            let seen = world.is_town || in_sight || area_gpu.explored.contains(&fog_key);
-            if !seen {
-                buf[i..i + 4].copy_from_slice(&[8, 9, 13, 155]);
-            } else if let Some(sq) = world.nav.sample(wx, wy) {
-                if sq.is_walkable() {
-                    if in_sight || world.is_town {
-                        buf[i..i + 4].copy_from_slice(&[138, 122, 96, 195]);
+    let base_key = (
+        [
+            (hpos[0] / 2.5).floor() as i32,
+            (hpos[1] / 2.5).floor() as i32,
+        ],
+        (yaw_deg / 3.0).round() as i32,
+        area_gpu.explored.len(),
+    );
+    if area_gpu.mm_base_rgba.len() != buf.len() || area_gpu.mm_base_key != base_key {
+        area_gpu.mm_base_rgba.resize(buf.len(), 0);
+        area_gpu.mm_base_key = base_key;
+        let base = &mut area_gpu.mm_base_rgba;
+        // Rasterize static terrain + fog in 2x2 pixel blocks (4x fewer nav/HashSet lookups;
+        // visually identical inside the compact corner minimap).
+        let mut py = 0usize;
+        while py < MINIMAP_SIZE {
+            let dy = (half - (py as f32 + 0.5)) * step;
+            let mut px = 0usize;
+            while px < MINIMAP_SIZE {
+                let dx = ((px as f32 + 0.5) - half) * step;
+                let wx = hpos[0] + right.0 * dx + fwd.0 * dy;
+                let wy = hpos[1] + right.1 * dx + fwd.1 * dy;
+                let fog_key = ((wx / 5.0).floor() as i32, (wy / 5.0).floor() as i32);
+                let in_sight = (wx - hpos[0]).powi(2) + (wy - hpos[1]).powi(2) <= 62.0 * 62.0;
+                let seen = world.is_town || in_sight || area_gpu.explored.contains(&fog_key);
+                let col: [u8; 4] = if !seen {
+                    [8, 9, 13, 155]
+                } else if let Some(sq) = world.nav.sample(wx, wy) {
+                    if sq.is_walkable() {
+                        if in_sight || world.is_town {
+                            [138, 122, 96, 195]
+                        } else {
+                            [76, 66, 52, 175]
+                        }
                     } else {
-                        buf[i..i + 4].copy_from_slice(&[76, 66, 52, 175]);
+                        [24, 26, 32, 150]
                     }
                 } else {
-                    buf[i..i + 4].copy_from_slice(&[24, 26, 32, 150]);
+                    [10, 12, 16, 110]
+                };
+                for oy in 0..2 {
+                    let y = py + oy;
+                    if y >= MINIMAP_SIZE {
+                        break;
+                    }
+                    let row = y * MINIMAP_SIZE;
+                    for ox in 0..2 {
+                        let x = px + ox;
+                        if x >= MINIMAP_SIZE {
+                            break;
+                        }
+                        let i = (row + x) * 4;
+                        base[i..i + 4].copy_from_slice(&col);
+                    }
                 }
-            } else {
-                buf[i..i + 4].copy_from_slice(&[10, 12, 16, 110]);
+                px += 2;
             }
+            py += 2;
         }
     }
+    buf.copy_from_slice(&area_gpu.mm_base_rgba);
 
     let mut plot = |wx: f32, wy: f32, r: i32, col: [u8; 4]| {
         let rx = wx - hpos[0];

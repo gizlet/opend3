@@ -125,11 +125,11 @@ impl PackOptions {
                 mode: PackMode::Subset,
                 profile,
                 max_tex_dim: 1024,
-                lightmap_max_dim: 1024,
+                lightmap_max_dim: 512,
                 floor_bake_size: 2048,
                 chunk_size: 80.0,
-                scene_qem_ratio: 0.56,
-                scene_qem_err: 0.16,
+                scene_qem_ratio: 0.44,
+                scene_qem_err: 0.35,
                 prop_qem_ratio: 0.72,
                 prop_qem_err: 0.10,
                 locale: None,
@@ -629,6 +629,7 @@ pub fn build_pack<P: AsRef<Path>>(
             continue;
         };
         let is_hero_rig = !is_scene && hero_app_snos.contains(&app_sno);
+        let is_oversized_boss = !is_scene && !is_hero_rig && app.total_triangles() > 8000;
         let params = MeshOptParams {
             is_scene,
             single_tile,
@@ -636,6 +637,8 @@ pub fn build_pack<P: AsRef<Path>>(
             chunk_size: opts.chunk_size,
             qem_ratio: if is_hero_rig {
                 0.90
+            } else if is_oversized_boss {
+                0.30
             } else if is_scene {
                 opts.scene_qem_ratio
             } else {
@@ -643,6 +646,8 @@ pub fn build_pack<P: AsRef<Path>>(
             },
             qem_max_err: if is_hero_rig {
                 0.04
+            } else if is_oversized_boss {
+                0.14
             } else if is_scene {
                 opts.scene_qem_err
             } else {

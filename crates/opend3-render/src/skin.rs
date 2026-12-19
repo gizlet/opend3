@@ -235,11 +235,12 @@ impl SkinInstance {
         changed
     }
 
-    /// Evaluate and upload skinned vertices at up to 30 Hz (staggered across `frame_idx`),
+    /// Evaluate and upload skinned vertices at up to `1 / min_interval_sec` Hz (staggered across
+    /// `frame_idx` using `slot_mask`: `1` = 2-way stagger for Hero/Boss, `3` = 4-way stagger for mobs/NPCs),
     /// with smooth cross-fade blending on clip transitions. Returns `true` when crossing a
     /// canonical animation event phase (`0.35` or `0.85`).
     #[allow(clippy::too_many_arguments)]
-    pub fn update_staggered(
+    pub fn update_staggered_ex(
         &mut self,
         gpu: &mut GfxDevice,
         tmpl: &SkinTemplate,
@@ -248,6 +249,8 @@ impl SkinInstance {
         looping: bool,
         now_sec: f64,
         frame_idx: u32,
+        slot_mask: u32,
+        min_interval_sec: f64,
         force: bool,
     ) -> bool {
         if tmpl.bones.is_empty() || clip.frame_count == 0 {
@@ -255,8 +258,8 @@ impl SkinInstance {
         }
         let clip_changed = self.last_clip_sno != clip.anim_sno;
         let blending = self.blend_t < self.blend_dur;
-        let stale = now_sec - self.last_eval_sec >= (1.0 / 30.0);
-        let my_slot = ((frame_idx.wrapping_add(self.phase)) & 1) == 0;
+        let stale = now_sec - self.last_eval_sec >= min_interval_sec;
+        let my_slot = ((frame_idx.wrapping_add(self.phase)) & slot_mask) == 0;
         if !force && !clip_changed && !blending && (!stale || !my_slot) {
             return false;
         }
@@ -384,58 +387,102 @@ impl SkinInstance {
                 .get(si)
                 .copied()
                 .unwrap_or([255, 255, 255, 255]);
-            for (vi, (bv, sk)) in sm.bind_verts.iter().zip(&sm.skin).enumerate() {
-                out[vi].color = sub_col;
-                let w0 = sk.weight[0] as f32;
-                let w1 = sk.weight[1] as f32;
-                let w2 = sk.weight[2] as f32;
-                let wsum = w0 + w1 + w2;
-                if wsum <= 0.0 {
-                    out[vi].pos = bv.pos;
-                    out[vi].normal = bv.normal;
+            let nb_max = nb - 1;
+            let mats = &self.skin_mats;
+            for (dst, (bv, sk)) in out.iter_mut().zip(sm.bind_verts.iter().zip(&sm.skin)) {
+                dst.color = sub_col;
+                let w0u = sk.weight[0];
+                let w1u = sk.weight[1];
+                let w2u = sk.weight[2];
+                // Fast path for rigid 1-bone vertices (~65-80% of all D3 vertices):
+                // zero division, zero blend loop, zero sqrt (GPU normalizes wn in vs_mesh).
+                if w1u == 0 && w2u == 0 {
+                    if w0u == 0 {
+                        dst.pos = bv.pos;
+                        dst.normal = bv.normal;
+                    } else {
+                        let m = &mats[(sk.bone_idx[0] as usize).min(nb_max)];
+                        let [vx, vy, vz] = bv.pos;
+                        let [bnx, bny, bnz] = bv.normal;
+                        dst.pos = [
+                            m[0][0] * vx + m[0][1] * vy + m[0][2] * vz + m[0][3],
+                            m[1][0] * vx + m[1][1] * vy + m[1][2] * vz + m[1][3],
+                            m[2][0] * vx + m[2][1] * vy + m[2][2] * vz + m[2][3],
+                        ];
+                        dst.normal = [
+                            m[0][0] * bnx + m[0][1] * bny + m[0][2] * bnz,
+                            m[1][0] * bnx + m[1][1] * bny + m[1][2] * bnz,
+                            m[2][0] * bnx + m[2][1] * bny + m[2][2] * bnz,
+                        ];
+                    }
                     continue;
                 }
-                let inv_w = 1.0 / wsum;
-                let mut px = 0.0f32;
-                let mut py = 0.0f32;
-                let mut pz = 0.0f32;
-                let mut nx = 0.0f32;
-                let mut ny = 0.0f32;
-                let mut nz = 0.0f32;
-                for k in 0..3 {
-                    let wk = sk.weight[k] as f32;
-                    if wk <= 0.0 {
-                        continue;
-                    }
-                    let bi = (sk.bone_idx[k] as usize).min(nb - 1);
-                    let m = &self.skin_mats[bi];
-                    let f = wk * inv_w;
-                    px +=
-                        (m[0][0] * bv.pos[0] + m[0][1] * bv.pos[1] + m[0][2] * bv.pos[2] + m[0][3])
-                            * f;
-                    py +=
-                        (m[1][0] * bv.pos[0] + m[1][1] * bv.pos[1] + m[1][2] * bv.pos[2] + m[1][3])
-                            * f;
-                    pz +=
-                        (m[2][0] * bv.pos[0] + m[2][1] * bv.pos[1] + m[2][2] * bv.pos[2] + m[2][3])
-                            * f;
-                    nx +=
-                        (m[0][0] * bv.normal[0] + m[0][1] * bv.normal[1] + m[0][2] * bv.normal[2])
-                            * f;
-                    ny +=
-                        (m[1][0] * bv.normal[0] + m[1][1] * bv.normal[1] + m[1][2] * bv.normal[2])
-                            * f;
-                    nz +=
-                        (m[2][0] * bv.normal[0] + m[2][1] * bv.normal[1] + m[2][2] * bv.normal[2])
-                            * f;
+                let w0 = w0u as f32;
+                let w1 = w1u as f32;
+                let w2 = w2u as f32;
+                let inv_w = 1.0 / (w0 + w1 + w2);
+                let [vx, vy, vz] = bv.pos;
+                let [bnx, bny, bnz] = bv.normal;
+                let f0 = w0 * inv_w;
+                let m0 = &mats[(sk.bone_idx[0] as usize).min(nb_max)];
+                let mut px = (m0[0][0] * vx + m0[0][1] * vy + m0[0][2] * vz + m0[0][3]) * f0;
+                let mut py = (m0[1][0] * vx + m0[1][1] * vy + m0[1][2] * vz + m0[1][3]) * f0;
+                let mut pz = (m0[2][0] * vx + m0[2][1] * vy + m0[2][2] * vz + m0[2][3]) * f0;
+                let mut nx = (m0[0][0] * bnx + m0[0][1] * bny + m0[0][2] * bnz) * f0;
+                let mut ny = (m0[1][0] * bnx + m0[1][1] * bny + m0[1][2] * bnz) * f0;
+                let mut nz = (m0[2][0] * bnx + m0[2][1] * bny + m0[2][2] * bnz) * f0;
+                if w1u != 0 {
+                    let f1 = w1 * inv_w;
+                    let m1 = &mats[(sk.bone_idx[1] as usize).min(nb_max)];
+                    px += (m1[0][0] * vx + m1[0][1] * vy + m1[0][2] * vz + m1[0][3]) * f1;
+                    py += (m1[1][0] * vx + m1[1][1] * vy + m1[1][2] * vz + m1[1][3]) * f1;
+                    pz += (m1[2][0] * vx + m1[2][1] * vy + m1[2][2] * vz + m1[2][3]) * f1;
+                    nx += (m1[0][0] * bnx + m1[0][1] * bny + m1[0][2] * bnz) * f1;
+                    ny += (m1[1][0] * bnx + m1[1][1] * bny + m1[1][2] * bnz) * f1;
+                    nz += (m1[2][0] * bnx + m1[2][1] * bny + m1[2][2] * bnz) * f1;
                 }
-                let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-5);
-                out[vi].pos = [px, py, pz];
-                out[vi].normal = [nx / nl, ny / nl, nz / nl];
+                if w2u != 0 {
+                    let f2 = w2 * inv_w;
+                    let m2 = &mats[(sk.bone_idx[2] as usize).min(nb_max)];
+                    px += (m2[0][0] * vx + m2[0][1] * vy + m2[0][2] * vz + m2[0][3]) * f2;
+                    py += (m2[1][0] * vx + m2[1][1] * vy + m2[1][2] * vz + m2[1][3]) * f2;
+                    pz += (m2[2][0] * vx + m2[2][1] * vy + m2[2][2] * vz + m2[2][3]) * f2;
+                    nx += (m2[0][0] * bnx + m2[0][1] * bny + m2[0][2] * bnz) * f2;
+                    ny += (m2[1][0] * bnx + m2[1][1] * bny + m2[1][2] * bnz) * f2;
+                    nz += (m2[2][0] * bnx + m2[2][1] * bny + m2[2][2] * bnz) * f2;
+                }
+                dst.pos = [px, py, pz];
+                dst.normal = [nx, ny, nz];
             }
             gpu.update_buffer(self.appearance.submeshes[si].vbo, slice_as_bytes(out));
         }
         event_hit
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_staggered(
+        &mut self,
+        gpu: &mut GfxDevice,
+        tmpl: &SkinTemplate,
+        clip: &PackedAnimClip,
+        clip_time: f32,
+        looping: bool,
+        now_sec: f64,
+        frame_idx: u32,
+        force: bool,
+    ) -> bool {
+        self.update_staggered_ex(
+            gpu,
+            tmpl,
+            clip,
+            clip_time,
+            looping,
+            now_sec,
+            frame_idx,
+            1,
+            1.0 / 30.0,
+            force,
+        )
     }
 
     pub fn destroy(self, gpu: &mut GfxDevice) {
