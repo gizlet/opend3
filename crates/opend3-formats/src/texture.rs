@@ -2,10 +2,13 @@
 
 use game_kit_pack::dds::{decode_dds, DecodedTexture};
 
-use crate::{read_sno_header, read_u32, FormatError, Result, SerData};
+use crate::{read_f32, read_sno_header, read_u32, FormatError, Result, SerData};
 
 pub const EXPECTED_TEXTURE_VERSION: u32 = 47;
 const MAX_MIPS: usize = 64;
+const TEX_FRAME_STRIDE: usize = 80;
+const TEX_FRAMES_COUNT_OFF: usize = 0x218;
+const TEX_FRAMES_SER_OFF: usize = 0x21c;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TexFormat {
@@ -41,6 +44,15 @@ pub struct TextureMipInfo {
     pub data: SerData,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct TexFrame {
+    pub name: String,
+    pub u0: f32,
+    pub v0: f32,
+    pub u1: f32,
+    pub v1: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct TextureHeader {
     pub version: u32,
@@ -51,6 +63,7 @@ pub struct TextureHeader {
     pub depth: u32,
     pub face_count: u32,
     pub mips: Vec<TextureMipInfo>,
+    pub frames: Vec<TexFrame>,
 }
 
 impl TextureHeader {
@@ -99,6 +112,45 @@ impl TextureHeader {
             )));
         }
 
+        let mut frames = Vec::new();
+        if buf.len() >= TEX_FRAMES_SER_OFF + 8 {
+            let count_hint = read_u32(buf, TEX_FRAMES_COUNT_OFF).unwrap_or(0) as usize;
+            if count_hint > 0 && count_hint <= 4096 {
+                if let Ok(ser) = SerData::read(buf, TEX_FRAMES_SER_OFF) {
+                    if ser.size as usize >= TEX_FRAME_STRIDE {
+                        if let Ok(sub) = ser.slice(buf) {
+                            let n = (sub.len() / TEX_FRAME_STRIDE).min(count_hint);
+                            frames.reserve(n);
+                            for ch in sub.as_chunks::<TEX_FRAME_STRIDE>().0.iter().take(n) {
+                                let end = ch[..64].iter().position(|&b| b == 0).unwrap_or(64);
+                                let name = String::from_utf8_lossy(&ch[..end]).into_owned();
+                                let u0 = read_f32(ch, 64).unwrap_or(0.0);
+                                let v0 = read_f32(ch, 68).unwrap_or(0.0);
+                                let u1 = read_f32(ch, 72).unwrap_or(0.0);
+                                let v1 = read_f32(ch, 76).unwrap_or(0.0);
+                                if !name.is_empty()
+                                    && u0.is_finite()
+                                    && v0.is_finite()
+                                    && u1.is_finite()
+                                    && v1.is_finite()
+                                    && u1 > u0
+                                    && v1 > v0
+                                {
+                                    frames.push(TexFrame {
+                                        name,
+                                        u0,
+                                        v0,
+                                        u1,
+                                        v1,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             version,
             sno_id,
@@ -108,6 +160,7 @@ impl TextureHeader {
             depth,
             face_count,
             mips,
+            frames,
         })
     }
 
@@ -420,5 +473,36 @@ mod tests {
         let dec = decode_texture_sno(&buf, 1).unwrap();
         assert_eq!((dec.width, dec.height), (1, 1));
         assert_eq!(dec.rgba, [100, 40, 0, 255]);
+    }
+
+    #[test]
+    fn parses_texture_frames() {
+        let mut buf = vec![0u8; 0x300];
+        buf[0..4].copy_from_slice(&SNO_MAGIC.to_le_bytes());
+        buf[4..8].copy_from_slice(&EXPECTED_TEXTURE_VERSION.to_le_bytes());
+        buf[0x10..0x14].copy_from_slice(&237365i32.to_le_bytes());
+        buf[0x20..0x24].copy_from_slice(&0u32.to_le_bytes());
+        buf[0x24..0x28].copy_from_slice(&2u32.to_le_bytes());
+        buf[0x28..0x2c].copy_from_slice(&2u32.to_le_bytes());
+        buf[0x2c..0x30].copy_from_slice(&1u32.to_le_bytes());
+        buf[0x34..0x38].copy_from_slice(&1u32.to_le_bytes());
+        buf[0x38..0x3c].copy_from_slice(&0x240u32.to_le_bytes());
+        buf[0x3c..0x40].copy_from_slice(&16u32.to_le_bytes());
+        // TexFrames at 0x218 (count=1) & 0x21c (offset=0x260 -> file 0x270, size=80)
+        buf[0x218..0x21c].copy_from_slice(&1u32.to_le_bytes());
+        buf[0x21c..0x220].copy_from_slice(&0x260u32.to_le_bytes());
+        buf[0x220..0x224].copy_from_slice(&80u32.to_le_bytes());
+        let f = 0x270usize;
+        buf[f..f + 22].copy_from_slice(b"Barbarian_Cleave_Round");
+        buf[f + 64..f + 68].copy_from_slice(&0.125f32.to_le_bytes());
+        buf[f + 68..f + 72].copy_from_slice(&0.25f32.to_le_bytes());
+        buf[f + 72..f + 76].copy_from_slice(&0.25f32.to_le_bytes());
+        buf[f + 76..f + 80].copy_from_slice(&0.75f32.to_le_bytes());
+
+        let hdr = TextureHeader::parse(&buf).unwrap();
+        assert_eq!(hdr.frames.len(), 1);
+        assert_eq!(hdr.frames[0].name, "Barbarian_Cleave_Round");
+        assert!((hdr.frames[0].u0 - 0.125).abs() < 1e-5);
+        assert!((hdr.frames[0].v1 - 0.75).abs() < 1e-5);
     }
 }

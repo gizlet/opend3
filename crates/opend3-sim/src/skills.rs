@@ -5,6 +5,9 @@ use std::collections::HashMap;
 
 use crate::combat::AnimState;
 
+/// Total active skill slots on the Switch/Console action bar (`A / X / B / R1 / L2 / R2`).
+pub const ACTIVE_SKILL_SLOTS: usize = 6;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum HeroClass {
@@ -790,6 +793,298 @@ impl HeroClass {
                 ),
             ],
         }
+    }
+
+    /// Build all 6 active skill slots for the Switch/Console HUD (`A / X / B / R1 / L2 / R2`),
+    /// extending the 4 core starters with a defensive Buff (slot 4) and signature Ultimate/AoE (slot 5).
+    /// When `HeroSim::set_skill_pools` runs with the packed catalog, slots 4–5 are also enriched or
+    /// filled directly from the class's real `SkillKit`.
+    pub fn build_six_skills(
+        self,
+        power_names: &HashMap<i32, String>,
+    ) -> [SkillSpec; ACTIVE_SKILL_SLOTS] {
+        let [s0, s1, s2, s3] = self.build_skills(power_names);
+        let mk_extra = |sno: i32,
+                        fallback: &str,
+                        short: &str,
+                        res_delta: f32,
+                        cd: f32,
+                        color: [f32; 4],
+                        effect: SkillEffect,
+                        desc: &'static str| {
+            let name = power_names
+                .get(&sno)
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| fallback.to_string());
+            let short_name = if name.chars().count() <= 3 {
+                name.clone()
+            } else {
+                short.to_string()
+            };
+            SkillSpec {
+                power_sno: sno,
+                name,
+                short_name,
+                resource_delta: res_delta,
+                resource_per_sec: 0.0,
+                cooldown: cd,
+                color,
+                anim: AnimState::Attack2,
+                effect,
+                desc: desc.to_string(),
+                dmg_formula: String::new(),
+                sf_scalars: [0.0; 8],
+                rune_names: default_rune_names(),
+                unlock_level: 1,
+                category: 4,
+            }
+        };
+        let (s4, s5) = match self {
+            Self::Barbarian => (
+                mk_extra(
+                    375483,
+                    "战吼",
+                    "战吼",
+                    20.0,
+                    8.0,
+                    [1.0, 0.78, 0.28, 1.0],
+                    SkillEffect::Buff {
+                        duration: 9.0,
+                        dmg_bonus: 0.22,
+                        armor_bonus: 0.30,
+                        speed_bonus: 0.14,
+                        shield_frac: 0.24,
+                    },
+                    "发出震天战吼，提升护甲与伤害并回复 20 怒气",
+                ),
+                mk_extra(
+                    79607,
+                    "狂战之怒",
+                    "狂战",
+                    0.0,
+                    14.0,
+                    [1.0, 0.36, 0.16, 1.0],
+                    SkillEffect::Buff {
+                        duration: 10.0,
+                        dmg_bonus: 0.42,
+                        armor_bonus: 0.20,
+                        speed_bonus: 0.22,
+                        shield_frac: 0.32,
+                    },
+                    "化身狂战士，短时间内大幅提高伤害、攻速与移速",
+                ),
+            ),
+            Self::DemonHunter => (
+                mk_extra(
+                    302846,
+                    "复仇",
+                    "复仇",
+                    15.0,
+                    12.0,
+                    [0.98, 0.28, 0.36, 1.0],
+                    SkillEffect::Buff {
+                        duration: 9.0,
+                        dmg_bonus: 0.36,
+                        armor_bonus: 0.22,
+                        speed_bonus: 0.16,
+                        shield_frac: 0.22,
+                    },
+                    "化身复仇之影，强化远程伤害并恢复憎恨",
+                ),
+                mk_extra(
+                    130831,
+                    "复仇之雨",
+                    "箭雨",
+                    0.0,
+                    9.5,
+                    [1.0, 0.48, 0.24, 1.0],
+                    SkillEffect::GroundDot {
+                        cast_range: 34.0,
+                        radius: 15.0,
+                        dmg_mult: 1.25,
+                        tick: 0.32,
+                        duration: 3.0,
+                        delay: 0.25,
+                        slow_frac: 0.20,
+                    },
+                    "在目标区域降下密集箭雨持续打击敌人",
+                ),
+            ),
+            Self::Wizard => (
+                mk_extra(
+                    73223,
+                    "寒冰护甲",
+                    "冰甲",
+                    -18.0,
+                    8.0,
+                    [0.44, 0.86, 1.0, 1.0],
+                    SkillEffect::Buff {
+                        duration: 10.0,
+                        dmg_bonus: 0.18,
+                        armor_bonus: 0.35,
+                        speed_bonus: 0.12,
+                        shield_frac: 0.30,
+                    },
+                    "凝聚寒冰屏障保护自身并增强法术威力",
+                ),
+                mk_extra(
+                    134872,
+                    "御法者",
+                    "御法者",
+                    0.0,
+                    14.0,
+                    [0.74, 0.42, 1.0, 1.0],
+                    SkillEffect::Buff {
+                        duration: 10.0,
+                        dmg_bonus: 0.45,
+                        armor_bonus: 0.28,
+                        speed_bonus: 0.18,
+                        shield_frac: 0.35,
+                    },
+                    "释放纯净秘法形态，全面强化输出与护盾",
+                ),
+            ),
+            Self::WitchDoctor => (
+                mk_extra(
+                    106237,
+                    "灵行术",
+                    "灵行",
+                    15.0,
+                    7.5,
+                    [0.36, 0.94, 0.72, 1.0],
+                    SkillEffect::Buff {
+                        duration: 6.5,
+                        dmg_bonus: 0.18,
+                        armor_bonus: 0.32,
+                        speed_bonus: 0.28,
+                        shield_frac: 0.28,
+                    },
+                    "进入灵界短时间大幅提升移速并获得护盾",
+                ),
+                mk_extra(
+                    30624,
+                    "巨尸",
+                    "巨尸",
+                    -30.0,
+                    11.0,
+                    [0.46, 0.92, 0.36, 1.0],
+                    SkillEffect::Summon {
+                        count: 1,
+                        max_active: 3,
+                        duration: 28.0,
+                        hp_frac: 1.25,
+                        dmg_mult: 1.05,
+                        speed: 23.0,
+                    },
+                    "召唤巨型僵尸战士在前线粉碎敌人",
+                ),
+            ),
+            Self::Monk => (
+                mk_extra(
+                    375049,
+                    "救赎真言",
+                    "真言",
+                    -18.0,
+                    8.0,
+                    [1.0, 0.90, 0.48, 1.0],
+                    SkillEffect::Buff {
+                        duration: 9.0,
+                        dmg_bonus: 0.20,
+                        armor_bonus: 0.38,
+                        speed_bonus: 0.14,
+                        shield_frac: 0.30,
+                    },
+                    "吟诵神圣真言，大幅提升全抗与护盾",
+                ),
+                mk_extra(
+                    312307,
+                    "灵光悟",
+                    "灵光悟",
+                    25.0,
+                    13.0,
+                    [1.0, 0.84, 0.32, 1.0],
+                    SkillEffect::Buff {
+                        duration: 10.0,
+                        dmg_bonus: 0.38,
+                        armor_bonus: 0.28,
+                        speed_bonus: 0.22,
+                        shield_frac: 0.30,
+                    },
+                    "进入灵光悟境界，回复内力并强化攻防",
+                ),
+            ),
+            Self::Crusader => (
+                mk_extra(
+                    291804,
+                    "钢铁之肤",
+                    "铁肤",
+                    0.0,
+                    8.5,
+                    [0.92, 0.86, 0.56, 1.0],
+                    SkillEffect::Buff {
+                        duration: 7.0,
+                        dmg_bonus: 0.16,
+                        armor_bonus: 0.45,
+                        speed_bonus: 0.12,
+                        shield_frac: 0.40,
+                    },
+                    "皮肤硬化如精钢，吸收大量伤害",
+                ),
+                mk_extra(
+                    269032,
+                    "阿卡拉特勇士",
+                    "勇士",
+                    20.0,
+                    14.0,
+                    [1.0, 0.86, 0.28, 1.0],
+                    SkillEffect::Buff {
+                        duration: 10.0,
+                        dmg_bonus: 0.40,
+                        armor_bonus: 0.36,
+                        speed_bonus: 0.18,
+                        shield_frac: 0.34,
+                    },
+                    "圣光降临，全面增强伤害、护甲与圣怒回复",
+                ),
+            ),
+            Self::Necromancer => (
+                mk_extra(
+                    466857,
+                    "白骨护甲",
+                    "骨甲",
+                    15.0,
+                    7.5,
+                    [0.34, 0.94, 0.88, 1.0],
+                    SkillEffect::Buff {
+                        duration: 9.0,
+                        dmg_bonus: 0.22,
+                        armor_bonus: 0.36,
+                        speed_bonus: 0.14,
+                        shield_frac: 0.32,
+                    },
+                    "撕裂敌人骸骨环绕自身形成强力护盾",
+                ),
+                mk_extra(
+                    465839,
+                    "亡者领域",
+                    "亡域",
+                    0.0,
+                    14.0,
+                    [0.28, 0.86, 0.82, 1.0],
+                    SkillEffect::CrowdControl {
+                        range: 24.0,
+                        dmg_mult: 1.45,
+                        freeze_secs: 2.6,
+                        stun_secs: 0.0,
+                        slow_secs: 3.5,
+                        pull: false,
+                    },
+                    "展开冰寒亡者领域，冻结周围全部敌人",
+                ),
+            ),
+        };
+        [s0, s1, s2, s3, s4, s5]
     }
 }
 

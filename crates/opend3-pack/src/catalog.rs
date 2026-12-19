@@ -58,6 +58,7 @@ pub const TAG_SHAKES: [u8; 4] = *b"SHAK";
 pub const TAG_SKILL_CATALOG: [u8; 4] = *b"SCAT";
 pub const TAG_MONSTER_META: [u8; 4] = *b"MMET";
 pub const TAG_PROPS_INTERACT: [u8; 4] = *b"IPRP";
+pub const TAG_UI_SPRITES: [u8; 4] = *b"UISP";
 
 pub mod portal_kind {
     pub const DOOR: u8 = 0;
@@ -311,6 +312,15 @@ pub struct PackedInteractProp {
     pub pos: [f32; 3],
     pub label: String,
     pub app_sno: i32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedUiSprite {
+    pub key: String,
+    pub u0: f32,
+    pub v0: f32,
+    pub u1: f32,
+    pub v1: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1457,6 +1467,49 @@ impl CatalogPack {
                 pos: [px, py, pz],
                 label,
                 app_sno: app,
+            });
+        }
+        out
+    }
+
+    pub fn set_ui_sprites(&mut self, rows: &[PackedUiSprite]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 36 + 4);
+        w.write_u32(rows.len() as u32);
+        for s in rows {
+            w.write_str(&s.key);
+            w.write_f32(s.u0);
+            w.write_f32(s.v0);
+            w.write_f32(s.u1);
+            w.write_f32(s.v1);
+        }
+        self.set_section(TAG_UI_SPRITES, w.into_bytes());
+    }
+
+    pub fn ui_sprites(&self) -> Vec<PackedUiSprite> {
+        let Some(buf) = self.section(TAG_UI_SPRITES) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let (Ok(key), Ok(u0), Ok(v0), Ok(u1), Ok(v1)) = (
+                r.read_str(),
+                r.read_f32(),
+                r.read_f32(),
+                r.read_f32(),
+                r.read_f32(),
+            ) else {
+                break;
+            };
+            out.push(PackedUiSprite {
+                key,
+                u0,
+                v0,
+                u1,
+                v1,
             });
         }
         out

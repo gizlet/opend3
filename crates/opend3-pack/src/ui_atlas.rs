@@ -1,0 +1,602 @@
+//! Offline 2DUI Console/Switch sprite atlas packer.
+//!
+//! Reads official `2DUI_*` textures from the user's unencrypted CASC dataset (including the
+//! Console/Switch round skill icon atlases `2DUI_Skills_*_Round`, class resource globes,
+//! hero portraits, buff icons, console equipment icons, and massacre streak FX), crops only
+//! the needed `TexFrame` sub-rectangles at crisp resolution, and shelf-packs them into a
+//! single `1024×1024` RGBA8 atlas (`ui/atlas`) so the handheld HUD renders all icons in a
+//! single texture bind.
+
+use std::collections::HashMap;
+
+use game_kit_pack::dds::DecodedTexture;
+use opend3_formats::casc::CascArchive;
+use opend3_formats::texture::{decode_texture_sno, TexFrame, TextureHeader};
+
+use crate::catalog::{PackedSkillEntry, PackedUiSprite};
+
+pub const UI_ATLAS_KEY: &str = "ui/atlas";
+pub const UI_ATLAS_DIM: u32 = 1024;
+const PAD: u32 = 2;
+
+struct ShelfPacker {
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+    cur_x: u32,
+    cur_y: u32,
+    row_h: u32,
+}
+
+impl ShelfPacker {
+    fn new(w: u32, h: u32) -> Self {
+        Self {
+            w,
+            h,
+            rgba: vec![0u8; (w as usize) * (h as usize) * 4],
+            cur_x: PAD,
+            cur_y: PAD,
+            row_h: 0,
+        }
+    }
+
+    fn alloc(&mut self, sw: u32, sh: u32) -> Option<(u32, u32)> {
+        if sw == 0 || sh == 0 || sw + PAD * 2 > self.w || sh + PAD * 2 > self.h {
+            return None;
+        }
+        if self.cur_x + sw + PAD > self.w {
+            self.cur_x = PAD;
+            self.cur_y += self.row_h + PAD;
+            self.row_h = 0;
+        }
+        if self.cur_y + sh + PAD > self.h {
+            return None;
+        }
+        let pos = (self.cur_x, self.cur_y);
+        self.cur_x += sw + PAD;
+        self.row_h = self.row_h.max(sh);
+        Some(pos)
+    }
+
+    /// Blit a cropped & bilinear-resampled sprite into the atlas, returning normalized UVs.
+    #[allow(clippy::too_many_arguments)]
+    fn blit_crop(
+        &mut self,
+        src: &DecodedTexture,
+        u0: f32,
+        v0: f32,
+        u1: f32,
+        v1: f32,
+        dst_w: u32,
+        dst_h: u32,
+        circle_mask: bool,
+    ) -> Option<[f32; 4]> {
+        let (ox, oy) = self.alloc(dst_w, dst_h)?;
+        let sw = src.width.max(1) as f32;
+        let sh = src.height.max(1) as f32;
+        let sx0 = (u0.clamp(0.0, 1.0) * sw).clamp(0.0, sw - 1.0);
+        let sy0 = (v0.clamp(0.0, 1.0) * sh).clamp(0.0, sh - 1.0);
+        let sx1 = (u1.clamp(0.0, 1.0) * sw).clamp(sx0 + 1.0, sw);
+        let sy1 = (v1.clamp(0.0, 1.0) * sh).clamp(sy0 + 1.0, sh);
+        let cw = (sx1 - sx0).max(1.0);
+        let ch = (sy1 - sy0).max(1.0);
+
+        for dy in 0..dst_h {
+            let fy = (dy as f32 + 0.5) / dst_h as f32;
+            let sy = sy0 + fy * ch - 0.5;
+            for dx in 0..dst_w {
+                let fx = (dx as f32 + 0.5) / dst_w as f32;
+                let sx = sx0 + fx * cw - 0.5;
+                let mut px = sample_bilinear(src, sx, sy);
+                if circle_mask {
+                    let rx = fx - 0.5;
+                    let ry = fy - 0.5;
+                    let r = (rx * rx + ry * ry).sqrt();
+                    let mask = ((0.49 - r) / 0.035).clamp(0.0, 1.0);
+                    px[3] = ((px[3] as f32) * mask).round() as u8;
+                }
+                let di = (((oy + dy) * self.w + (ox + dx)) as usize) * 4;
+                self.rgba[di..di + 4].copy_from_slice(&px);
+            }
+        }
+        // Inset by 0.5 texel so linear filtering never bleeds neighboring icons.
+        let inv_w = 1.0 / self.w as f32;
+        let inv_h = 1.0 / self.h as f32;
+        Some([
+            (ox as f32 + 0.5) * inv_w,
+            (oy as f32 + 0.5) * inv_h,
+            ((ox + dst_w) as f32 - 0.5) * inv_w,
+            ((oy + dst_h) as f32 - 0.5) * inv_h,
+        ])
+    }
+
+    fn finish(self) -> DecodedTexture {
+        DecodedTexture {
+            width: self.w,
+            height: self.h,
+            rgba: self.rgba,
+            has_alpha: true,
+        }
+    }
+}
+
+fn sample_bilinear(src: &DecodedTexture, x: f32, y: f32) -> [u8; 4] {
+    let w = src.width as i32;
+    let h = src.height as i32;
+    let x0 = (x.floor() as i32).clamp(0, w - 1);
+    let y0 = (y.floor() as i32).clamp(0, h - 1);
+    let x1 = (x0 + 1).clamp(0, w - 1);
+    let y1 = (y0 + 1).clamp(0, h - 1);
+    let tx = (x - x.floor()).clamp(0.0, 1.0);
+    let ty = (y - y.floor()).clamp(0.0, 1.0);
+    let p = |px: i32, py: i32| -> [f32; 4] {
+        let i = ((py * w + px) as usize) * 4;
+        [
+            src.rgba[i] as f32,
+            src.rgba[i + 1] as f32,
+            src.rgba[i + 2] as f32,
+            src.rgba[i + 3] as f32,
+        ]
+    };
+    let c00 = p(x0, y0);
+    let c10 = p(x1, y0);
+    let c01 = p(x0, y1);
+    let c11 = p(x1, y1);
+    let mut out = [0u8; 4];
+    for ch in 0..4 {
+        let top = c00[ch] + (c10[ch] - c00[ch]) * tx;
+        let bot = c01[ch] + (c11[ch] - c01[ch]) * tx;
+        out[ch] = (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+fn load_ui_tex(arc: &CascArchive, sno_id: i32) -> Option<(DecodedTexture, Vec<TexFrame>)> {
+    let raw = arc.read_sno(sno_id).ok()?;
+    let hdr = TextureHeader::parse(&raw).ok()?;
+    let dec = decode_texture_sno(&raw, 0).ok()?;
+    Some((dec, hdr.frames))
+}
+
+fn norm_key(s: &str) -> String {
+    let mut low = s.to_ascii_lowercase();
+    for suf in ["_round_x1", "_round", "_x1", "_p6"] {
+        if let Some(stripped) = low.strip_suffix(suf) {
+            low = stripped.to_string();
+        }
+    }
+    for pre in ["x1_", "p6_", "p4_", "p2_"] {
+        if let Some(stripped) = low.strip_prefix(pre) {
+            low = stripped.to_string();
+        }
+    }
+    low = low.replace("necro_", "necromancer_");
+    low.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+}
+
+pub struct BuiltUiAtlas {
+    pub texture: DecodedTexture,
+    pub sprites: Vec<PackedUiSprite>,
+    pub unique_frames: usize,
+    pub matched_skills: usize,
+}
+
+/// Build the single `1024×1024` Console/Switch 2DUI atlas and sprite UV catalog from CASC.
+pub fn build_ui_atlas(
+    arc: &CascArchive,
+    skill_catalog: &[PackedSkillEntry],
+) -> Option<BuiltUiAtlas> {
+    let mut packer = ShelfPacker::new(UI_ATLAS_DIM, UI_ATLAS_DIM);
+    let mut sprites: Vec<PackedUiSprite> = Vec::new();
+    let mut unique_frames = 0usize;
+
+    // 1. High-priority HUD sprites FIRST so shelf packing never drops globes, banners, portraits,
+    //    buffs, or console equipment/potion icons before skill sheets fill the remaining space.
+    let globes: &[(&str, i32)] = &[
+        ("globe:barbarian", 225849),
+        ("globe:demonhunter", 225853),
+        ("globe:wizard", 223567),
+        ("globe:witchdoctor", 225869),
+        ("globe:monk", 225851),
+        ("globe:crusader", 359168),
+        ("globe:necromancer", 477059),
+        ("globe:health", 453729),
+    ];
+    for &(key, sno) in globes {
+        let Some((dec, frames)) = load_ui_tex(arc, sno)
+            .or_else(|| (sno == 477059).then(|| load_ui_tex(arc, 476787)).flatten())
+        else {
+            continue;
+        };
+        let (u0, v0, u1, v1) = frames
+            .get(frames.len() / 3)
+            .or_else(|| frames.first())
+            .map_or((0.0, 0.0, 1.0, 1.0), |f| (f.u0, f.v0, f.u1, f.v1));
+        if let Some(uv) = packer.blit_crop(&dec, u0, v0, u1, v1, 72, 72, true) {
+            unique_frames += 1;
+            sprites.push(PackedUiSprite {
+                key: key.to_string(),
+                u0: uv[0],
+                v0: uv[1],
+                u1: uv[2],
+                v1: uv[3],
+            });
+        }
+    }
+    if let Some((dec, _)) = load_ui_tex(arc, 308861) {
+        if let Some(uv) = packer.blit_crop(&dec, 0.0, 0.0, 1.0, 0.5, 64, 64, true) {
+            unique_frames += 1;
+            sprites.push(PackedUiSprite {
+                key: "fx:cast_sweep".into(),
+                u0: uv[0],
+                v0: uv[1],
+                u1: uv[2],
+                v1: uv[3],
+            });
+        }
+    }
+
+    // 2. Switch massacre / kill-streak red & gold glow banners (`2DUIConsoleTextFX` #270049)
+    if let Some((dec, frames)) = load_ui_tex(arc, 270049) {
+        for &(key, fname) in &[
+            ("fx:streak_red", "console_textfx_glow1"),
+            ("fx:streak_gold", "console_textfx_glow5"),
+        ] {
+            if let Some(fr) = frames.iter().find(|f| f.name.to_ascii_lowercase() == fname) {
+                if let Some(uv) = packer.blit_crop(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 224, 52, false)
+                {
+                    unique_frames += 1;
+                    sprites.push(PackedUiSprite {
+                        key: key.to_string(),
+                        u0: uv[0],
+                        v0: uv[1],
+                        u1: uv[2],
+                        v1: uv[3],
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Hero portraits (`2DUIPortraits` #37056 + `2DUIPortraits_p6` #476461 for Necromancer)
+    let mut got_necro_portrait = false;
+    if let Some((dec, frames)) = load_ui_tex(arc, 37056) {
+        let wants: &[(&str, &str)] = &[
+            ("portrait:barbarian", "portrait_barbarian_male"),
+            ("portrait:demonhunter", "portrait_demonhunter_female"),
+            ("portrait:wizard", "portrait_wizard_female"),
+            ("portrait:witchdoctor", "portrait_witchdoctor_male"),
+            ("portrait:monk", "portrait_monk_male"),
+            ("portrait:crusader", "portrait_crusader_male"),
+            ("portrait:necromancer", "portrait_necromancer"),
+        ];
+        for &(key, pat) in wants {
+            if let Some(fr) = frames
+                .iter()
+                .find(|f| f.name.to_ascii_lowercase().contains(pat))
+            {
+                if let Some(uv) = packer.blit_crop(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 56, 56, true) {
+                    unique_frames += 1;
+                    if key == "portrait:necromancer" {
+                        got_necro_portrait = true;
+                    }
+                    sprites.push(PackedUiSprite {
+                        key: key.to_string(),
+                        u0: uv[0],
+                        v0: uv[1],
+                        u1: uv[2],
+                        v1: uv[3],
+                    });
+                }
+            }
+        }
+    }
+    if !got_necro_portrait {
+        if let Some((dec, frames)) = load_ui_tex(arc, 476461) {
+            let picked = frames
+                .iter()
+                .find(|f| {
+                    let l = f.name.to_ascii_lowercase();
+                    l.contains("necro") && l.contains("male") && !l.contains("female")
+                })
+                .or_else(|| {
+                    frames
+                        .iter()
+                        .find(|f| f.name.to_ascii_lowercase().contains("necro"))
+                })
+                .or_else(|| frames.first());
+            if let Some(fr) = picked {
+                if let Some(uv) = packer.blit_crop(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 56, 56, true) {
+                    unique_frames += 1;
+                    sprites.push(PackedUiSprite {
+                        key: "portrait:necromancer".to_string(),
+                        u0: uv[0],
+                        v0: uv[1],
+                        u1: uv[2],
+                        v1: uv[3],
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. Buff & Shrine icons (`2DUIBuffIcons` #37023)
+    if let Some((dec, frames)) = load_ui_tex(arc, 37023) {
+        let pick_frame = |pats: &[&str], idx_fallback: usize| -> Option<&TexFrame> {
+            for pat in pats {
+                if let Some(fr) = frames
+                    .iter()
+                    .find(|f| f.name.to_ascii_lowercase().contains(pat))
+                {
+                    return Some(fr);
+                }
+            }
+            frames.get(idx_fallback)
+        };
+        let buff_specs: &[(&str, &[&str], usize)] = &[
+            ("buff:frame", &["buffframe"], 0),
+            ("buff:blessed", &["shrine_blessed", "blessed", "armor"], 18),
+            ("buff:frenzied", &["shrine_frenz", "frenz", "haste"], 20),
+            (
+                "buff:enlightened",
+                &["shrine_enlight", "enlight", "xp", "experience"],
+                22,
+            ),
+            (
+                "buff:fortune",
+                &["shrine_fortune", "fortune", "magicfind", "gold"],
+                24,
+            ),
+            ("buff:healing", &["heal", "regen", "health"], 26),
+            ("buff:hero", &["shrine_empow", "empower", "power"], 28),
+            ("buff:shield", &["shield", "absorb", "protect"], 30),
+        ];
+        for &(key, pats, fb) in buff_specs {
+            if let Some(fr) = pick_frame(pats, fb) {
+                if let Some(uv) = packer.blit_crop(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 36, 36, false)
+                {
+                    unique_frames += 1;
+                    sprites.push(PackedUiSprite {
+                        key: key.to_string(),
+                        u0: uv[0],
+                        v0: uv[1],
+                        u1: uv[2],
+                        v1: uv[3],
+                    });
+                }
+            }
+        }
+    }
+
+    // 5. Console equipment slot & potion icons (`2DUIConsoleIcons` #365055)
+    if let Some((dec, frames)) = load_ui_tex(arc, 365055) {
+        let find_ci = |pats: &[&str], fb: usize| -> Option<&TexFrame> {
+            for pat in pats {
+                if let Some(fr) = frames.iter().find(|f| {
+                    let l = f.name.to_ascii_lowercase();
+                    l.contains(pat) && !l.contains("selected")
+                }) {
+                    return Some(fr);
+                }
+            }
+            frames.get(fb)
+        };
+        // EquipSlot order: 0=Weapon, 1=Offhand, 2=Helm, 3=Chest, 4=Shoulders,
+        //                  5=Gloves, 6=Boots, 7=Amulet, 8=Ring1, 9=Ring2
+        let slot_specs: &[(&str, &[&str], usize)] = &[
+            ("slot:0", &["weaponslot_sword", "sword", "axe"], 4),
+            (
+                "slot:1",
+                &["shield", "offhand", "mojo", "orb", "quiver"],
+                20,
+            ),
+            ("slot:2", &["helm", "head"], 24),
+            ("slot:3", &["chest", "torso", "armor"], 28),
+            ("slot:4", &["shoulder", "pauldron"], 32),
+            ("slot:5", &["glove", "hand", "bracer"], 36),
+            ("slot:6", &["boot", "feet", "legs"], 40),
+            ("slot:7", &["amulet", "neck"], 44),
+            ("slot:8", &["ring"], 48),
+            ("slot:9", &["ring"], 48),
+            ("icon:potion", &["potion", "health"], 52),
+            ("icon:gold", &["gold", "coin", "bag"], 56),
+        ];
+        let mut cached_frames = HashMap::<String, [f32; 4]>::new();
+        for &(key, pats, fb) in slot_specs {
+            if let Some(fr) = find_ci(pats, fb) {
+                let uv = if let Some(&u) = cached_frames.get(&fr.name) {
+                    u
+                } else if let Some(u) =
+                    packer.blit_crop(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 40, 40, false)
+                {
+                    unique_frames += 1;
+                    cached_frames.insert(fr.name.clone(), u);
+                    u
+                } else {
+                    continue;
+                };
+                sprites.push(PackedUiSprite {
+                    key: key.to_string(),
+                    u0: uv[0],
+                    v0: uv[1],
+                    u1: uv[2],
+                    v1: uv[3],
+                });
+            }
+        }
+    }
+
+    // 6. Console/Switch round skill atlases (all 7 classes + X1 + General) at 44×44 (~350 slots)
+    let round_atlases: &[(&str, i32)] = &[
+        ("barbarian", 237365),   // 2DUI_Skills_Barbarian_Round
+        ("demonhunter", 260989), // 2DUI_Skills_DemonHunter_Round
+        ("wizard", 243103),      // 2DUI_Skills_Wizard_Round
+        ("witchdoctor", 242216), // 2DUI_Skills_Witchdoctor_Round
+        ("monk", 242201),        // 2DUI_Skills_Monk_Round
+        ("crusader", 355154),    // 2DUI_Skills_Crusader_Round_X1
+        ("necromancer", 476187), // 2DUI_Skills_Necromancer_Round
+        ("x1", 357207),          // 2DUI_Skills_Round_X1
+        ("general", 243113),     // 2DUI_Skills_All_General_Round
+    ];
+    let mut norm_to_uv: HashMap<String, [f32; 4]> = HashMap::new();
+    let mut class_fallback_uv: HashMap<String, Vec<(String, [f32; 4])>> = HashMap::new();
+    let mut general_uvs: HashMap<String, [f32; 4]> = HashMap::new();
+
+    for &(cls_tag, sno) in round_atlases {
+        let Some((dec, frames)) = load_ui_tex(arc, sno) else {
+            continue;
+        };
+        for fr in &frames {
+            let fl = fr.name.to_ascii_lowercase();
+            if fl.contains("_bw") || fl.contains("disabled") || fl.contains("inactive") {
+                continue;
+            }
+            let Some(uv) = packer.blit_crop(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 44, 44, false) else {
+                continue;
+            };
+            unique_frames += 1;
+            let nk = norm_key(&fr.name);
+            norm_to_uv.insert(nk.clone(), uv);
+            if cls_tag == "general" {
+                general_uvs.insert(fl, uv);
+            } else {
+                let bucket = if cls_tag == "x1" {
+                    if fl.starts_with("barb") {
+                        "barbarian"
+                    } else if fl.starts_with("demon") {
+                        "demonhunter"
+                    } else if fl.starts_with("wiz") {
+                        "wizard"
+                    } else if fl.starts_with("witch") {
+                        "witchdoctor"
+                    } else if fl.starts_with("monk") {
+                        "monk"
+                    } else if fl.starts_with("cru") {
+                        "crusader"
+                    } else {
+                        "necromancer"
+                    }
+                } else {
+                    cls_tag
+                };
+                class_fallback_uv
+                    .entry(bucket.to_string())
+                    .or_default()
+                    .push((nk, uv));
+            }
+        }
+    }
+
+    // Bind every active & passive skill Power SNO to its best matching round icon UV.
+    let mut matched_skills = 0usize;
+    let mut seen_skill_snos = HashMap::<i32, [f32; 4]>::new();
+    for sk in skill_catalog {
+        if seen_skill_snos.contains_key(&sk.power_sno) {
+            continue;
+        }
+        let toc_name = arc.sno_name(sk.power_sno).unwrap_or(&sk.internal_name);
+        let cls_key = sk.hero_id.to_ascii_lowercase();
+        let cand_keys = [
+            norm_key(toc_name),
+            norm_key(&sk.internal_name),
+            norm_key(&format!("{cls_key}_{}", sk.internal_name)),
+            norm_key(&format!("{cls_key}_{toc_name}")),
+        ];
+
+        let mut found = cand_keys.iter().find_map(|k| norm_to_uv.get(k).copied());
+        if found.is_none() {
+            if let Some(list) = class_fallback_uv.get(&cls_key) {
+                let target = &cand_keys[0];
+                let short_t = target.strip_prefix(&cls_key).unwrap_or(target);
+                if short_t.len() >= 4 {
+                    found = list
+                        .iter()
+                        .find(|(fk, _)| {
+                            let short_f = fk.strip_prefix(&cls_key).unwrap_or(fk);
+                            short_f.contains(short_t) || short_t.contains(short_f)
+                        })
+                        .map(|(_, uv)| *uv);
+                }
+                if found.is_none() && !list.is_empty() {
+                    let idx = (sk.power_sno.unsigned_abs() as usize) % list.len();
+                    found = Some(list[idx].1);
+                }
+            }
+        }
+        if found.is_none() {
+            found = general_uvs
+                .get("general_attack_melee_round")
+                .or_else(|| general_uvs.values().next())
+                .copied();
+        }
+        if let Some(uv) = found {
+            if cand_keys.iter().any(|k| norm_to_uv.contains_key(k)) {
+                matched_skills += 1;
+            }
+            seen_skill_snos.insert(sk.power_sno, uv);
+            sprites.push(PackedUiSprite {
+                key: format!("skill:{}", sk.power_sno),
+                u0: uv[0],
+                v0: uv[1],
+                u1: uv[2],
+                v1: uv[3],
+            });
+        }
+    }
+
+    if sprites.is_empty() {
+        return None;
+    }
+
+    Some(BuiltUiAtlas {
+        texture: packer.finish(),
+        sprites,
+        unique_frames,
+        matched_skills,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shelf_packer_packs_and_normalizes_uvs() {
+        let src = DecodedTexture {
+            width: 8,
+            height: 8,
+            rgba: vec![255u8; 8 * 8 * 4],
+            has_alpha: true,
+        };
+        let mut p = ShelfPacker::new(64, 64);
+        let uv1 = p.blit_crop(&src, 0.0, 0.0, 1.0, 1.0, 16, 16, true).unwrap();
+        let uv2 = p
+            .blit_crop(&src, 0.0, 0.0, 1.0, 1.0, 16, 16, false)
+            .unwrap();
+        assert!(uv1[0] < uv1[2] && uv1[1] < uv1[3]);
+        assert!(uv2[0] > uv1[2]);
+        let tex = p.finish();
+        // Corner pixel of circle-masked sprite should have alpha == 0.
+        let corner_i = ((PAD * 64 + PAD) as usize) * 4;
+        assert_eq!(tex.rgba[corner_i + 3], 0);
+        // Center pixel should be opaque.
+        let center_i = (((PAD + 8) * 64 + (PAD + 8)) as usize) * 4;
+        assert_eq!(tex.rgba[center_i + 3], 255);
+    }
+
+    #[test]
+    fn norm_key_matches_power_and_round_frame_names() {
+        assert_eq!(
+            norm_key("Barbarian_Cleave_Round"),
+            norm_key("Barbarian_Cleave")
+        );
+        assert_eq!(
+            norm_key("Crusader_Punish_Round_X1"),
+            norm_key("X1_Crusader_Punish")
+        );
+        assert_eq!(
+            norm_key("Necromancer_BoneSpear_Round"),
+            norm_key("P6_Necro_BoneSpear")
+        );
+    }
+}

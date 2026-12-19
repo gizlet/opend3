@@ -1,5 +1,7 @@
-//! Single-batch 2D HUD renderer over `game-kit-host::font::FontAtlas` (CJK + Latin + solid rects)
-//! plus a single-quad dynamic minimap texture (respecting RK3326's 2D vertex budget).
+//! Multi-batch 2D HUD renderer over `game-kit-host::font::FontAtlas` (CJK + Latin + solid rects),
+//! a packed Console/Switch 2DUI sprite atlas (`ui/atlas`), and a dynamic minimap texture.
+
+use std::f32::consts::{FRAC_PI_2, TAU};
 
 use game_kit_gfx::{
     impl_gfx_pod, slice_as_bytes, upload_font_atlas_dirty, Bindings, BlendState, BufferDesc,
@@ -11,8 +13,22 @@ use game_kit_host::font::{FontAtlas, FontConfig};
 
 use crate::shaders_gen;
 
-const MAX_QUADS: usize = 2048;
+const MAX_QUADS: usize = 4096;
 pub const MINIMAP_SIZE: usize = 48;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HudTexKind {
+    Font,
+    UiAtlas,
+    Minimap,
+}
+
+#[derive(Clone, Copy)]
+struct HudBatch {
+    tex: HudTexKind,
+    start_quad: u32,
+    quad_count: u32,
+}
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -33,12 +49,14 @@ impl_gfx_pod!(HudParams);
 pub struct HudRenderer {
     atlas: FontAtlas,
     font_tex: TextureId,
+    ui_atlas_tex: Option<TextureId>,
     minimap_tex: TextureId,
     sh_hud: ShaderId,
     pipe_hud: PipelineId,
     vbo: BufferId,
     ibo: BufferId,
     verts: Vec<HudVertex>,
+    batches: Vec<HudBatch>,
     quad_count: usize,
     minimap_quad: Option<(f32, f32, f32, f32)>,
 }
@@ -135,15 +153,30 @@ impl HudRenderer {
         Ok(Self {
             atlas,
             font_tex,
+            ui_atlas_tex: None,
             minimap_tex,
             sh_hud,
             pipe_hud,
             vbo,
             ibo,
-            verts: Vec::with_capacity(1024),
+            verts: Vec::with_capacity(2048),
+            batches: Vec::with_capacity(16),
             quad_count: 0,
             minimap_quad: None,
         })
+    }
+
+    /// Bind (or clear) the packed 2DUI sprite atlas texture. Lifetime is owned by `Renderer`.
+    pub fn set_ui_atlas(&mut self, tex: Option<TextureId>) {
+        self.ui_atlas_tex = tex;
+    }
+
+    pub fn ui_atlas_id(&self) -> Option<TextureId> {
+        self.ui_atlas_tex
+    }
+
+    pub fn has_ui_atlas(&self) -> bool {
+        self.ui_atlas_tex.is_some()
     }
 
     pub fn font_name(&self) -> &str {
@@ -153,6 +186,7 @@ impl HudRenderer {
     pub fn begin(&mut self) {
         self.atlas.begin_frame();
         self.verts.clear();
+        self.batches.clear();
         self.quad_count = 0;
         self.minimap_quad = None;
     }
@@ -174,6 +208,22 @@ impl HudRenderer {
         self.minimap_quad = Some((x, y, w, h));
     }
 
+    /// Draw the dynamic minimap quad inline in painter's order (allowing borders/icons on top).
+    pub fn draw_minimap(&mut self, x: f32, y: f32, w: f32, h: f32, alpha: u8) {
+        self.push_quad_tex(
+            HudTexKind::Minimap,
+            x,
+            y,
+            x + w,
+            y + h,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            [255, 255, 255, alpha],
+        );
+    }
+
     pub fn clear_minimap(&mut self) {
         self.minimap_quad = None;
     }
@@ -188,7 +238,153 @@ impl HudRenderer {
 
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) {
         let (wu, wv) = self.atlas.white_uv();
-        self.push_quad(x, y, x + w, y + h, wu, wv, wu, wv, color);
+        self.push_quad_tex(HudTexKind::Font, x, y, x + w, y + h, wu, wv, wu, wv, color);
+    }
+
+    /// Draw a sprite from the packed Console/Switch 2DUI atlas (`ui/atlas`).
+    /// Returns `true` if the UI atlas is bound and the quad was queued.
+    pub fn sprite(&mut self, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], color: [u8; 4]) -> bool {
+        if self.ui_atlas_tex.is_none() {
+            return false;
+        }
+        self.push_quad_tex(
+            HudTexKind::UiAtlas,
+            x,
+            y,
+            x + w,
+            y + h,
+            uv[0],
+            uv[1],
+            uv[2],
+            uv[3],
+            color,
+        );
+        true
+    }
+
+    /// Draw the bottom `fill` fraction (`0.0..=1.0`) of a 2DUI sprite (e.g. swirling resource orb).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sprite_clipped_bottom(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        uv: [f32; 4],
+        fill: f32,
+        color: [u8; 4],
+    ) -> bool {
+        if self.ui_atlas_tex.is_none() {
+            return false;
+        }
+        let f = fill.clamp(0.0, 1.0);
+        if f <= 0.002 {
+            return true;
+        }
+        let y0 = y + h * (1.0 - f);
+        let v0 = uv[1] + (uv[3] - uv[1]) * (1.0 - f);
+        self.push_quad_tex(
+            HudTexKind::UiAtlas,
+            x,
+            y0,
+            x + w,
+            y + h,
+            uv[0],
+            v0,
+            uv[2],
+            uv[3],
+            color,
+        );
+        true
+    }
+
+    /// Smooth filled circle composed of radial triangle-pair quads (2 segments per quad).
+    pub fn circle_disc(&mut self, cx: f32, cy: f32, radius: f32, segments: usize, color: [u8; 4]) {
+        if radius <= 0.25 {
+            return;
+        }
+        let segs = segments.clamp(8, 48);
+        let (wu, wv) = self.atlas.white_uv();
+        let uvs = [[wu, wv]; 4];
+        let mut i = 0usize;
+        while i < segs {
+            let a0 = (i as f32 / segs as f32) * TAU;
+            let a1 = ((i + 1).min(segs) as f32 / segs as f32) * TAU;
+            let a2 = ((i + 2).min(segs) as f32 / segs as f32) * TAU;
+            let p0 = [cx, cy];
+            let p1 = [cx + a0.cos() * radius, cy + a0.sin() * radius];
+            let p2 = [cx + a1.cos() * radius, cy + a1.sin() * radius];
+            let p3 = if i + 1 < segs {
+                [cx + a2.cos() * radius, cy + a2.sin() * radius]
+            } else {
+                p2
+            };
+            self.push_poly_quad(HudTexKind::Font, [p0, p1, p2, p3], uvs, color);
+            i += 2;
+        }
+    }
+
+    /// Smooth circular ring/bezel between `r_in` and `r_out`.
+    pub fn circle_ring(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r_in: f32,
+        r_out: f32,
+        segments: usize,
+        color: [u8; 4],
+    ) {
+        if r_out <= r_in || r_out <= 0.25 {
+            return;
+        }
+        let segs = segments.clamp(8, 48);
+        let (wu, wv) = self.atlas.white_uv();
+        let uvs = [[wu, wv]; 4];
+        for i in 0..segs {
+            let a0 = (i as f32 / segs as f32) * TAU;
+            let a1 = ((i + 1) as f32 / segs as f32) * TAU;
+            let (c0, s0) = (a0.cos(), a0.sin());
+            let (c1, s1) = (a1.cos(), a1.sin());
+            let p0 = [cx + c0 * r_in, cy + s0 * r_in];
+            let p1 = [cx + c0 * r_out, cy + s0 * r_out];
+            let p2 = [cx + c1 * r_out, cy + s1 * r_out];
+            let p3 = [cx + c1 * r_in, cy + s1 * r_in];
+            self.push_poly_quad(HudTexKind::Font, [p0, p1, p2, p3], uvs, color);
+        }
+    }
+
+    /// Clockwise radial cooldown sweep overlay covering the remaining `frac` (`0.0..=1.0`)
+    /// of a circular skill button (unveiling clockwise from 12 o'clock as cooldown completes).
+    pub fn radial_cooldown(&mut self, cx: f32, cy: f32, radius: f32, frac: f32, color: [u8; 4]) {
+        let f = frac.clamp(0.0, 1.0);
+        if f <= 0.005 || radius <= 0.5 {
+            return;
+        }
+        if f >= 0.995 {
+            self.circle_disc(cx, cy, radius, 24, color);
+            return;
+        }
+        let start = -FRAC_PI_2 + (1.0 - f) * TAU;
+        let span = f * TAU;
+        let segs = ((f * 24.0).ceil() as usize).clamp(2, 24);
+        let (wu, wv) = self.atlas.white_uv();
+        let uvs = [[wu, wv]; 4];
+        let mut i = 0usize;
+        while i < segs {
+            let a0 = start + (i as f32 / segs as f32) * span;
+            let a1 = start + ((i + 1).min(segs) as f32 / segs as f32) * span;
+            let a2 = start + ((i + 2).min(segs) as f32 / segs as f32) * span;
+            let p0 = [cx, cy];
+            let p1 = [cx + a0.cos() * radius, cy + a0.sin() * radius];
+            let p2 = [cx + a1.cos() * radius, cy + a1.sin() * radius];
+            let p3 = if i + 1 < segs {
+                [cx + a2.cos() * radius, cy + a2.sin() * radius]
+            } else {
+                p2
+            };
+            self.push_poly_quad(HudTexKind::Font, [p0, p1, p2, p3], uvs, color);
+            i += 2;
+        }
     }
 
     pub fn rect_outline(&mut self, x: f32, y: f32, w: f32, h: f32, t: f32, color: [u8; 4]) {
@@ -277,13 +473,14 @@ impl HudRenderer {
                 pending.push((x0, y0, x1, y1, u0, v0, u1, v1));
             });
         for (x0, y0, x1, y1, u0, v0, u1, v1) in pending {
-            self.push_quad(x0, y0, x1, y1, u0, v0, u1, v1, color);
+            self.push_quad_tex(HudTexKind::Font, x0, y0, x1, y1, u0, v0, u1, v1, color);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn push_quad(
+    fn push_quad_tex(
         &mut self,
+        tex: HudTexKind,
         x0: f32,
         y0: f32,
         x1: f32,
@@ -294,36 +491,69 @@ impl HudRenderer {
         v1: f32,
         color: [u8; 4],
     ) {
+        self.push_poly_quad(
+            tex,
+            [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+            [[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
+            color,
+        );
+    }
+
+    fn push_poly_quad(
+        &mut self,
+        tex: HudTexKind,
+        p: [[f32; 2]; 4],
+        uv: [[f32; 2]; 4],
+        color: [u8; 4],
+    ) {
         if self.quad_count + 1 >= MAX_QUADS {
             return;
         }
+        let start = self.quad_count as u32;
         self.verts.extend_from_slice(&[
             HudVertex {
-                pos: [x0, y0],
-                uv: [u0, v0],
+                pos: p[0],
+                uv: uv[0],
                 color,
             },
             HudVertex {
-                pos: [x1, y0],
-                uv: [u1, v0],
+                pos: p[1],
+                uv: uv[1],
                 color,
             },
             HudVertex {
-                pos: [x1, y1],
-                uv: [u1, v1],
+                pos: p[2],
+                uv: uv[2],
                 color,
             },
             HudVertex {
-                pos: [x0, y1],
-                uv: [u0, v1],
+                pos: p[3],
+                uv: uv[3],
                 color,
             },
         ]);
+        if let Some(last) = self.batches.last_mut() {
+            if last.tex == tex && last.start_quad + last.quad_count == start {
+                last.quad_count += 1;
+            } else {
+                self.batches.push(HudBatch {
+                    tex,
+                    start_quad: start,
+                    quad_count: 1,
+                });
+            }
+        } else {
+            self.batches.push(HudBatch {
+                tex,
+                start_quad: start,
+                quad_count: 1,
+            });
+        }
         self.quad_count += 1;
     }
 
     /// Upload dirty font atlas rows & HUD vertex buffer before starting the compose render pass.
-    pub fn upload(&mut self, gpu: &mut GfxDevice) -> (u32, Option<u32>) {
+    pub fn upload(&mut self, gpu: &mut GfxDevice) -> Option<u32> {
         upload_font_atlas_dirty(gpu, &mut self.atlas, self.font_tex);
         let main_quads = self.quad_count as u32;
         let mm_first = if let Some((x, y, w, h)) = self.minimap_quad {
@@ -357,19 +587,12 @@ impl HudRenderer {
         if !self.verts.is_empty() {
             gpu.update_buffer(self.vbo, slice_as_bytes(&self.verts));
         }
-        (main_quads, mm_first)
+        mm_first
     }
 
     /// Draw the uploaded HUD inside an active pass.
-    pub fn draw(
-        &self,
-        pass: &mut Pass<'_>,
-        screen_w: u32,
-        screen_h: u32,
-        main_quads: u32,
-        mm_first: Option<u32>,
-    ) {
-        if main_quads == 0 && mm_first.is_none() {
+    pub fn draw(&self, pass: &mut Pass<'_>, screen_w: u32, screen_h: u32, mm_first: Option<u32>) {
+        if self.batches.is_empty() && mm_first.is_none() {
             return;
         }
         let params = HudParams {
@@ -382,14 +605,19 @@ impl HudRenderer {
         };
         pass.set_pipeline(self.pipe_hud);
         pass.set_uniform(0, &params);
-        if main_quads > 0 {
+        for b in &self.batches {
+            let tex = match b.tex {
+                HudTexKind::Font => self.font_tex,
+                HudTexKind::UiAtlas => self.ui_atlas_tex.unwrap_or(self.font_tex),
+                HudTexKind::Minimap => self.minimap_tex,
+            };
             pass.set_bindings(&Bindings {
                 vertex_buffers: &[self.vbo],
                 vertex_offsets: &[],
                 index_buffer: Some((self.ibo, IndexType::U16, 0)),
-                textures: &[self.font_tex],
+                textures: &[tex],
             });
-            pass.draw_indexed(0, main_quads * 6, 1);
+            pass.draw_indexed(b.start_quad * 6, b.quad_count * 6, 1);
         }
         if let Some(first) = mm_first {
             pass.set_bindings(&Bindings {

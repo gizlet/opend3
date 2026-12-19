@@ -1,6 +1,8 @@
 //! Diablo-style modal overlays (Inventory & Stats, Blacksmith, Merchant) and
 //! world-projected ground drop labels, Town NPC badges, and toast notifications.
 
+use std::collections::HashMap;
+
 use opend3_pack::{npc_role, PackedGizmo, PackedPortal, PackedTownNpc, PackedWorldNode};
 use opend3_render::hud::HudRenderer;
 use opend3_render::math::{project_to_screen, Mat4};
@@ -10,7 +12,7 @@ use opend3_sim::items::{
     BACKPACK_CAPACITY, EQUIP_SLOT_COUNT,
 };
 use opend3_sim::quest::{LoreEntry, QuestLog};
-use opend3_sim::skills::{rune_modifier, HeroClass, PassiveSpec};
+use opend3_sim::skills::{rune_modifier, HeroClass, PassiveSpec, ACTIVE_SKILL_SLOTS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiPanel {
@@ -106,7 +108,8 @@ impl UiState {
 
     pub fn move_cursor(&mut self, dx: i32, dy: i32, world: &CombatWorld) {
         if self.panel == UiPanel::Skills && self.tab == 0 && dx != 0 {
-            self.skill_slot = ((self.skill_slot as i32) + dx).rem_euclid(4) as usize;
+            self.skill_slot =
+                ((self.skill_slot as i32) + dx).rem_euclid(ACTIVE_SKILL_SLOTS as i32) as usize;
             if dy == 0 {
                 return;
             }
@@ -566,68 +569,101 @@ pub fn draw_world_overlays(
         }
     }
 
-    // Compact toast stack on mid-left above bottom bar (and above dialogue box when open)
+    // Compact toast stack on left above bottom-left Switch orb, buff row & not-ready notice
     let mut ty = if qlog.dialogue.is_empty() {
-        sh - 102.0 * scale
+        sh - 138.0 * scale
     } else {
         sh - 224.0 * scale
     };
-    let sc = scale * 0.72;
+    let sc = scale * 0.70;
     for toast in world.toasts.iter().rev() {
         let fade = (1.0 - (toast.age / toast.max_age - 0.7).max(0.0) / 0.3).clamp(0.0, 1.0);
         let tw = hud.measure_text(&toast.text, sc);
         let th = hud.text_height(sc);
-        let x = 12.0 * scale;
-        let a = (fade * 220.0) as u8;
+        let x = 14.0 * scale;
+        let a = (fade * 190.0) as u8;
         let mut c = rgba_u8(toast.color);
         c[3] = (fade * 255.0) as u8;
-        hud.rect(x, ty - th - 4.0, tw + 10.0, th + 6.0, [12, 10, 9, a]);
+        hud.rect(x, ty - th - 4.0, tw + 10.0, th + 6.0, [10, 8, 9, a]);
         hud.text(x + 5.0, ty - th - 1.0, sc, &toast.text, c);
-        ty -= th + 9.0;
+        ty -= th + 8.0;
     }
 
-    // Compact right-side Quest Tracker beneath the minimap
+    // Borderless Switch/Console-style Quest Tracker on mid-left (with purple progress bar)
     if !hide_labels {
         if let Some(ref q) = qlog.active {
             if let Some(step) = q.current_step() {
-                let pad = (9.0 * scale).round();
-                let mm_px = (90.0 * scale).round();
-                let lh = hud.text_height(scale);
-                let title_h = lh * 1.2 + pad * 0.65;
-                let qx_w = (152.0 * scale).min(sw * 0.28);
-                let qx = sw - pad - qx_w;
-                let qy = pad + title_h + mm_px + pad * 1.2;
+                let qx = 14.0 * scale;
+                let qy = (sh * 0.20).clamp(52.0 * scale, 132.0 * scale);
+                let qx_w = (158.0 * scale).min(sw * 0.28);
                 let qsc = scale * 0.68;
-                let header = format!("◆ {} ({}/{})", q.title, q.step_idx + 1, q.steps.len());
                 let body = step.progress_label();
-                let hint = format!("提示: {}", step.hint_area);
-                let bh = 56.0 * scale;
-                hud.rect(qx, qy, qx_w, bh, [12, 13, 18, 178]);
-                hud.rect_outline(qx, qy, qx_w, bh, 1.0, [215, 178, 78, 215]);
-                hud.text(qx + 6.0, qy + 4.0, qsc * 1.02, &header, [255, 224, 96, 255]);
+                let hint = format!("位置：{}", step.hint_area);
+                let frac =
+                    ((q.step_idx as f32 + 0.35) / q.steps.len().max(1) as f32).clamp(0.08, 1.0);
+                // Soft borderless gradient scrim (keeps 3D scene open like Switch HUD)
+                hud.rect(qx - 6.0, qy - 4.0, qx_w + 10.0, 74.0 * scale, [6, 5, 8, 94]);
+                hud.rect(qx - 6.0, qy - 4.0, 2.0, 74.0 * scale, [215, 174, 78, 185]);
+                // Gold quest title with dark drop-shadow
+                hud.text(qx + 1.0, qy + 1.0, qsc * 1.08, &q.title, [8, 6, 8, 225]);
+                hud.text(qx, qy, qsc * 1.08, &q.title, [242, 208, 112, 252]);
+                // Objective text
                 draw_wrapped_text(
                     hud,
-                    qx + 6.0,
-                    qy + 19.0 * scale,
-                    qx_w - 12.0,
+                    qx,
+                    qy + 16.0 * scale,
+                    qx_w,
                     qsc * 0.94,
                     &body,
-                    [242, 238, 226, 255],
+                    [240, 236, 224, 245],
+                );
+                // Sleek purple/lilac progress bar (matching Switch Rift/Quest gauge)
+                let bar_y = qy + 47.0 * scale;
+                let bar_w = (qx_w - 34.0 * scale).max(64.0);
+                let bar_h = (8.0 * scale).round().max(6.0);
+                hud.rect(qx, bar_y, bar_w, bar_h, [20, 14, 28, 210]);
+                hud.rect_outline(qx, bar_y, bar_w, bar_h, 1.0, [132, 114, 152, 210]);
+                let fill_w = (bar_w - 2.0) * frac;
+                if fill_w > 1.0 {
+                    hud.rect(
+                        qx + 1.0,
+                        bar_y + 1.0,
+                        fill_w,
+                        bar_h - 2.0,
+                        [156, 44, 222, 245],
+                    );
+                    hud.rect(
+                        qx + 1.0,
+                        bar_y + 1.0,
+                        fill_w,
+                        (bar_h - 2.0) * 0.42,
+                        [212, 114, 255, 220],
+                    );
+                }
+                let pct = format!("{:.0}%", frac * 100.0);
+                hud.text(
+                    qx + bar_w + 5.0 * scale,
+                    bar_y - 2.0 * scale,
+                    qsc * 0.88,
+                    &pct,
+                    [232, 226, 212, 240],
                 );
                 hud.text(
-                    qx + 6.0,
-                    qy + bh - 13.0 * scale,
-                    qsc * 0.80,
+                    qx,
+                    bar_y + bar_h + 3.0 * scale,
+                    qsc * 0.78,
                     &hint,
-                    [156, 206, 240, 225],
+                    [168, 206, 232, 220],
                 );
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_modal_panel(
     hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
     ui: &UiState,
     world: &CombatWorld,
     qlog: &QuestLog,
@@ -639,7 +675,7 @@ pub fn draw_modal_panel(
         return;
     }
     if ui.panel == UiPanel::Title {
-        draw_title_overlay(hud, ui, world, sw, sh, scale);
+        draw_title_overlay(hud, ui_sprites, ui, world, sw, sh, scale);
         return;
     }
     if ui.panel == UiPanel::WorldMap {
@@ -807,6 +843,7 @@ pub fn draw_modal_panel(
         (UiPanel::Inventory, 0) | (UiPanel::Blacksmith, 0) | (UiPanel::Merchant, 1) => {
             draw_bag_grid(
                 hud,
+                ui_sprites,
                 left_x,
                 content_y,
                 left_w,
@@ -818,16 +855,28 @@ pub fn draw_modal_panel(
             world.hero.inventory.bag.get(ui.cursor)
         }
         (UiPanel::Inventory, 1) => {
-            draw_equipped_list(hud, left_x, content_y, left_w, world, ui.cursor, sc);
+            draw_equipped_list(
+                hud, ui_sprites, left_x, content_y, left_w, world, ui.cursor, sc,
+            );
             EquipSlot::from_u8(ui.cursor as u8).and_then(|s| world.hero.inventory.equipped_at(s))
         }
         (UiPanel::Blacksmith, 1) => {
-            draw_recipe_list(hud, left_x, content_y, left_w, &ui.recipes, ui.cursor, sc);
+            draw_recipe_list(
+                hud,
+                ui_sprites,
+                left_x,
+                content_y,
+                left_w,
+                &ui.recipes,
+                ui.cursor,
+                sc,
+            );
             None
         }
         (UiPanel::Merchant, 0) => {
             draw_vendor_list(
                 hud,
+                ui_sprites,
                 left_x,
                 content_y,
                 left_w,
@@ -840,6 +889,7 @@ pub fn draw_modal_panel(
         (UiPanel::Skills, 0) => {
             draw_skill_list(
                 hud,
+                ui_sprites,
                 left_x,
                 content_y,
                 left_w,
@@ -854,6 +904,7 @@ pub fn draw_modal_panel(
         (UiPanel::Skills, 1) => {
             draw_passive_list(
                 hud,
+                ui_sprites,
                 left_x,
                 content_y,
                 left_w,
@@ -868,6 +919,7 @@ pub fn draw_modal_panel(
         (UiPanel::Skills, 2) => {
             draw_class_list(
                 hud,
+                ui_sprites,
                 left_x,
                 content_y,
                 left_w,
@@ -1028,33 +1080,42 @@ pub fn draw_modal_panel(
             .get(ui.cursor)
             .or_else(|| world.hero.skills.get(ui.skill_slot));
         if let Some(sk) = sk_opt {
-            let active_rune = world.hero.skill_runes[ui.skill_slot.min(3)];
+            let active_rune = world.hero.skill_runes[ui.skill_slot.min(ACTIVE_SKILL_SLOTS - 1)];
             let (rcol, _, _, _, rel) = rune_modifier(active_rune, sk.color);
-            hud.text(
-                right_x + 8.0 * scale,
-                iy,
-                sc * 0.94,
-                &truncate_chars(&sk.name, 14),
+            let icon_r = 16.0 * scale;
+            let has_ic = draw_round_skill_icon(
+                hud,
+                ui_sprites,
+                sk.power_sno,
+                right_x + 10.0 * scale + icon_r,
+                iy + icon_r,
+                icon_r,
                 rgba_u8(rcol),
             );
-            iy += 16.0 * scale;
+            let tx = if has_ic {
+                right_x + 16.0 * scale + icon_r * 2.0
+            } else {
+                right_x + 8.0 * scale
+            };
+            hud.text(
+                tx,
+                iy + 2.0 * scale,
+                sc * 0.94,
+                &truncate_chars(&sk.name, 11),
+                rgba_u8(rcol),
+            );
+            hud.text(
+                tx,
+                iy + 17.0 * scale,
+                sc * 0.72,
+                &format!("{} · Lv.{}", sk.effect.kind_label_zh(), sk.unlock_level),
+                [180, 174, 158, 255],
+            );
+            iy += if has_ic { 36.0 * scale } else { 30.0 * scale };
             let live_mult =
                 world
                     .hero
                     .skill_damage_mult(sk, active_rune, sk.effect.base_dmg_mult());
-            hud.text(
-                right_x + 8.0 * scale,
-                iy,
-                sc * 0.74,
-                &format!(
-                    "{} · Lv.{} · Power #{}",
-                    sk.effect.kind_label_zh(),
-                    sk.unlock_level,
-                    sk.power_sno
-                ),
-                [180, 174, 158, 255],
-            );
-            iy += 13.0 * scale;
             let cost_str = if sk.resource_per_sec > 0.0 {
                 format!("耗{:.0}/s", sk.resource_per_sec)
             } else if sk.resource_delta < 0.0 {
@@ -1188,27 +1249,36 @@ pub fn draw_modal_panel(
     } else if ui.panel == UiPanel::Skills && ui.tab == 2 {
         let cls = HeroClass::from_index(ui.cursor);
         let (pname, pdesc) = cls.passive_zh();
+        let pr = 18.0 * scale;
+        let has_p = draw_class_portrait(
+            hud,
+            ui_sprites,
+            cls,
+            right_x + 10.0 * scale + pr,
+            iy + pr,
+            pr,
+            rgba_u8(cls.accent_rgba()),
+        );
+        let tx = if has_p {
+            right_x + 16.0 * scale + pr * 2.0
+        } else {
+            right_x + 8.0 * scale
+        };
         hud.text(
-            right_x + 8.0 * scale,
-            iy,
+            tx,
+            iy + 4.0 * scale,
             sc * 0.98,
             cls.name_zh(),
             rgba_u8(cls.accent_rgba()),
         );
-        iy += 17.0 * scale;
         hud.text(
-            right_x + 8.0 * scale,
-            iy,
-            sc * 0.82,
-            &format!(
-                "主属性: {} · 资源: {} ({:.0})",
-                cls.primary_attr_zh(),
-                cls.resource_name_zh(),
-                cls.resource_max()
-            ),
+            tx,
+            iy + 20.0 * scale,
+            sc * 0.76,
+            &format!("{} · {}", cls.primary_attr_zh(), cls.resource_name_zh()),
             [226, 214, 186, 255],
         );
-        iy += 16.0 * scale;
+        iy += if has_p { 42.0 * scale } else { 35.0 * scale };
         hud.text(
             right_x + 8.0 * scale,
             iy,
@@ -1363,6 +1433,7 @@ fn draw_tab(
 #[allow(clippy::too_many_arguments)]
 fn draw_bag_grid(
     hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
     x: f32,
     y: f32,
     w: f32,
@@ -1393,12 +1464,23 @@ fn draw_bag_grid(
                 if sel { 2.2 } else { 1.2 },
                 if sel { [255, 244, 180, 255] } else { col },
             );
-            let short = truncate_chars(&it.name, 5);
-            hud.text(cx + 4.0, cy + 4.0, sc * 0.78, &short, col);
+            let ic_sz = (ch - 6.0).clamp(14.0, 24.0);
+            let has_ic = draw_slot_icon(
+                hud,
+                ui_sprites,
+                it.slot,
+                cx + 3.0,
+                cy + (ch - ic_sz) * 0.5,
+                ic_sz,
+                col,
+            );
+            let tx = if has_ic { cx + ic_sz + 5.0 } else { cx + 4.0 };
+            let short = truncate_chars(&it.name, if has_ic { 4 } else { 5 });
+            hud.text(tx, cy + 3.0, sc * 0.74, &short, col);
             hud.text(
-                cx + 4.0,
+                tx,
                 cy + ch - 13.0 * (sc / 0.72),
-                sc * 0.66,
+                sc * 0.62,
                 it.slot.label_zh(),
                 [182, 174, 160, 255],
             );
@@ -1409,8 +1491,10 @@ fn draw_bag_grid(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_equipped_list(
     hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
     x: f32,
     y: f32,
     w: f32,
@@ -1418,7 +1502,8 @@ fn draw_equipped_list(
     cursor: usize,
     sc: f32,
 ) {
-    let rh = 22.0 * (sc / 0.72);
+    let unit = sc / 0.72;
+    let rh = 22.0 * unit;
     for (i, slot) in EquipSlot::ALL.iter().enumerate() {
         let ry = y + i as f32 * (rh + 2.0);
         let sel = i == cursor;
@@ -1445,22 +1530,29 @@ fn draw_equipped_list(
                 [70, 56, 36, 190]
             },
         );
+        let ic_sz = (rh - 4.0).max(14.0);
+        let eq = world.hero.inventory.equipped_at(*slot);
+        let ic_tint = eq
+            .map(|it| rgba_u8(it.rarity.color_rgba()))
+            .unwrap_or([132, 124, 112, 210]);
+        let has_ic = draw_slot_icon(hud, ui_sprites, *slot, x + 4.0, ry + 2.0, ic_sz, ic_tint);
+        let lx = if has_ic { x + ic_sz + 8.0 } else { x + 6.0 };
         hud.text(
-            x + 6.0,
+            lx,
             ry + 4.0,
-            sc * 0.8,
+            sc * 0.78,
             slot.label_zh(),
             [196, 182, 154, 255],
         );
-        if let Some(it) = world.hero.inventory.equipped_at(*slot) {
+        if let Some(it) = eq {
             let col = rgba_u8(it.rarity.color_rgba());
-            let name = truncate_chars(&it.display_name(), 12);
-            hud.text(x + 56.0 * (sc / 0.72), ry + 4.0, sc * 0.8, &name, col);
+            let name = truncate_chars(&it.display_name(), 11);
+            hud.text(lx + 46.0 * unit, ry + 4.0, sc * 0.78, &name, col);
         } else {
             hud.text(
-                x + 56.0 * (sc / 0.72),
+                lx + 46.0 * unit,
                 ry + 4.0,
-                sc * 0.78,
+                sc * 0.76,
                 "— 空 —",
                 [110, 104, 96, 255],
             );
@@ -1468,8 +1560,10 @@ fn draw_equipped_list(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_recipe_list(
     hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
     x: f32,
     y: f32,
     w: f32,
@@ -1501,12 +1595,22 @@ fn draw_recipe_list(
             if sel { 1.8 } else { 1.0 },
             if sel { [255, 236, 158, 255] } else { col },
         );
-        hud.text(x + 8.0, ry + 6.0, sc * 0.84, &r.name, col);
+        let ic_sz = (rh - 6.0).max(16.0);
+        let has_ic = draw_slot_icon(hud, ui_sprites, r.slot, x + 5.0, ry + 3.0, ic_sz, col);
+        hud.text(
+            if has_ic { x + ic_sz + 10.0 } else { x + 8.0 },
+            ry + 6.0,
+            sc * 0.84,
+            &r.name,
+            col,
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_vendor_list(
     hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
     x: f32,
     y: f32,
     w: f32,
@@ -1538,11 +1642,13 @@ fn draw_vendor_list(
             if sel { 1.8 } else { 1.0 },
             if sel { [255, 236, 158, 255] } else { col },
         );
+        let ic_sz = (rh - 6.0).max(16.0);
+        let has_ic = draw_slot_icon(hud, ui_sprites, it.slot, x + 5.0, ry + 3.0, ic_sz, col);
         hud.text(
-            x + 8.0,
+            if has_ic { x + ic_sz + 9.0 } else { x + 8.0 },
             ry + 5.0,
-            sc * 0.8,
-            &truncate_chars(&it.display_name(), 11),
+            sc * 0.78,
+            &truncate_chars(&it.display_name(), 10),
             col,
         );
         let price = format!("{}G", it.buy_value());
@@ -1559,6 +1665,7 @@ fn draw_vendor_list(
 
 fn draw_title_overlay(
     hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
     ui: &UiState,
     world: &CombatWorld,
     sw: f32,
@@ -1586,7 +1693,7 @@ fn draw_title_overlay(
         title,
         [248, 206, 112, 255],
     );
-    let sub = "纯 Rust 净室等距 ARPG 引擎 · 第一幕 8 区域 · 7 职业 · 随机地城与首领战";
+    let sub = "纯 Rust 净室等距 ARPG 引擎 · 第一幕 8 区域 · 7 职业 · Switch 掌机 UI";
     let sw_t = hud.measure_text(sub, scale * 0.68);
     hud.text(
         (sw - sw_t) * 0.5,
@@ -1596,15 +1703,16 @@ fn draw_title_overlay(
         [202, 192, 168, 230],
     );
 
-    // Left panel: 7-class selector
+    // Left panel: 7-class selector with real Blizzard portraits
     let lx = 18.0 * scale;
     let ly = 72.0 * scale;
-    let lw = (182.0 * scale).min(sw * 0.31);
-    let lh = 248.0 * scale;
+    let lw = (194.0 * scale).min(sw * 0.32);
+    let lh = 258.0 * scale;
     hud.panel(lx, ly, lw, lh, "选择英雄职业", scale * 0.92);
     let sc = scale * 0.72;
     draw_class_list(
         hud,
+        ui_sprites,
         lx + 8.0 * scale,
         ly + 30.0 * scale,
         lw - 16.0 * scale,
@@ -1613,72 +1721,108 @@ fn draw_title_overlay(
         sc,
     );
 
-    // Right panel: selected class details + skills preview
+    // Right panel: selected class portrait + details + 6-skill preview with real round icons
     let cls = HeroClass::from_index(ui.cursor);
-    let rw = (196.0 * scale).min(sw * 0.32);
+    let rw = (206.0 * scale).min(sw * 0.34);
     let rx = sw - rw - 18.0 * scale;
     let ry = ly;
     hud.panel(rx, ry, rw, lh, cls.name_zh(), scale * 0.92);
-    let mut iy = ry + 34.0 * scale;
+    let mut iy = ry + 32.0 * scale;
     let ac = rgba_u8(cls.accent_rgba());
-    hud.text(
-        rx + 10.0 * scale,
-        iy,
-        sc * 0.88,
-        &format!(
-            "主属性: {} · 资源: {}",
-            cls.primary_attr_zh(),
-            cls.resource_name_zh()
-        ),
+    let pr = 18.0 * scale;
+    let has_p = draw_class_portrait(
+        hud,
+        ui_sprites,
+        cls,
+        rx + 12.0 * scale + pr,
+        iy + pr,
+        pr,
         ac,
     );
-    iy += 18.0 * scale;
+    let tx = if has_p {
+        rx + 18.0 * scale + pr * 2.0
+    } else {
+        rx + 10.0 * scale
+    };
+    hud.text(
+        tx,
+        iy + 2.0 * scale,
+        sc * 0.84,
+        &format!("主属性: {}", cls.primary_attr_zh()),
+        ac,
+    );
+    hud.text(
+        tx,
+        iy + 17.0 * scale,
+        sc * 0.80,
+        &format!("资源: {}", cls.resource_name_zh()),
+        [224, 214, 186, 255],
+    );
+    iy += if has_p { 41.0 * scale } else { 34.0 * scale };
     let (pname, pdesc) = cls.passive_zh();
     hud.text(
         rx + 10.0 * scale,
         iy,
-        sc * 0.84,
+        sc * 0.80,
         &format!("被动 · {pname}"),
         [142, 224, 168, 255],
     );
-    iy += 15.0 * scale;
+    iy += 14.0 * scale;
     draw_wrapped_text(
         hud,
         rx + 10.0 * scale,
         iy,
         rw - 20.0 * scale,
-        sc * 0.76,
+        sc * 0.72,
         pdesc,
         [212, 206, 192, 255],
     );
-    iy += 42.0 * scale;
+    iy += 32.0 * scale;
     hud.text(
         rx + 10.0 * scale,
         iy,
-        sc * 0.84,
-        "招牌技能:",
+        sc * 0.80,
+        "技能配置 (6键):",
         [242, 210, 118, 255],
     );
-    iy += 16.0 * scale;
+    iy += 15.0 * scale;
     for sk in &world.hero.skills {
-        hud.text(
-            rx + 12.0 * scale,
-            iy,
-            sc * 0.78,
-            &format!("◆ {} ({})", sk.name, sk.effect.kind_label_zh()),
+        let ir = 7.5 * scale;
+        let drew = draw_round_skill_icon(
+            hud,
+            ui_sprites,
+            sk.power_sno,
+            rx + 12.0 * scale + ir,
+            iy + ir - 1.0,
+            ir,
             rgba_u8(sk.color),
         );
-        iy += 16.0 * scale;
-    }
-
-    if ui.has_save {
-        iy += 10.0 * scale;
         hud.text(
-            rx + 10.0 * scale,
+            if drew {
+                rx + 16.0 * scale + ir * 2.0
+            } else {
+                rx + 12.0 * scale
+            },
             iy,
             sc * 0.74,
             &format!(
-                "当前存档: Lv.{} · {}G · 击杀 {}",
+                "{} ({})",
+                truncate_chars(&sk.name, 7),
+                sk.effect.kind_label_zh()
+            ),
+            rgba_u8(sk.color),
+        );
+        iy += 16.5 * scale;
+    }
+
+    if ui.has_save {
+        iy += 4.0 * scale;
+        hud.text(
+            rx + 10.0 * scale,
+            iy,
+            sc * 0.70,
+            &format!(
+                "存档: Lv.{} · {}G · 击杀 {}",
                 world.hero.level, world.hero.inventory.gold, world.hero.kills
             ),
             [184, 212, 168, 235],
@@ -2051,6 +2195,7 @@ fn draw_lore_list(
 #[allow(clippy::too_many_arguments)]
 fn draw_skill_list(
     hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
     x: f32,
     y: f32,
     w: f32,
@@ -2060,13 +2205,13 @@ fn draw_skill_list(
     active_slot: usize,
     sc: f32,
 ) {
-    let binds = ["A", "X", "B", "R1"];
+    let binds = ["A", "X", "B", "R1", "L2", "R2"];
     const RUNE_CH: [&str; 6] = ["", "·A", "·B", "·C", "·D", "·E"];
     let unit = sc / 0.72;
-    let slot_h = 30.0 * unit;
-    let gap = 4.0 * unit;
-    let slot_w = (w - gap * 3.0) / 4.0;
-    for i in 0..4 {
+    let slot_h = 49.0 * unit;
+    let gap = 3.0 * unit;
+    let slot_w = (w - gap * (ACTIVE_SKILL_SLOTS as f32 - 1.0)) / ACTIVE_SKILL_SLOTS as f32;
+    for i in 0..ACTIVE_SKILL_SLOTS {
         let sx = x + i as f32 * (slot_w + gap);
         let sk = &world.hero.skills[i];
         let rune = world.hero.skill_runes[i].min(5) as usize;
@@ -2091,22 +2236,38 @@ fn draw_skill_list(
             if sel { 2.0 } else { 1.0 },
             if sel { [255, 232, 138, 255] } else { col },
         );
+        let ir = (slot_w * 0.26).min(9.5 * unit);
+        let icx = sx + slot_w * 0.5;
+        let icy = y + ir + 3.0 * unit;
+        let drew = draw_round_skill_icon(
+            hud,
+            ui_sprites,
+            sk.power_sno,
+            icx,
+            icy,
+            ir,
+            if sel { [255, 232, 138, 255] } else { col },
+        );
+        let hdr = format!("{}{}", binds[i], RUNE_CH[rune]);
+        let hw = hud.measure_text(&hdr, sc * 0.52);
         hud.text(
-            sx + 3.0,
-            y + 3.0,
-            sc * 0.62,
-            &format!("槽{}[{}]{}", i + 1, binds[i], RUNE_CH[rune]),
+            sx + (slot_w - hw) * 0.5,
+            if drew { icy + ir + 2.0 * unit } else { y + 4.0 },
+            sc * 0.52,
+            &hdr,
             if sel {
                 [255, 236, 152, 255]
             } else {
-                [188, 180, 162, 255]
+                [196, 188, 170, 255]
             },
         );
+        let sn = truncate_chars(&sk.short_name, 3);
+        let snw = hud.measure_text(&sn, sc * 0.54);
         hud.text(
-            sx + 3.0,
-            y + 15.0 * unit,
-            sc * 0.66,
-            &truncate_chars(&sk.short_name, 4),
+            sx + (slot_w - snw) * 0.5,
+            y + slot_h - 11.0 * unit,
+            sc * 0.54,
+            &sn,
             col,
         );
     }
@@ -2158,30 +2319,41 @@ fn draw_skill_list(
                 [58, 48, 36, 180]
             },
         );
+        let ir = (rh * 0.40).max(7.0);
+        let drew = draw_round_skill_icon(
+            hud,
+            ui_sprites,
+            sk.power_sno,
+            x + 5.0 + ir,
+            ry + rh * 0.5,
+            ir,
+            col,
+        );
+        let nx = if drew { x + 10.0 + ir * 2.0 } else { x + 5.0 };
         hud.text(
-            x + 5.0,
+            nx,
             ry + 4.0 * unit,
-            sc * 0.64,
+            sc * 0.62,
             &format!("L{:>2}", sk.unlock_level),
             [162, 156, 142, 235],
         );
         hud.text(
-            x + 29.0 * unit,
+            nx + 24.0 * unit,
             ry + 3.5 * unit,
-            sc * 0.74,
-            &truncate_chars(&sk.name, 9),
+            sc * 0.72,
+            &truncate_chars(&sk.name, 8),
             col,
         );
         let tag = if let Some(si) = eq_slot {
-            format!("[槽{}]", si + 1)
+            format!("[{}]", binds[si])
         } else {
             sk.effect.kind_label_zh().chars().take(2).collect()
         };
-        let tw = hud.measure_text(&tag, sc * 0.64);
+        let tw = hud.measure_text(&tag, sc * 0.62);
         hud.text(
             x + w - tw - 5.0,
             ry + 4.0 * unit,
-            sc * 0.64,
+            sc * 0.62,
             &tag,
             if eq_slot.is_some() {
                 [248, 218, 118, 255]
@@ -2206,6 +2378,7 @@ fn draw_skill_list(
 #[allow(clippy::too_many_arguments)]
 fn draw_passive_list(
     hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
     x: f32,
     y: f32,
     w: f32,
@@ -2255,18 +2428,33 @@ fn draw_passive_list(
                 [58, 48, 36, 180]
             },
         );
+        let ir = (rh * 0.40).max(7.0);
+        let drew = draw_round_skill_icon(
+            hud,
+            ui_sprites,
+            p.power_sno,
+            x + 5.0 + ir,
+            ry + rh * 0.5,
+            ir,
+            if on {
+                [142, 234, 168, 255]
+            } else {
+                [124, 114, 96, 220]
+            },
+        );
+        let nx = if drew { x + 10.0 + ir * 2.0 } else { x + 6.0 };
         hud.text(
-            x + 6.0,
+            nx,
             ry + 4.5 * unit,
-            sc * 0.66,
+            sc * 0.64,
             &format!("L{:>2}", p.unlock_level),
             [162, 156, 142, 235],
         );
         hud.text(
-            x + 30.0 * unit,
+            nx + 24.0 * unit,
             ry + 4.0 * unit,
-            sc * 0.76,
-            &truncate_chars(&p.name, 10),
+            sc * 0.74,
+            &truncate_chars(&p.name, 9),
             if on {
                 [152, 232, 176, 255]
             } else {
@@ -2275,11 +2463,11 @@ fn draw_passive_list(
         );
         if on {
             let tag = "[已启]";
-            let tw = hud.measure_text(tag, sc * 0.66);
+            let tw = hud.measure_text(tag, sc * 0.64);
             hud.text(
                 x + w - tw - 6.0,
                 ry + 4.5 * unit,
-                sc * 0.66,
+                sc * 0.64,
                 tag,
                 [142, 234, 168, 255],
             );
@@ -2287,8 +2475,10 @@ fn draw_passive_list(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_class_list(
     hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
     x: f32,
     y: f32,
     w: f32,
@@ -2297,7 +2487,7 @@ fn draw_class_list(
     sc: f32,
 ) {
     let unit = sc / 0.72;
-    let rh = 26.0 * unit;
+    let rh = 27.0 * unit;
     for (i, &cls) in HeroClass::ALL.iter().enumerate() {
         let ry = y + i as f32 * (rh + 4.0);
         let sel = i == cursor;
@@ -2322,22 +2512,109 @@ fn draw_class_list(
             if sel { 1.8 } else { 1.0 },
             if sel { [255, 236, 158, 255] } else { col },
         );
+        let pr = (rh * 0.42).max(9.0);
+        let has_p = draw_class_portrait(hud, ui_sprites, cls, x + 5.0 + pr, ry + rh * 0.5, pr, col);
+        let lx = if has_p { x + 10.0 + pr * 2.0 } else { x + 8.0 };
         let label = if is_cur {
             format!("● {} ({})", cls.name_zh(), cls.resource_name_zh())
         } else {
-            format!("  {} ({})", cls.name_zh(), cls.resource_name_zh())
+            format!("{} ({})", cls.name_zh(), cls.resource_name_zh())
         };
-        hud.text(x + 8.0, ry + 5.0, sc * 0.82, &label, col);
+        hud.text(lx, ry + 5.5, sc * 0.78, &label, col);
         let tag = cls.primary_attr_zh();
-        let tw = hud.measure_text(tag, sc * 0.74);
+        let tw = hud.measure_text(tag, sc * 0.70);
         hud.text(
-            x + w - tw - 8.0,
-            ry + 6.0,
-            sc * 0.74,
+            x + w - tw - 6.0,
+            ry + 6.5,
+            sc * 0.70,
             tag,
             [186, 180, 166, 255],
         );
     }
+}
+
+fn draw_round_skill_icon(
+    hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
+    power_sno: i32,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    rim_col: [u8; 4],
+) -> bool {
+    let key = format!("skill:{power_sno}");
+    let Some(&uv) = ui_sprites.get(&key) else {
+        return false;
+    };
+    if !hud.has_ui_atlas() {
+        return false;
+    }
+    hud.circle_disc(cx, cy, radius + 1.0, 16, [10, 8, 10, 220]);
+    hud.sprite(
+        cx - radius,
+        cy - radius,
+        radius * 2.0,
+        radius * 2.0,
+        uv,
+        [255, 255, 255, 255],
+    );
+    hud.circle_ring(cx, cy, radius - 0.8, radius + 1.0, 16, rim_col);
+    true
+}
+
+fn draw_class_portrait(
+    hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
+    cls: HeroClass,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    rim_col: [u8; 4],
+) -> bool {
+    let key = format!("portrait:{}", cls.id().to_ascii_lowercase());
+    let Some(&uv) = ui_sprites.get(&key) else {
+        return false;
+    };
+    if !hud.has_ui_atlas() {
+        return false;
+    }
+    hud.circle_disc(cx, cy, radius + 1.2, 20, [12, 10, 10, 235]);
+    hud.sprite(
+        cx - radius,
+        cy - radius,
+        radius * 2.0,
+        radius * 2.0,
+        uv,
+        [255, 255, 255, 255],
+    );
+    hud.circle_ring(cx, cy, radius - 1.0, radius + 1.2, 20, rim_col);
+    true
+}
+
+fn draw_slot_icon(
+    hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
+    slot: EquipSlot,
+    x: f32,
+    y: f32,
+    size: f32,
+    tint: [u8; 4],
+) -> bool {
+    let key = format!("slot:{}", slot as u8);
+    let Some(&uv) = ui_sprites.get(&key) else {
+        return false;
+    };
+    if !hud.has_ui_atlas() {
+        return false;
+    }
+    // Blend 65% white + 35% rarity tint so metallic icons keep detail while glowing with rarity
+    let col = [
+        ((255.0 * 0.65 + tint[0] as f32 * 0.35) as u8),
+        ((255.0 * 0.65 + tint[1] as f32 * 0.35) as u8),
+        ((255.0 * 0.65 + tint[2] as f32 * 0.35) as u8),
+        255,
+    ];
+    hud.sprite(x, y, size, size, uv, col)
 }
 
 pub(crate) fn draw_wrapped_text(

@@ -39,6 +39,7 @@ use crate::preset::{
     resolve_area_title, resolve_hero_anims, resolve_hero_appearance_sno, resolve_monster_names,
     ALL_SUBSET_AREAS, HERO_WEAPON_APP_SNO, MONSTER_DEFS,
 };
+use crate::ui_atlas::{build_ui_atlas, UI_ATLAS_KEY};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackMode {
@@ -710,6 +711,19 @@ pub fn build_pack<P: AsRef<Path>>(
         decoded.len(),
         t_dec.elapsed().as_secs_f32()
     );
+
+    if let Some(ui) = build_ui_atlas(&arc, &cat_summary.catalog.skill_catalog()) {
+        eprintln!(
+            "Pack: built Console/Switch 2DUI atlas ({}x{}, {} unique frames, {} sprites, {} exact skill icons)",
+            ui.texture.width,
+            ui.texture.height,
+            ui.unique_frames,
+            ui.sprites.len(),
+            ui.matched_skills
+        );
+        cat_summary.catalog.set_ui_sprites(&ui.sprites);
+        decoded.push((UI_ATLAS_KEY.to_string(), ui.texture, true));
+    }
 
     // Parallel ETC2 mipchain encoding using std::thread::scope (zero external threading crate).
     let t_etc = Instant::now();

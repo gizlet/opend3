@@ -18,6 +18,7 @@ pub mod manifest;
 pub mod mesh;
 pub mod packer;
 pub mod preset;
+pub mod ui_atlas;
 
 pub use anim::{
     PackedAnimClip, PackedBone, PackedBoneTrack, ANIM_ATTACK1, ANIM_ATTACK2, ANIM_DASH, ANIM_DEATH,
@@ -34,12 +35,14 @@ pub use catalog::{
     PackedDialogue, PackedDialogueLine, PackedDrlgPoolTile, PackedGizmo, PackedHeroAnims,
     PackedHeroDef, PackedInteractProp, PackedItemTemplate, PackedLore, PackedMonsterAffix,
     PackedMonsterMeta, PackedPortal, PackedPowerInfo, PackedQuestSummary, PackedShake,
-    PackedSkillEntry, PackedSkillKit, PackedTownNpc, PackedVfxPreset, PackedWorldNode, TAG_BOSSES,
-    TAG_CONVERSATIONS, TAG_DRLG_POOLS, TAG_EXP, TAG_GIZMOS, TAG_HANDICAP, TAG_HEROES,
-    TAG_HERO_ANIMS, TAG_ITEMS, TAG_LIGHTS, TAG_LORE, TAG_MONSTER_AFFIXES, TAG_MONSTER_LEVELS,
-    TAG_MONSTER_META, TAG_PARTICLES, TAG_PORTALS, TAG_POWERS, TAG_PROPS_INTERACT, TAG_QUESTS,
-    TAG_SHAKES, TAG_SKILLKITS, TAG_SKILL_CATALOG, TAG_TOWN_NPCS, TAG_WEATHER, TAG_WORLD_NODES,
+    PackedSkillEntry, PackedSkillKit, PackedTownNpc, PackedUiSprite, PackedVfxPreset,
+    PackedWorldNode, TAG_BOSSES, TAG_CONVERSATIONS, TAG_DRLG_POOLS, TAG_EXP, TAG_GIZMOS,
+    TAG_HANDICAP, TAG_HEROES, TAG_HERO_ANIMS, TAG_ITEMS, TAG_LIGHTS, TAG_LORE, TAG_MONSTER_AFFIXES,
+    TAG_MONSTER_LEVELS, TAG_MONSTER_META, TAG_PARTICLES, TAG_PORTALS, TAG_POWERS,
+    TAG_PROPS_INTERACT, TAG_QUESTS, TAG_SHAKES, TAG_SKILLKITS, TAG_SKILL_CATALOG, TAG_TOWN_NPCS,
+    TAG_UI_SPRITES, TAG_WEATHER, TAG_WORLD_NODES,
 };
 pub use manifest::{find_pack_dir, PackManifest};
 pub use mesh::{PackedAppearance, PackedSkin, PackedSubMesh, PackedVertex};
 pub use packer::{build_pack, PackMode, PackOptions, PackProfile, PackReport, PackRuntime};
+pub use ui_atlas::UI_ATLAS_KEY;

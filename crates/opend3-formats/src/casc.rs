@@ -302,6 +302,21 @@ impl CascArchive {
         self.read_ckey(ck)
     }
 
+    /// List all locally-present named files `(package, path, uncompressed_size)` across packages.
+    pub fn list_named(&self) -> Vec<(String, String, u64)> {
+        let mut out = Vec::new();
+        for (pname, pkg) in &self.packages {
+            for (nm, ck) in &pkg.named {
+                if let Some(enc) = self.ck_to_ek.get(ck) {
+                    if self.idx.contains_key(&enc.ekey9) {
+                        out.push((pname.clone(), nm.clone(), enc.file_size));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn read_ckey(&self, ck: &[u8; 16]) -> Result<Vec<u8>> {
         let enc = self
             .ck_to_ek
