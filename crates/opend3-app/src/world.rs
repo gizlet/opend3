@@ -82,14 +82,19 @@ const SCANCODE_F5: usize = 62;
 const SCANCODE_LSHIFT: usize = 225;
 
 const AREA_CYCLE: &[&str] = &[
+    "town_attack",
     "tristram",
     "cain",
     "inn",
     "old_ruins",
+    "weeping_hollow",
+    "festering_woods",
+    "highlands",
     "cathedral",
     "cath_l1",
     "cath_l2",
     "crypt",
+    "halls_of_agony",
 ];
 const WAVE_MONSTER_COUNT: usize = 12;
 
@@ -123,12 +128,29 @@ struct AreaMeta {
 
 fn canonical_area(name: &str) -> String {
     match name {
+        "town_attack" | "townattack" | "gate" => "town_attack".into(),
         "tristram" | "newtristram" => "tristram".into(),
         "cathedral" | "cath" => "cathedral".into(),
         "cain" | "cainshouse" => "cain".into(),
         "inn" => "inn".into(),
         "old_ruins" | "oldruins" => "old_ruins".into(),
+        "weeping_hollow" | "weepinghollow" => "weeping_hollow".into(),
+        "festering_woods" | "festeringwoods" => "festering_woods".into(),
+        "highlands" | "leoric_manor" => "highlands".into(),
+        "halls_of_agony" | "leor" => "halls_of_agony".into(),
         other => other.to_ascii_lowercase(),
+    }
+}
+
+fn class_intro_clip_id(cls: HeroClass) -> &'static str {
+    match cls {
+        HeroClass::Barbarian => "intro_barbarian",
+        HeroClass::DemonHunter => "intro_demonhunter",
+        HeroClass::Wizard => "intro_wizard",
+        HeroClass::WitchDoctor => "intro_witchdoctor",
+        HeroClass::Monk => "intro_monk",
+        HeroClass::Crusader => "intro_crusader",
+        HeroClass::Necromancer => "intro_necromancer",
     }
 }
 
@@ -598,18 +620,38 @@ fn load_area_from_meta(
     let mut world = CombatWorld::new(meta.nav, meta.area_id.clone(), spawn, existing_hero);
     if !world.is_town && !monster_stats.is_empty() {
         world.spawn_wave_filtered(monster_stats, allowed_monsters, WAVE_MONSTER_COUNT);
+        if matches!(
+            world.area_id.as_str(),
+            "old_ruins"
+                | "weeping_hollow"
+                | "festering_woods"
+                | "highlands"
+                | "halls_of_agony"
+                | "cathedral"
+        ) {
+            if let Some(gidx) = monster_stats
+                .iter()
+                .position(|m| m.behavior == MonsterBehavior::Goblin)
+            {
+                let _ = world.spawn_treasure_goblin(gidx, None);
+            }
+        }
     }
     if !world.is_town && !prop_templates.is_empty() {
         let pseed = area_prop_seed(&world.area_id, opts.drlg_seed);
+        let is_outdoor = matches!(
+            world.area_id.as_str(),
+            "town_attack" | "old_ruins" | "weeping_hollow" | "festering_woods" | "highlands"
+        );
         world.spawn_interact_props(
             prop_templates,
             pseed,
-            world.area_id == "old_ruins",
-            world.area_id == "crypt",
+            is_outdoor,
+            world.area_id == "crypt" || world.area_id == "halls_of_agony",
         );
     }
 
-    let view_max_tex = opts.max_tex.unwrap_or(512);
+    let view_max_tex = opts.max_tex.unwrap_or(1024);
     let mut tile_apps = Vec::with_capacity(meta.tile_apps_meta.len());
     for &(app_sno, ox, oy) in &meta.tile_apps_meta {
         let ga = upload_static_app(source, renderer, gpu, app_sno, view_max_tex)?;
@@ -636,15 +678,13 @@ fn load_area_from_meta(
         if prop_apps.contains_key(&p.app_sno) {
             continue;
         }
-        if let Ok(ga) = upload_static_app(source, renderer, gpu, p.app_sno, view_max_tex.min(256)) {
+        if let Ok(ga) = upload_static_app(source, renderer, gpu, p.app_sno, view_max_tex) {
             prop_apps.insert(p.app_sno, ga);
         }
     }
     for ip in &world.interact_props {
         if ip.app_sno > 0 && !prop_apps.contains_key(&ip.app_sno) {
-            if let Ok(ga) =
-                upload_static_app(source, renderer, gpu, ip.app_sno, view_max_tex.min(256))
-            {
+            if let Ok(ga) = upload_static_app(source, renderer, gpu, ip.app_sno, view_max_tex) {
                 prop_apps.insert(ip.app_sno, ga);
             }
         }
@@ -1255,7 +1295,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         has_fx_atlas = renderer.load_fx_atlas(&mut gpu, &pack.textures);
     }
 
-    let view_max_tex = opts.max_tex.unwrap_or(512);
+    let view_max_tex = opts.max_tex.unwrap_or(1024);
     let mut skin_templates: HashMap<i32, SkinTemplate> = HashMap::new();
     let mut clips: HashMap<(i32, i32), PackedAnimClip> = HashMap::new();
     let mut weapon_apps: HashMap<i32, GpuAppearance> = HashMap::new();
@@ -1626,6 +1666,20 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     max_age: 0.8,
                 });
             }
+        } else if world.area_id == "town_attack" {
+            world.show_voice_banner(
+                "拉姆福德队长",
+                "menu:npc_blacksmith",
+                "先把这波活死人摆平了再给你开门吧！新崔斯特姆的大门绝不能失守！",
+                8.0,
+            );
+        } else if world.area_id == "weeping_hollow" {
+            world.show_voice_banner(
+                "莉亚",
+                "menu:npc_leah",
+                "悲泣荒原浓雾弥漫，听说还有盗宝地精在墓园间出没！",
+                8.0,
+            );
         } else {
             world.show_voice_banner(
                 "莉亚",
@@ -1744,11 +1798,21 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         if opts.play_intro {
             if let WorldSource::Pack(pack) = &source {
                 if let Some(vp) = pack.video.as_ref() {
+                    let clip_id = if canonical_area(&opts.area) == "town_attack" {
+                        let cid = class_intro_clip_id(world.hero.class);
+                        if vp.clip(cid).is_some() {
+                            cid
+                        } else {
+                            "intro"
+                        }
+                    } else {
+                        "intro"
+                    };
                     let crt = renderer.ensure_compose_rt(&mut gpu, opts.width, opts.height)?;
                     render_cutscene_frame_to_target(
                         vp,
-                        "intro",
-                        0.25,
+                        clip_id,
+                        0.28,
                         &mut renderer,
                         &mut gpu,
                         Some(crt),
@@ -1758,7 +1822,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     renderer.save_screenshot(&mut gpu, crt, opts.width, opts.height, out_ppm)?;
                     gpu.commit();
                     println!(
-                        "Saved {out_ppm} ({}x{}) | cutscene `intro` frame capture",
+                        "Saved {out_ppm} ({}x{}) | cutscene `{clip_id}` frame capture",
                         opts.width, opts.height
                     );
                     cleanup_gpu(
@@ -1893,6 +1957,9 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
 
     if let WorldSource::Pack(pack) = &source {
         audio.set_area_bgm(&world.area_id, pack.audio.as_ref());
+    }
+    if ui.panel == UiPanel::None {
+        trigger_area_voice_banner(&mut world);
     }
 
     let mut input = InputHost::new();
@@ -2267,6 +2334,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 ui.has_save = false;
                 ui.confirm_new_game = false;
                 ui.pending_class_switch = Some(chosen);
+                ui.pending_new_game_intro = Some(chosen);
                 ui.close();
                 if let Some(ref sp) = save_path {
                     let _ = std::fs::remove_file(sp);
@@ -2383,18 +2451,51 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 );
             }
         }
+        if let Some(intro_cls) = ui.pending_new_game_intro.take() {
+            if !opts.no_intro && opts.screenshot.is_none() {
+                if let WorldSource::Pack(pack) = &source {
+                    if let Some(vp) = pack.video.as_ref() {
+                        let cid = class_intro_clip_id(intro_cls);
+                        if vp.clip(cid).is_some() {
+                            let quit = play_cutscene_interactive(
+                                vp,
+                                cid,
+                                &mut win,
+                                &mut gpu,
+                                &mut renderer,
+                                &mut audio,
+                                &mut win_w,
+                                &mut win_h,
+                            )?;
+                            if quit {
+                                break 'main_loop;
+                            }
+                        }
+                    }
+                }
+            }
+            // Start authentic Act I campaign at New Tristram Gate (`town_attack`) when present.
+            let has_gate = ui.world_nodes.iter().any(|n| n.id == "town_attack");
+            if has_gate {
+                switch_area = Some("town_attack".into());
+                force_reload_area = true;
+            }
+        }
         if interact_pressed && !ui.is_open() && !world.try_pickup_nearest_item(14.0) {
             if let Some(npc) = find_nearby_npc(&town_npcs, &world.area_id, world.hero.pos, 18.0) {
+                let aud_pack = match &source {
+                    WorldSource::Pack(pack) => pack.audio.as_ref(),
+                    WorldSource::Casc(_) => None,
+                };
                 match npc.role {
-                    npc_role::BLACKSMITH => ui.open(UiPanel::Blacksmith, &mut world),
+                    npc_role::BLACKSMITH => {
+                        audio.play_voice_key("voice_blacksmith_tristram", aud_pack);
+                        ui.open(UiPanel::Blacksmith, &mut world);
+                    }
                     npc_role::MERCHANT => ui.open(UiPanel::Merchant, &mut world),
                     npc_role::QUEST_GIVER => {
                         let cid = qlog.dialogue_id_for_npc(&npc.id);
                         let lines = build_dialogue_lines(&dialogues, cid, world.hero.class);
-                        let aud_pack = match &source {
-                            WorldSource::Pack(pack) => pack.audio.as_ref(),
-                            WorldSource::Casc(_) => None,
-                        };
                         if let Some(vk) = qlog
                             .start_dialogue(lines, Some(npc.id.clone()))
                             .map(str::to_string)
@@ -2711,6 +2812,9 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             WorldSource::Pack(pack) => pack.audio.as_ref(),
             WorldSource::Casc(_) => None,
         };
+        if let Some(vk) = world.pending_voice_key.take() {
+            audio.play_voice_key(&vk, aud_pack);
+        }
         audio.play_events(&sfx, aud_pack);
         audio.pump(&win);
 
@@ -3281,7 +3385,7 @@ fn render_frame(
         };
         let model = from_quat_pos_scale(rotation_z(m.yaw), m.pos, m.scale());
         let tint = if m.hit_flash > 0.0 {
-            [2.6, 2.2, 2.0, 1.0]
+            [1.65, 1.25, 1.15, 1.0]
         } else if !m.is_alive() {
             [0.62, 0.62, 0.68, 1.0]
         } else if m.freeze_timer > 0.0 {
@@ -4231,14 +4335,26 @@ fn build_hud(
             .get(m.kind_idx)
             .map(|a| a.name.as_str())
             .unwrap_or("敌人");
-        let title = if m.is_elite {
+        let is_goblin = m.behavior == MonsterBehavior::Goblin;
+        let title = if is_goblin {
+            if m.goblin_alerted {
+                format!(
+                    "★ 盗宝地精 ★（逃离 {:.1}s）",
+                    m.goblin_escape_timer.max(0.0)
+                )
+            } else {
+                "★ 盗宝地精 ★".to_string()
+            }
+        } else if m.is_elite {
             format!("精英 · {base_name}")
         } else {
             base_name.to_string()
         };
         let frac = (m.hp / m.max_hp.max(1.0)).clamp(0.0, 1.0);
         let tw = hud.measure_text(&title, scale * 0.82);
-        let affix_line = if m.is_elite && !m.affixes.is_empty() {
+        let affix_line = if is_goblin {
+            "携带传奇宝藏 · 逃跑中".to_string()
+        } else if m.is_elite && !m.affixes.is_empty() {
             m.affixes
                 .iter()
                 .map(|a| a.name_zh())
@@ -4259,7 +4375,9 @@ fn build_hud(
             top_sub_y,
             scale * 0.82,
             &title,
-            if m.is_elite {
+            if is_goblin {
+                [255, 204, 64, 255]
+            } else if m.is_elite {
                 [255, 218, 96, 255]
             } else {
                 [242, 228, 210, 255]
@@ -5405,31 +5523,65 @@ fn build_dialogue_lines(
 }
 
 fn trigger_area_voice_banner(world: &mut CombatWorld) {
-    let entry: Option<(&str, &str, &str)> = match world.area_id.as_str() {
+    let entry: Option<(&str, &str, &str, &str)> = match world.area_id.as_str() {
+        "town_attack" => Some((
+            "拉姆福德队长",
+            "menu:npc_blacksmith",
+            "先把这波活死人摆平了再给你开门吧！新崔斯特姆的大门绝不能失守！",
+            "voice_rumford_gate",
+        )),
+        "tristram" => Some((
+            "莉亚",
+            "menu:npc_leah",
+            "陨星击中了老教堂，迪卡德叔叔还在里面……请先到新崔斯特姆与我交谈。",
+            "voice_leah_intro_0",
+        )),
         "cathedral" => Some((
             "迪卡·凯恩",
             "menu:npc_cain",
             "大教堂深处弥漫着亡灵的气息，小心那些复苏的骸骨！",
+            "voice_cain_greet",
         )),
         "old_ruins" => Some((
+            "拉姆福德队长",
+            "menu:npc_blacksmith",
+            "它砸在了老教堂的房顶上。沿着旧路往北就是大教堂废址。",
+            "voice_rumford_star",
+        )),
+        "weeping_hollow" => Some((
             "莉亚",
             "menu:npc_leah",
-            "旧崔斯特姆已成废墟……沿着旧路往北就是大教堂废址。",
+            "悲泣荒原浓雾弥漫，听说还有盗宝地精在墓园间出没！",
+            "voice_leah_cainsroom",
+        )),
+        "festering_woods" => Some((
+            "迪卡·凯恩",
+            "menu:npc_cain",
+            "腐溃之林埋藏着古代奈非天的遗迹，务必谨慎前行。",
+            "voice_cain_sk_quest",
+        )),
+        "highlands" => Some((
+            "铁匠海德格",
+            "menu:npc_blacksmith",
+            "穿过这片高地便是李奥瑞克庄园，苦痛刑牢就在前方！",
+            "voice_blacksmith_intro",
         )),
         "crypt" => Some((
             "铁匠海德格",
             "menu:npc_blacksmith",
             "地窖下藏着被诅咒的亵渎者，务必握紧手中的利刃！",
+            "voice_blacksmith_tristram",
         )),
-        "cath2" => Some((
+        "cath_l2" | "halls_of_agony" => Some((
             "骷髅王李奥瑞克",
             "menu:npc_sking",
-            "再往前一步，便是你们的葬身之地！",
+            "你们永远也无法打败我！再往前一步，便是你们的葬身之地！",
+            "voice_sk_throne",
         )),
         _ => None,
     };
-    if let Some((speaker, portrait, line)) = entry {
-        world.show_voice_banner(speaker, portrait, line, 5.5);
+    if let Some((speaker, portrait, line, vk)) = entry {
+        world.show_voice_banner_voiced(speaker, portrait, line, vk, 5.8);
     }
 }
 
@@ -5450,6 +5602,7 @@ fn handle_quest_event(
 ) -> bool {
     match ev {
         QuestEvent::StepAdvanced {
+            next_step_id,
             next_step_title,
             should_spawn_boss,
             ..
@@ -5459,7 +5612,31 @@ fn handle_quest_event(
                 format!("任务更新：{next_step_title}"),
                 [1.0, 0.88, 0.38, 1.0],
             );
-            world.show_voice_banner("莉亚", "menu:npc_leah", next_step_title, 4.8);
+            if next_step_id == "talk_leah" {
+                world.show_voice_banner_voiced(
+                    "拉姆福德队长",
+                    "menu:npc_blacksmith",
+                    "我从没见过这么英勇的战士！守卫，打开大门！莉娅就在新崔斯特姆。",
+                    "voice_rumford_open",
+                    6.2,
+                );
+            } else if next_step_id == "activate_seal" || next_step_id == "defeat_sk" {
+                world.show_voice_banner_voiced(
+                    "迪卡·凯恩",
+                    "menu:npc_cain",
+                    next_step_title,
+                    "voice_cain_sk_quest",
+                    5.2,
+                );
+            } else {
+                world.show_voice_banner_voiced(
+                    "莉亚",
+                    "menu:npc_leah",
+                    next_step_title,
+                    "voice_leah_intro_1",
+                    5.0,
+                );
+            }
             if should_spawn_boss.is_some() && world.area_id == "cathedral" {
                 spawn_configured_boss(world, boss_def);
             }
@@ -5702,7 +5879,10 @@ fn allowed_monsters_for_area(masks: &[u8], area_id: &str) -> Vec<usize> {
     if masks.is_empty() {
         return Vec::new();
     }
-    let bit: u8 = if area_id == "old_ruins" {
+    let bit: u8 = if matches!(
+        area_id,
+        "town_attack" | "old_ruins" | "weeping_hollow" | "festering_woods" | "highlands"
+    ) {
         0b001
     } else if area_id == "crypt" {
         0b100
@@ -5726,19 +5906,26 @@ fn filter_archetypes(
     all: &[PackedMonsterArchetype],
     allowed: &[usize],
 ) -> Vec<PackedMonsterArchetype> {
-    if allowed.is_empty() {
-        return all.iter().take(6).cloned().collect();
+    let mut out: Vec<PackedMonsterArchetype> = if allowed.is_empty() {
+        all.iter().take(6).cloned().collect()
+    } else {
+        allowed
+            .iter()
+            .filter_map(|&i| all.get(i).cloned())
+            .collect()
+    };
+    if let Some(gob) = all.iter().find(|a| a.id == "treasure_goblin") {
+        if !out.iter().any(|a| a.id == "treasure_goblin") {
+            out.push(gob.clone());
+        }
     }
-    allowed
-        .iter()
-        .filter_map(|&i| all.get(i).cloned())
-        .collect()
+    out
 }
 
 fn boss_for_area<'a>(bosses: &'a [PackedBossDef], area_id: &str) -> Option<&'a PackedBossDef> {
     let pref = match area_id {
         "crypt" => "captain_daltyn",
-        "cath_l2" => "butcher",
+        "cath_l2" | "halls_of_agony" => "butcher",
         _ => "skeleton_king",
     };
     bosses

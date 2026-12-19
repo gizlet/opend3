@@ -124,14 +124,14 @@ impl PackOptions {
             PackProfile::Rk3326 => Self {
                 mode: PackMode::Subset,
                 profile,
-                max_tex_dim: 512,
-                lightmap_max_dim: 512,
-                floor_bake_size: 1024,
+                max_tex_dim: 1024,
+                lightmap_max_dim: 1024,
+                floor_bake_size: 2048,
                 chunk_size: 120.0,
-                scene_qem_ratio: 0.80,
-                scene_qem_err: 0.12,
-                prop_qem_ratio: 0.88,
-                prop_qem_err: 0.06,
+                scene_qem_ratio: 0.96,
+                scene_qem_err: 0.04,
+                prop_qem_ratio: 0.96,
+                prop_qem_err: 0.03,
                 locale: None,
                 limit_scenes: None,
                 split_gzla: false,
@@ -338,6 +338,7 @@ pub fn build_pack<P: AsRef<Path>>(
     for &(pool_id, prefix, max_tiles) in &[
         ("cath", "trdun_cath_", 10usize),
         ("crypt", "trdun_crypt_", 8usize),
+        ("leor", "a1dun_leor_", 8usize),
     ] {
         let discovered = discover_drlg_pool(&arc, prefix, max_tiles);
         for dt in discovered {
@@ -403,7 +404,13 @@ pub fn build_pack<P: AsRef<Path>>(
         .iter()
         .filter(|t| t.pool_id == "crypt")
         .count();
-    eprintln!("Pack: discovered DRLG pools (cath={cath_count}, crypt={crypt_count})");
+    let leor_count = drlg_pool_tiles
+        .iter()
+        .filter(|t| t.pool_id == "leor")
+        .count();
+    eprintln!(
+        "Pack: discovered DRLG pools (cath={cath_count}, crypt={crypt_count}, leor={leor_count})"
+    );
 
     let mut aset_cache = HashMap::new();
     let hero_app_sno = resolve_hero_appearance_sno(&arc);
@@ -432,7 +439,8 @@ pub fn build_pack<P: AsRef<Path>>(
         &mut needed_clips,
         &mut aset_cache,
     );
-    let (world_nodes, portals) = build_act1_world_graph(&areas, cath_count > 0, crypt_count > 0);
+    let (world_nodes, portals) =
+        build_act1_world_graph(&areas, cath_count > 0, crypt_count > 0, leor_count > 0);
     cat_summary.catalog.set_drlg_pools(&drlg_pool_tiles);
     cat_summary.catalog.set_world_nodes(&world_nodes);
     cat_summary.catalog.set_portals(&portals);
@@ -627,14 +635,14 @@ pub fn build_pack<P: AsRef<Path>>(
             keep_armor_tiers: is_hero_rig,
             chunk_size: opts.chunk_size,
             qem_ratio: if is_hero_rig {
-                0.94
+                0.98
             } else if is_scene {
                 opts.scene_qem_ratio
             } else {
                 opts.prop_qem_ratio
             },
             qem_max_err: if is_hero_rig {
-                0.04
+                0.02
             } else if is_scene {
                 opts.scene_qem_err
             } else {
@@ -875,9 +883,9 @@ pub fn build_pack<P: AsRef<Path>>(
     if opts.with_videos {
         let t_vid = Instant::now();
         let (vw, vh, vfps, vq) = match opts.profile {
-            PackProfile::Rk3326 => (426, 240, 16, 10),
-            PackProfile::H700 => (480, 270, 18, 9),
-            PackProfile::Desktop => (480, 270, 20, 8),
+            PackProfile::Rk3326 => (512, 288, 16, 3),
+            PackProfile::H700 => (512, 288, 18, 3),
+            PackProfile::Desktop => (640, 360, 20, 3),
         };
         if let Some((vcnt, vbytes)) =
             build_video_pack_from_casc(&arc, &pack_dir.join(PACK_VIDEO_FILE), vw, vh, vfps, vq)?
@@ -945,6 +953,7 @@ fn build_act1_world_graph(
     areas: &[PackedArea],
     has_cath: bool,
     has_crypt: bool,
+    has_leor: bool,
 ) -> (Vec<PackedWorldNode>, Vec<PackedPortal>) {
     let find_area = |id: &str| areas.iter().find(|a| a.id == id);
     let title_of = |id: &str, fb: &str| {
@@ -957,6 +966,20 @@ fn build_act1_world_graph(
 
     let mut nodes = vec![
         PackedWorldNode {
+            id: "town_attack".into(),
+            title: title_of("town_attack", "新崔斯特姆镇门"),
+            subtitle: "第一幕序章 · 拉姆福德队长".into(),
+            act: 1,
+            is_town: false,
+            is_drlg: false,
+            pool_id: String::new(),
+            rooms: 0,
+            seed: 0,
+            map_x: 0.14,
+            map_y: 0.56,
+            links: svec(&["tristram"]),
+        },
+        PackedWorldNode {
             id: "tristram".into(),
             title: title_of("tristram", "新崔斯特姆"),
             subtitle: "城镇 · 铁匠/商人/莉娅".into(),
@@ -967,8 +990,8 @@ fn build_act1_world_graph(
             rooms: 0,
             seed: 0,
             map_x: 0.30,
-            map_y: 0.50,
-            links: svec(&["cain", "inn", "old_ruins"]),
+            map_y: 0.54,
+            links: svec(&["town_attack", "cain", "inn", "old_ruins", "weeping_hollow"]),
         },
         PackedWorldNode {
             id: "cain".into(),
@@ -981,7 +1004,7 @@ fn build_act1_world_graph(
             rooms: 0,
             seed: 0,
             map_x: 0.16,
-            map_y: 0.72,
+            map_y: 0.74,
             links: svec(&["tristram"]),
         },
         PackedWorldNode {
@@ -994,8 +1017,8 @@ fn build_act1_world_graph(
             pool_id: String::new(),
             rooms: 0,
             seed: 0,
-            map_x: 0.44,
-            map_y: 0.72,
+            map_x: 0.42,
+            map_y: 0.74,
             links: svec(&["tristram"]),
         },
         PackedWorldNode {
@@ -1009,7 +1032,7 @@ fn build_act1_world_graph(
             rooms: 0,
             seed: 0,
             map_x: 0.30,
-            map_y: 0.30,
+            map_y: 0.34,
             links: svec(&["tristram", "cathedral", "crypt"]),
         },
         PackedWorldNode {
@@ -1023,8 +1046,50 @@ fn build_act1_world_graph(
             rooms: 0,
             seed: 0,
             map_x: 0.16,
-            map_y: 0.14,
+            map_y: 0.16,
             links: svec(&["old_ruins", "cath_l1"]),
+        },
+        PackedWorldNode {
+            id: "weeping_hollow".into(),
+            title: title_of("weeping_hollow", "悲泣荒原"),
+            subtitle: "荒野墓园 · 盗宝地精出没".into(),
+            act: 1,
+            is_town: false,
+            is_drlg: false,
+            pool_id: String::new(),
+            rooms: 0,
+            seed: 0,
+            map_x: 0.56,
+            map_y: 0.52,
+            links: svec(&["tristram", "festering_woods", "crypt"]),
+        },
+        PackedWorldNode {
+            id: "festering_woods".into(),
+            title: title_of("festering_woods", "腐溃之林"),
+            subtitle: "荒野密林 · 奈非天遗迹".into(),
+            act: 1,
+            is_town: false,
+            is_drlg: false,
+            pool_id: String::new(),
+            rooms: 0,
+            seed: 0,
+            map_x: 0.72,
+            map_y: 0.38,
+            links: svec(&["weeping_hollow", "highlands"]),
+        },
+        PackedWorldNode {
+            id: "highlands".into(),
+            title: title_of("highlands", "高地庄园"),
+            subtitle: "李奥瑞克宅邸 · 苦痛入口".into(),
+            act: 1,
+            is_town: false,
+            is_drlg: false,
+            pool_id: String::new(),
+            rooms: 0,
+            seed: 0,
+            map_x: 0.84,
+            map_y: 0.24,
+            links: svec(&["festering_woods", "halls_of_agony"]),
         },
     ];
     if has_cath {
@@ -1052,7 +1117,7 @@ fn build_act1_world_graph(
             pool_id: "cath".into(),
             rooms: 5,
             seed: 202,
-            map_x: 0.44,
+            map_x: 0.42,
             map_y: 0.88,
             links: svec(&["cath_l1", "crypt"]),
         });
@@ -1069,8 +1134,24 @@ fn build_act1_world_graph(
             rooms: 4,
             seed: 303,
             map_x: 0.44,
-            map_y: 0.14,
-            links: svec(&["old_ruins", "cath_l2"]),
+            map_y: 0.16,
+            links: svec(&["old_ruins", "weeping_hollow", "cath_l2"]),
+        });
+    }
+    if has_leor {
+        nodes.push(PackedWorldNode {
+            id: "halls_of_agony".into(),
+            title: "苦痛刑牢".into(),
+            subtitle: "随机地城 · 屠夫领地".into(),
+            act: 1,
+            is_town: false,
+            is_drlg: true,
+            pool_id: "leor".into(),
+            rooms: 4,
+            seed: 404,
+            map_x: 0.84,
+            map_y: 0.68,
+            links: svec(&["highlands"]),
         });
     }
 
@@ -1087,6 +1168,20 @@ fn build_act1_world_graph(
             });
         }
     };
+    add_p(
+        "town_attack",
+        "tristram",
+        [176.0, 256.0],
+        "进入 新崔斯特姆",
+        portal_kind::DOOR,
+    );
+    add_p(
+        "tristram",
+        "town_attack",
+        [160.0, 42.0],
+        "前往 新崔斯特姆镇门",
+        portal_kind::DOOR,
+    );
     add_p(
         "tristram",
         "cain",
@@ -1106,6 +1201,13 @@ fn build_act1_world_graph(
         "old_ruins",
         [160.0, 128.0],
         "前往 旧废墟",
+        portal_kind::PORTAL,
+    );
+    add_p(
+        "tristram",
+        "weeping_hollow",
+        [204.0, 108.0],
+        "前往 悲泣荒原",
         portal_kind::PORTAL,
     );
     add_p(
@@ -1142,6 +1244,59 @@ fn build_act1_world_graph(
             "crypt",
             [220.0, 280.0],
             "进入 亵渎之墓 (DRLG)",
+            portal_kind::STAIRS_DOWN,
+        );
+    }
+    add_p(
+        "weeping_hollow",
+        "tristram",
+        [36.0, 48.0],
+        "返回 新崔斯特姆",
+        portal_kind::PORTAL,
+    );
+    add_p(
+        "weeping_hollow",
+        "festering_woods",
+        [184.0, 168.0],
+        "前往 腐溃之林",
+        portal_kind::PORTAL,
+    );
+    if has_crypt {
+        add_p(
+            "weeping_hollow",
+            "crypt",
+            [112.0, 184.0],
+            "进入 亵渎之墓 (DRLG)",
+            portal_kind::STAIRS_DOWN,
+        );
+    }
+    add_p(
+        "festering_woods",
+        "weeping_hollow",
+        [36.0, 40.0],
+        "返回 悲泣荒原",
+        portal_kind::PORTAL,
+    );
+    add_p(
+        "festering_woods",
+        "highlands",
+        [188.0, 188.0],
+        "前往 高地庄园",
+        portal_kind::PORTAL,
+    );
+    add_p(
+        "highlands",
+        "festering_woods",
+        [260.0, 96.0],
+        "返回 腐溃之林",
+        portal_kind::PORTAL,
+    );
+    if has_leor {
+        add_p(
+            "highlands",
+            "halls_of_agony",
+            [400.0, 290.0],
+            "进入 苦痛刑牢 (DRLG)",
             portal_kind::STAIRS_DOWN,
         );
     }

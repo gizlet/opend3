@@ -140,6 +140,53 @@ impl PcmSource for StreamingOggSource {
     }
 }
 
+/// Mixes a streaming Ogg Vorbis BGM track with an optional simultaneous streaming ambient
+/// loop (rain/wind outdoors, cathedral star-hiss indoors) inside a single `PcmSource` with
+/// zero extra mixer channels and `< 500 KiB` compressed RAM.
+struct LayeredOggSource {
+    bgm: StreamingOggSource,
+    ambient: Option<StreamingOggSource>,
+    amb_gain: f32,
+    amb_buf: Vec<i16>,
+    label: String,
+}
+
+impl PcmSource for LayeredOggSource {
+    fn read_stereo_i16(&mut self, out: &mut [i16]) -> usize {
+        let n = self.bgm.read_stereo_i16(out);
+        if n == 0 {
+            return 0;
+        }
+        if let Some(amb) = self.ambient.as_mut() {
+            if self.amb_buf.len() < n {
+                self.amb_buf.resize(n, 0);
+            }
+            let an = amb.read_stereo_i16(&mut self.amb_buf[..n]);
+            let g = self.amb_gain;
+            for i in 0..an {
+                let mixed = (out[i] as f32) + (self.amb_buf[i] as f32) * g;
+                out[i] = mixed.clamp(-32768.0, 32767.0) as i16;
+            }
+        }
+        n
+    }
+
+    fn is_finished(&self) -> bool {
+        self.bgm.is_finished()
+    }
+
+    fn current_label(&self) -> Option<String> {
+        Some(self.label.clone())
+    }
+
+    fn set_looping(&mut self, looping: bool) {
+        self.bgm.set_looping(looping);
+        if let Some(amb) = self.ambient.as_mut() {
+            amb.set_looping(looping);
+        }
+    }
+}
+
 struct LoopingClipSource {
     /// Interleaved stereo `i16` when `mono == false`, or mono `i16` (50% RAM) when `mono == true`.
     samples: Vec<i16>,
@@ -327,23 +374,47 @@ impl GameAudio {
         if !self.mixer.is_active() {
             return;
         }
-        let key = match area_id {
-            "tristram" => "bgm_tristram",
-            _ => "bgm_cathedral",
+        let is_outdoor = matches!(
+            area_id,
+            "town_attack"
+                | "tristram"
+                | "old_ruins"
+                | "weeping_hollow"
+                | "festering_woods"
+                | "highlands"
+        );
+        let (key, amb_key, amb_gain) = if is_outdoor {
+            ("bgm_tristram", "amb_tristram", 0.36f32)
+        } else {
+            ("bgm_cathedral", "amb_dungeon", 0.34f32)
         };
-        if self.current_bgm == key {
+        let combined_id = format!("{key}+{amb_key}");
+        if self.current_bgm == combined_id {
             return;
         }
         let Some(pack) = pack else { return };
         let Ok((codec, raw)) = pack.read(key) else {
             return;
         };
-        self.current_bgm = key.to_string();
-        let label = key.to_string();
+        self.current_bgm = combined_id.clone();
+        let label = combined_id;
         if codec == AUDIO_CODEC_OGG {
-            if let Some(src) = StreamingOggSource::open(raw, label, true) {
+            if let Some(bgm_src) = StreamingOggSource::open(raw, key.to_string(), true) {
+                let amb_src = pack
+                    .read(amb_key)
+                    .ok()
+                    .filter(|(c, _)| *c == AUDIO_CODEC_OGG)
+                    .and_then(|(_, ab)| StreamingOggSource::open(ab, amb_key.to_string(), true));
+                let layered = LayeredOggSource {
+                    bgm: bgm_src,
+                    ambient: amb_src,
+                    amb_gain,
+                    amb_buf: Vec::new(),
+                    label,
+                };
                 self.pending_bgm = None;
-                self.mixer.play_music_source(Box::new(src), 0.42, 1.2, None);
+                self.mixer
+                    .play_music_source(Box::new(layered), 0.44, 1.2, None);
                 return;
             }
             return;
@@ -449,6 +520,8 @@ impl GameAudio {
                 SoundEvent::Footstep => ("sfx_zombie_hit", 0.10),
                 SoundEvent::Swing => ("sfx_cleave", 0.24),
                 SoundEvent::Dodge => ("sfx_charge", 0.45),
+                SoundEvent::GoblinGiggle => ("sfx_goblin_giggle", 0.88),
+                SoundEvent::GoblinDeath => ("sfx_goblin_death", 0.92),
             };
             self.mixer.play_cached_with(key, gain, || {
                 let (codec, raw) = pack.read(key).ok()?;

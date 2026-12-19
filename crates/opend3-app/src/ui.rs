@@ -61,6 +61,7 @@ pub struct UiState {
     pub confirm_new_game: bool,
     pub pending_class_switch: Option<HeroClass>,
     pub pending_area_teleport: Option<String>,
+    pub pending_new_game_intro: Option<HeroClass>,
     pub world_nodes: Vec<PackedWorldNode>,
     rng: u64,
 }
@@ -80,6 +81,7 @@ impl UiState {
             confirm_new_game: false,
             pending_class_switch: None,
             pending_area_teleport: None,
+            pending_new_game_intro: None,
             world_nodes: Vec::new(),
             rng: 0x517C_C1B7_2722_0A95,
         }
@@ -300,7 +302,11 @@ impl UiState {
                 }
             }
             (UiPanel::Title, _) => {
-                self.pending_class_switch = Some(HeroClass::from_index(self.cursor));
+                let chosen = HeroClass::from_index(self.cursor);
+                self.pending_class_switch = Some(chosen);
+                if !self.has_save {
+                    self.pending_new_game_intro = Some(chosen);
+                }
                 self.panel = UiPanel::None;
                 world.sound_events.push(SoundEvent::QuestUpdate);
             }
@@ -365,7 +371,7 @@ impl UiState {
             (UiPanel::Skills, 0) => world.hero.skill_pool.len(),
             (UiPanel::Skills, 1) => world.hero.passive_pool.len(),
             (UiPanel::Skills, 2) => HeroClass::ALL.len(),
-            (UiPanel::Quests, 0) => 6,
+            (UiPanel::Quests, 0) => 7,
             (UiPanel::Quests, 1) => 5,
             (UiPanel::Title, _) => HeroClass::ALL.len(),
             (UiPanel::WorldMap, _) => self.world_nodes.len().max(4),

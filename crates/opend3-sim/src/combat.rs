@@ -94,6 +94,7 @@ pub enum MonsterBehavior {
     Resurrector = 5,
     Burrower = 6,
     Shielded = 7,
+    Goblin = 8,
 }
 
 impl MonsterBehavior {
@@ -106,6 +107,7 @@ impl MonsterBehavior {
             5 => Self::Resurrector,
             6 => Self::Burrower,
             7 => Self::Shielded,
+            8 => Self::Goblin,
             _ => Self::Melee,
         }
     }
@@ -687,6 +689,9 @@ pub struct MonsterSim {
     pub behavior_cd: f32,
     pub charge_timer: f32,
     pub charge_dir: [f32; 2],
+    pub goblin_escape_timer: f32,
+    pub goblin_coin_timer: f32,
+    pub goblin_alerted: bool,
 }
 
 impl MonsterSim {
@@ -742,6 +747,8 @@ pub enum SoundEvent {
     Footstep,
     Swing,
     Dodge,
+    GoblinGiggle,
+    GoblinDeath,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -912,6 +919,8 @@ pub struct CombatWorld {
     pub not_ready_msg: Option<(String, f32)>,
     /// Non-blocking NPC portrait voice subtitle banner (Switch-style bottom radio bar).
     pub voice_banner: Option<VoiceBanner>,
+    /// Queued official voice audio key triggered alongside `voice_banner` (drained by app).
+    pub pending_voice_key: Option<String>,
     pub boss_defeated_ids: Vec<String>,
     pub pending_boss_phase_event: Option<u8>,
     pub boss_phases_seen: u8,
@@ -975,6 +984,7 @@ impl CombatWorld {
             streak_banner_timer: 0.0,
             not_ready_msg: None,
             voice_banner: None,
+            pending_voice_key: None,
             boss_defeated_ids: Vec::new(),
             pending_boss_phase_event: None,
             boss_phases_seen: 0,
@@ -1350,6 +1360,9 @@ impl CombatWorld {
                 behavior_cd: 1.4 + anim_offset,
                 charge_timer: 0.0,
                 charge_dir: [1.0, 0.0],
+                goblin_escape_timer: 18.0,
+                goblin_coin_timer: 0.9,
+                goblin_alerted: false,
             });
         }
         if !self.monsters.is_empty() {
@@ -1442,6 +1455,9 @@ impl CombatWorld {
             behavior_cd: 0.0,
             charge_timer: 0.0,
             charge_dir: [1.0, 0.0],
+            goblin_escape_timer: 0.0,
+            goblin_coin_timer: 0.0,
+            goblin_alerted: false,
         });
         self.boss_phases_seen |= 1;
         self.pending_boss_phase_event = Some(1);
@@ -1449,6 +1465,88 @@ impl CombatWorld {
         self.sound_events.push(SoundEvent::BossRoar);
         self.push_toast(format!("首领现身：{name}！"), [1.0, 0.36, 0.28, 1.0]);
         mid
+    }
+
+    /// Spawn a single Treasure Goblin (`盗宝地精`) at `pos_hint` (or on walkable NavMesh ~28–44u
+    /// away from the hero). Flees dropping gold coins on aggro and bursts into a loot fountain on kill.
+    pub fn spawn_treasure_goblin(
+        &mut self,
+        kind_idx: usize,
+        pos_hint: Option<[f32; 3]>,
+    ) -> Option<u32> {
+        if self
+            .monsters
+            .iter()
+            .any(|m| m.behavior == MonsterBehavior::Goblin && m.is_alive())
+        {
+            return None;
+        }
+        let hpos = self.hero.pos;
+        let pos = pos_hint.or_else(|| {
+            for &dist in &[32.0f32, 42.0, 24.0, 56.0] {
+                for step in 0..16 {
+                    let ang = (step as f32) * std::f32::consts::TAU / 16.0 + 0.35;
+                    let tx = hpos[0] + ang.cos() * dist;
+                    let ty = hpos[1] + ang.sin() * dist;
+                    if let Some(sq) = self.nav.sample(tx, ty) {
+                        if sq.is_walkable() {
+                            return Some([tx, ty, sq.height]);
+                        }
+                    }
+                }
+            }
+            None
+        })?;
+        let mid = self.alloc_id();
+        let yaw = (hpos[1] - pos[1]).atan2(hpos[0] - pos[0]);
+        let scale = 1.0 + (self.hero.level.saturating_sub(1) as f32) * 0.18;
+        let max_hp = (240.0 * scale).round();
+        self.monsters.push(MonsterSim {
+            id: mid,
+            kind_idx,
+            is_elite: false,
+            is_boss: false,
+            boss_id: None,
+            boss_name: Some("盗宝地精".into()),
+            boss_phase: 1,
+            boss_scale: 1.08,
+            boss_special_cd: 0.0,
+            boss_telegraph: None,
+            pos,
+            yaw,
+            home_pos: pos,
+            hp: max_hp,
+            max_hp,
+            radius: 2.1,
+            aggro_range: 38.0,
+            attack_range: 4.0,
+            move_speed: 23.5,
+            damage: 0.0,
+            xp: 180,
+            state: AnimState::Idle,
+            state_time: 0.0,
+            attack_cd: 0.0,
+            attack_hit_done: false,
+            hit_flash: 0.0,
+            death_timer: 0.0,
+            anim_offset: 0.0,
+            affixes: Vec::new(),
+            affix_cd: 0.0,
+            shield_timer: 0.0,
+            stun_timer: 0.0,
+            freeze_timer: 0.0,
+            slow_timer: 0.0,
+            slow_frac: 0.0,
+            behavior: MonsterBehavior::Goblin,
+            is_skeleton: false,
+            behavior_cd: 0.0,
+            charge_timer: 0.0,
+            charge_dir: [1.0, 0.0],
+            goblin_escape_timer: 18.0,
+            goblin_coin_timer: 0.85,
+            goblin_alerted: false,
+        });
+        Some(mid)
     }
 
     /// Scatter destructible barrels/urns, chests, and shrines on walkable NavMesh for the area.
@@ -1781,6 +1879,22 @@ impl CombatWorld {
             age: 0.0,
             max_age: duration.max(1.5),
         });
+    }
+
+    /// Show a Switch-style non-blocking NPC portrait voice banner AND queue the paired
+    /// official `zhCN` voice audio key for immediate playback by the audio host.
+    pub fn show_voice_banner_voiced(
+        &mut self,
+        speaker: impl Into<String>,
+        portrait_key: impl Into<String>,
+        text: impl Into<String>,
+        voice_key: &str,
+        duration: f32,
+    ) {
+        self.show_voice_banner(speaker, portrait_key, text, duration);
+        if !voice_key.is_empty() {
+            self.pending_voice_key = Some(voice_key.to_string());
+        }
     }
 
     pub fn step(&mut self, input: CombatInput) {
@@ -2806,7 +2920,19 @@ impl CombatWorld {
             self.hero.hp = (self.hero.hp + self.hero.life_on_hit).min(self.hero.max_hp);
         }
 
-        let (mid, mpos, killed, xp, is_elite, is_boss, boss_id, is_skeleton, is_exploder, m_dmg) = {
+        let (
+            mid,
+            mpos,
+            killed,
+            xp,
+            is_elite,
+            is_boss,
+            boss_id,
+            is_skeleton,
+            is_exploder,
+            is_goblin,
+            m_dmg,
+        ) = {
             let m = &mut self.monsters[idx];
             if !m.is_alive() {
                 return;
@@ -2837,6 +2963,7 @@ impl CombatWorld {
             }
             let skel = m.is_skeleton;
             let expl = m.behavior == MonsterBehavior::Exploder;
+            let gob = m.behavior == MonsterBehavior::Goblin;
             if m.hp <= 0.0 {
                 m.state = AnimState::Death;
                 m.state_time = 0.0;
@@ -2852,15 +2979,16 @@ impl CombatWorld {
                     m.boss_id.clone(),
                     skel,
                     expl,
+                    gob,
                     m.damage,
                 )
             } else {
-                if allow_stagger && !m.is_elite && m.state != AnimState::Attack1 {
+                if allow_stagger && !m.is_elite && !gob && m.state != AnimState::Attack1 {
                     m.state = AnimState::Hit;
                     m.state_time = 0.0;
                 }
                 (
-                    m.id, m.pos, false, 0, m.is_elite, m.is_boss, None, skel, expl, m.damage,
+                    m.id, m.pos, false, 0, m.is_elite, m.is_boss, None, skel, expl, gob, m.damage,
                 )
             }
         };
@@ -2940,9 +3068,37 @@ impl CombatWorld {
                 [0.95, 0.25, 0.18, 0.78],
                 0.36,
             );
-            self.sound_events
-                .push(SoundEvent::MonsterDeath { is_skeleton });
-            self.spawn_loot_burst(mpos, is_elite);
+            if is_goblin {
+                self.sound_events.push(SoundEvent::GoblinDeath);
+                self.spawn_ring(mpos, 1.5, 16.0, [1.0, 0.84, 0.24, 0.96], 0.55);
+                // Treasure Goblin Loot Fountain: 1 Legendary + 1 Set + 2 Rare + 4 Gold piles!
+                let fountain_slots = [
+                    (EquipSlot::Weapon, ItemRarity::Legendary),
+                    (EquipSlot::Chest, ItemRarity::Set),
+                    (EquipSlot::Helm, ItemRarity::Rare),
+                    (EquipSlot::Ring1, ItemRarity::Rare),
+                ];
+                for (slot, rarity) in fountain_slots {
+                    let sp = self.scatter_drop_pos(mpos, 3.0, 9.5);
+                    self.spawn_forced_item(sp, slot, rarity);
+                }
+                for _ in 0..4 {
+                    let sp = self.scatter_drop_pos(mpos, 2.5, 10.5);
+                    let amt = 70 + (self.next_u32() % 80);
+                    let id = self.alloc_id();
+                    self.drops.push(GroundDrop {
+                        id,
+                        pos: sp,
+                        kind: DropKind::Gold(amt),
+                        age: 0.0,
+                    });
+                }
+                self.push_toast("击杀盗宝地精！传奇宝藏喷涌而出！", [1.0, 0.78, 0.22, 1.0]);
+            } else {
+                self.sound_events
+                    .push(SoundEvent::MonsterDeath { is_skeleton });
+                self.spawn_loot_burst(mpos, is_elite);
+            }
             if is_exploder && !is_boss {
                 self.hazards.push(HazardZoneSim {
                     pos: mpos,
@@ -3034,6 +3190,9 @@ impl CombatWorld {
         type PendingEnemyProj = ([f32; 3], [f32; 2], f32, [f32; 4]);
         let mut new_enemy_projs: Vec<PendingEnemyProj> = Vec::new();
         let mut resurrect_origins: Vec<[f32; 3]> = Vec::new();
+        let mut goblin_gold_drops: Vec<([f32; 3], u32)> = Vec::new();
+        let mut goblin_sounds: Vec<SoundEvent> = Vec::new();
+        let mut goblin_toasts: Vec<(String, [f32; 4])> = Vec::new();
 
         for m in &mut self.monsters {
             m.state_time += dt;
@@ -3069,6 +3228,74 @@ impl CombatWorld {
             let dx = hpos[0] - m.pos[0];
             let dy = hpos[1] - m.pos[1];
             let d = (dx * dx + dy * dy).sqrt();
+
+            // Treasure Goblin fleeing AI: giggles, flees away from hero dropping gold coins,
+            // and opens an escape portal after 18s unless slain first.
+            if m.behavior == MonsterBehavior::Goblin {
+                if !m.goblin_alerted {
+                    if d <= m.aggro_range || m.hp < m.max_hp || m.state != AnimState::Idle {
+                        m.goblin_alerted = true;
+                        m.state = AnimState::Run;
+                        m.state_time = 0.0;
+                        m.behavior_cd = 4.2;
+                        goblin_sounds.push(SoundEvent::GoblinGiggle);
+                        new_rings.push((m.pos, 1.5, 11.0, [1.0, 0.84, 0.26, 0.95], 0.50));
+                        goblin_toasts.push((
+                            "发现了盗宝地精！趁它逃进传送门前击败它！".to_string(),
+                            [1.0, 0.84, 0.26, 1.0],
+                        ));
+                    } else {
+                        continue;
+                    }
+                }
+                m.goblin_escape_timer -= dt;
+                m.goblin_coin_timer -= dt;
+                if m.behavior_cd <= 0.0 {
+                    goblin_sounds.push(SoundEvent::GoblinGiggle);
+                    m.behavior_cd = 4.4;
+                }
+                if m.goblin_coin_timer <= 0.0 {
+                    m.goblin_coin_timer = 0.85;
+                    goblin_gold_drops.push((m.pos, 22 + (m.id % 25)));
+                    new_rings.push((m.pos, 0.8, 3.8, [1.0, 0.86, 0.28, 0.82], 0.28));
+                }
+                if m.goblin_escape_timer <= 0.0 {
+                    m.hp = 0.0;
+                    m.state = AnimState::Death;
+                    m.state_time = 0.0;
+                    m.death_timer = 0.01;
+                    new_rings.push((m.pos, 1.5, 11.5, [0.22, 0.88, 1.0, 0.96], 0.55));
+                    goblin_toasts.push((
+                        "盗宝地精钻进传送门逃跑了！".to_string(),
+                        [0.48, 0.86, 1.0, 1.0],
+                    ));
+                    continue;
+                }
+                if m.goblin_escape_timer <= 4.0 && m.goblin_coin_timer > 0.72 {
+                    new_rings.push((m.pos, 1.2, 6.8, [0.22, 0.88, 1.0, 0.92], 0.40));
+                }
+                let (ax, ay) = norm_xy(-dx, -dy);
+                let eff_spd = m.move_speed * (1.0 - m.slow_frac).clamp(0.45, 1.0);
+                // Try direct flee vector first, then angular wall-slide evasions so it never stalls.
+                const ANGLES: [f32; 5] = [0.0, 0.78, -0.78, 1.57, -1.57];
+                let mut moved = false;
+                for &ang in &ANGLES {
+                    let (sa, ca) = ang.sin_cos();
+                    let rx = ax * ca - ay * sa;
+                    let ry = ax * sa + ay * ca;
+                    if slide_move(&self.nav, &mut m.pos, rx, ry, eff_spd, dt) {
+                        m.yaw = ry.atan2(rx);
+                        moved = true;
+                        break;
+                    }
+                }
+                m.state = if moved {
+                    AnimState::Run
+                } else {
+                    AnimState::Idle
+                };
+                continue;
+            }
 
             // Multi-phase Boss AI (100% -> 65% -> 30%)
             if m.is_boss {
@@ -3515,8 +3742,25 @@ impl CombatWorld {
                     behavior_cd: 0.0,
                     charge_timer: 0.0,
                     charge_dir: [1.0, 0.0],
+                    goblin_escape_timer: 0.0,
+                    goblin_coin_timer: 0.0,
+                    goblin_alerted: false,
                 });
             }
+        }
+
+        for (pos, amt) in goblin_gold_drops {
+            let id = self.alloc_id();
+            self.drops.push(GroundDrop {
+                id,
+                pos,
+                kind: DropKind::Gold(amt),
+                age: 0.0,
+            });
+        }
+        self.sound_events.extend(goblin_sounds);
+        for (msg, col) in goblin_toasts {
+            self.push_toast(msg, col);
         }
 
         // Apply damage to hero
@@ -4140,6 +4384,9 @@ impl CombatWorld {
                 behavior_cd: 0.05,
                 charge_timer: 0.0,
                 charge_dir: [1.0, 0.0],
+                goblin_escape_timer: 18.0,
+                goblin_coin_timer: 0.85,
+                goblin_alerted: false,
             });
         }
         let mut peak_eproj = 0usize;
@@ -4174,6 +4421,8 @@ impl CombatWorld {
         table: &[MonsterStats],
     ) -> Result<QuestSmokeReport, String> {
         let mut qlog = QuestLog::new();
+        qlog.on_kill_monster(4)
+            .ok_or_else(|| "failed to advance defend_gate".to_string())?;
         qlog.on_talk_npc("leah")
             .ok_or_else(|| "failed to advance talk_leah".to_string())?;
         qlog.on_talk_npc("cain")
@@ -4503,5 +4752,65 @@ mod tests {
             world.hero.pos[0] - start_x
         );
         assert_eq!(world.hero.dodge_timer, 0.0);
+    }
+
+    #[test]
+    fn treasure_goblin_flees_and_drops_loot_fountain() {
+        let nav = flat_nav(40, 40);
+        let mut world = CombatWorld::new(nav, "weeping_hollow".into(), [45.0, 45.0, 0.0], None);
+        let gid = world
+            .spawn_treasure_goblin(0, Some([57.0, 45.0, 0.0]))
+            .expect("goblin should spawn on walkable nav");
+        let start_dist = (world.monsters[0].pos[0] - world.hero.pos[0])
+            .hypot(world.monsters[0].pos[1] - world.hero.pos[1]);
+        // Step 1.5s -> goblin alerts, giggles, flees further away, and drops trail gold
+        for _ in 0..45 {
+            world.step(CombatInput {
+                dt: 1.0 / 30.0,
+                ..Default::default()
+            });
+        }
+        let g = world.monsters.iter().find(|m| m.id == gid).unwrap();
+        assert!(g.goblin_alerted);
+        let fled_dist = (g.pos[0] - world.hero.pos[0]).hypot(g.pos[1] - world.hero.pos[1]);
+        assert!(
+            fled_dist > start_dist + 12.0,
+            "goblin should flee from hero (start={start_dist:.1}, fled={fled_dist:.1})"
+        );
+        assert!(
+            world
+                .drops
+                .iter()
+                .any(|d| matches!(d.kind, DropKind::Gold(_))),
+            "fleeing goblin should drop gold trail"
+        );
+        assert!(world.sound_events.contains(&SoundEvent::GoblinGiggle));
+
+        // Slay the goblin -> huge loot fountain with guaranteed Legendary + Set + Rare + Gold!
+        let idx = world.monsters.iter().position(|m| m.id == gid).unwrap();
+        world.drops.clear();
+        world.damage_monster(idx, 9999.0, [1.0, 0.0], 0.0, false);
+        let leg_cnt = world
+            .drops
+            .iter()
+            .filter(|d| matches!(&d.kind, DropKind::Item(it) if it.rarity == ItemRarity::Legendary))
+            .count();
+        let item_cnt = world
+            .drops
+            .iter()
+            .filter(|d| matches!(&d.kind, DropKind::Item(_)))
+            .count();
+        let gold_cnt = world
+            .drops
+            .iter()
+            .filter(|d| matches!(&d.kind, DropKind::Gold(_)))
+            .count();
+        assert!(leg_cnt >= 1, "goblin must drop at least 1 Legendary item");
+        assert!(item_cnt >= 4, "goblin loot fountain must drop >= 4 items");
+        assert!(
+            gold_cnt >= 4,
+            "goblin loot fountain must drop >= 4 gold piles"
+        );
+        assert!(world.sound_events.contains(&SoundEvent::GoblinDeath));
     }
 }

@@ -203,7 +203,22 @@ pub fn collect_core_audio(arc: &CascArchive) -> Vec<AudioAsset> {
         (
             "sfx_legendary_drop",
             "UI",
-            &["magic_3", "magic_1", "quest_update"],
+            &[
+                "halo_legendary_magic_3",
+                "magic_3",
+                "magic_1",
+                "quest_update",
+            ],
+        ),
+        (
+            "sfx_goblin_giggle",
+            "Monster_TreasureGoblin",
+            &["throwportal_01", "use_portal_vocal_01", "gethit_01"],
+        ),
+        (
+            "sfx_goblin_death",
+            "Monster_TreasureGoblin",
+            &["death_01", "death_02", "death"],
         ),
         ("sfx_level_up", "UI", &["levelup", "quest_accept"]),
         ("sfx_ui_open", "UI", &["windowopen", "interface_select"]),
@@ -232,7 +247,7 @@ pub fn collect_core_audio(arc: &CascArchive) -> Vec<AudioAsset> {
             "Monster_SkeletonKing",
             &["cleave", "swing", "attack", "impact"],
         ),
-        // Compact Act I Ogg Vorbis tracks (~0.7 MiB dungeon + ~1.8 MiB town)
+        // Compact Act I Ogg Vorbis tracks (~0.7 MiB dungeon + ~1.8 MiB town) + streaming ambient loops
         (
             "bgm_cathedral",
             "Music_Act1_Int",
@@ -242,6 +257,16 @@ pub fn collect_core_audio(arc: &CascArchive) -> Vec<AudioAsset> {
             "bgm_tristram",
             "Music_Act1_Ext",
             &["tristramfields_d3_a1_ext_01", "oldtristram_d3_a1_ext_01"],
+        ),
+        (
+            "amb_tristram",
+            "PAmb_trOUT",
+            &["cliffwind_loop", "cavern_loop", "waterfall_loop"],
+        ),
+        (
+            "amb_dungeon",
+            "PAmb_trDun",
+            &["starhiss-02", "starhiss-03", "centerwheels"],
         ),
     ];
 
@@ -296,11 +321,25 @@ pub fn collect_core_audio(arc: &CascArchive) -> Vec<AudioAsset> {
         });
     }
 
-    // Compact localized OggS voice lines for M4 Act I campaign (~290 KiB total).
+    // Full Act I localized OggS voice lines (Rumford gate attack, Leah, Cain, Blacksmith, Skeleton King).
     let voices: &[(&str, i32, u32)] = &[
-        ("voice_cain_greet", 81329, 0), // D_A1C1CainIntro
-        ("voice_cain_gasp", 81331, 0),  // D_A1C1SkeletonKingTauntCain
-        ("voice_sk_taunt", 81331, 1),   // D_A1C1SkeletonKingTauntCain
+        ("voice_rumford_warn", 199149, 0), // D_Rumford_GateIntro2 (more undead!)
+        ("voice_rumford_gate", 199149, 1), // D_Rumford_GateIntro2 (clear them first!)
+        ("voice_rumford_open", 151105, 0), // D_Rumford_OpenGates (open the gates!)
+        ("voice_rumford_star", 151089, 1), // D_Rumford_GateIntro (star hit old cathedral)
+        ("voice_rumford_town", 151109, 0), // D_Tristram_RumfordConversation
+        ("voice_leah_intro_0", 198543, 0), // D_Leah_CainRescueIntro_New line0
+        ("voice_leah_intro_1", 198543, 2), // D_Leah_CainRescueIntro_New follow-up
+        ("voice_leah_cainsroom", 202959, 0), // D_Leah_CainsRoom
+        ("voice_leah_turnin", 202959, 1),  // D_Leah_CainsRoom line2
+        ("voice_cain_greet", 81329, 0),    // D_A1C1CainIntro
+        ("voice_cain_sk_quest", 96401, 0), // D_Cain_SkeletonKingQuest_Intro
+        ("voice_cain_gasp", 81331, 0),     // D_A1C1SkeletonKingTauntCain
+        ("voice_blacksmith_intro", 198295, 0), // D_BlacksmithIntro_New
+        ("voice_blacksmith_tristram", 172466, 0), // D_Blacksmith_Tristram
+        ("voice_sk_taunt", 81331, 1),      // D_A1C1SkeletonKingTauntCain
+        ("voice_sk_intro", 137826, 0),     // D_A1SkeletonKingIntroFloat
+        ("voice_sk_throne", 102506, 0),    // D_A1SkeletonKingThroneFloat
     ];
     for &(key, sbid, fid) in voices {
         if let Ok(bytes) = arc.read_sub(sbid, fid) {
