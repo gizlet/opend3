@@ -2004,6 +2004,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     let mut prev_l2 = false;
     let mut prev_r2 = false;
     let mut prev_dpad = [false; 4];
+    let mut prev_stick_dir = (0i8, 0i8);
     let mut frame_idx: u32 = 0;
 
     'main_loop: loop {
@@ -2150,6 +2151,12 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 SdlEvent::MouseWheel { y, .. } => {
                     dist = (dist * if y > 0 { 0.88 } else { 1.12 }).clamp(22.0, 180.0);
                 }
+                SdlEvent::ControllerAdded { index } => {
+                    win.open_controller(index);
+                }
+                SdlEvent::ControllerRemoved { .. } => {
+                    win.prune_detached_controllers();
+                }
                 _ => {}
             }
         }
@@ -2161,12 +2168,21 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         fps_smooth = fps_smooth * 0.9 + (1.0 / dt) * 0.1;
 
         let inp = input.read(&win, now_sec);
+        if frame_idx == 0 {
+            eprintln!(
+                "[input] controllers={:?} kbd_is_pad={}",
+                inp.controllers, inp.keyboard_is_gamepad
+            );
+        }
+        let edge = |b: Button, prev: bool| {
+            inp.presses[b as usize] || (inp.mapped.down(b) && !prev && frame_idx > 0)
+        };
         let sel = inp.mapped.down(Button::Select);
         let start_btn = inp.mapped.down(Button::Start);
         if sel && start_btn {
             break 'main_loop;
         }
-        if sel && !prev_select && ui.panel != UiPanel::Title {
+        if edge(Button::Select, prev_select) && ui.panel != UiPanel::Title {
             toggle_inv = true;
         }
         let btn_a = inp.mapped.down(Button::A);
@@ -2184,10 +2200,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             inp.mapped.down(Button::Down),
         ];
         if ui.is_open() {
-            if btn_a && !prev_a {
+            if edge(Button::A, prev_a) {
                 ui_confirm = true;
             }
-            if btn_b && !prev_b {
+            if edge(Button::B, prev_b) {
                 if ui.panel == UiPanel::Title {
                     ui.confirm_new_game = false;
                 } else {
@@ -2204,20 +2220,19 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     ui.close();
                 }
             }
-            if btn_x && !prev_x && ui.panel == UiPanel::Title && ui.has_save {
+            if edge(Button::X, prev_x) && ui.panel == UiPanel::Title && ui.has_save {
                 ui_new_game = true;
             }
-            if btn_y && !prev_y {
+            if edge(Button::Y, prev_y) {
                 ui_salvage_bulk = true;
             }
-            if btn_l1 && !prev_l1 {
+            if edge(Button::L1, prev_l1) {
                 ui_tab = true;
             }
-            if btn_r1 && !prev_r1 {
+            if edge(Button::R1, prev_r1) {
                 ui_cycle_panel = true;
             }
-            if start_btn
-                && !prev_start
+            if edge(Button::Start, prev_start)
                 && matches!(
                     ui.panel,
                     UiPanel::Inventory | UiPanel::Skills | UiPanel::Quests | UiPanel::WorldMap
@@ -2225,20 +2240,47 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             {
                 quick_save = true;
             }
-            if dpad[0] && !prev_dpad[0] {
+            if edge(Button::Left, prev_dpad[0]) {
                 ui_move.0 -= 1;
             }
-            if dpad[1] && !prev_dpad[1] {
+            if edge(Button::Right, prev_dpad[1]) {
                 ui_move.0 += 1;
             }
-            if dpad[2] && !prev_dpad[2] {
+            if edge(Button::Up, prev_dpad[2]) {
                 ui_move.1 -= 1;
             }
-            if dpad[3] && !prev_dpad[3] {
+            if edge(Button::Down, prev_dpad[3]) {
                 ui_move.1 += 1;
             }
+            let (lsx, lsy) = inp.mapped.sticks[0];
+            let stick_x: i8 = if lsx < -0.55 {
+                -1
+            } else if lsx > 0.55 {
+                1
+            } else if lsx.abs() < 0.35 {
+                0
+            } else {
+                prev_stick_dir.0
+            };
+            let stick_y: i8 = if lsy < -0.55 {
+                -1
+            } else if lsy > 0.55 {
+                1
+            } else if lsy.abs() < 0.35 {
+                0
+            } else {
+                prev_stick_dir.1
+            };
+            if stick_x != 0 && stick_x != prev_stick_dir.0 {
+                ui_move.0 += stick_x as i32;
+            }
+            if stick_y != 0 && stick_y != prev_stick_dir.1 {
+                ui_move.1 += stick_y as i32;
+            }
+            prev_stick_dir = (stick_x, stick_y);
         } else {
-            if start_btn && !prev_start {
+            prev_stick_dir = (0, 0);
+            if edge(Button::Start, prev_start) {
                 if !world.hero.is_alive()
                     || (!world.is_town && world.alive_monsters() == 0 && !monster_stats.is_empty())
                 {
@@ -2247,10 +2289,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     toggle_map = true;
                 }
             }
-            if btn_l1 && !prev_l1 {
+            if edge(Button::L1, prev_l1) {
                 toggle_quests = true;
             }
-            if btn_a && !prev_a {
+            if edge(Button::A, prev_a) {
                 let near_npc = find_nearby_npc(&town_npcs, &world.area_id, world.hero.pos, 18.0)
                     .is_some()
                     || find_nearby_gizmo(&gizmos, &world.area_id, world.hero.pos, 18.0).is_some()
@@ -2266,19 +2308,19 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     cleave_pressed = true;
                 }
             }
-            if btn_b && !prev_b {
+            if edge(Button::B, prev_b) {
                 dash_pressed = true;
             }
-            if btn_y && !prev_y {
+            if edge(Button::Y, prev_y) {
                 potion_pressed = true;
             }
-            if btn_r1 && !prev_r1 {
+            if edge(Button::R1, prev_r1) {
                 skill3_pressed = true;
             }
-            if btn_l2 && !prev_l2 {
+            if edge(Button::L2, prev_l2) {
                 skill4_pressed = true;
             }
-            if btn_r2 && !prev_r2 {
+            if edge(Button::R2, prev_r2) {
                 skill5_pressed = true;
             }
         }
@@ -2759,7 +2801,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 move_y: wy,
                 cleave_pressed,
                 cleave_held: (btn_a || keys[SCANCODE_J] || mouse_left) && !interact_pressed,
-                whirlwind_held: btn_x || keys[SCANCODE_K] || mouse_right,
+                whirlwind_held: btn_x
+                    || inp.presses[Button::X as usize]
+                    || keys[SCANCODE_K]
+                    || mouse_right,
                 dash_pressed,
                 skill3_pressed,
                 skill4_pressed,
