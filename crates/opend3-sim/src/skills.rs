@@ -238,7 +238,12 @@ impl HeroClass {
                 color,
                 anim,
                 effect,
-                desc,
+                desc: desc.to_string(),
+                dmg_formula: String::new(),
+                sf_scalars: [0.0; 8],
+                rune_names: default_rune_names(),
+                unlock_level: 1,
+                category: 0,
             }
         };
 
@@ -866,6 +871,29 @@ impl SkillEffect {
             Self::Summon { .. } => "召唤协同",
         }
     }
+
+    pub const fn base_dmg_mult(self) -> f32 {
+        match self {
+            Self::MeleeCone { dmg_mult, .. }
+            | Self::Projectile { dmg_mult, .. }
+            | Self::ChannelAoe { dmg_mult, .. }
+            | Self::GroundDot { dmg_mult, .. }
+            | Self::Dash { dmg_mult, .. }
+            | Self::CrowdControl { dmg_mult, .. }
+            | Self::Summon { dmg_mult, .. } => dmg_mult,
+            Self::Buff { dmg_bonus, .. } => 1.0 + dmg_bonus,
+        }
+    }
+}
+
+pub fn default_rune_names() -> [String; 5] {
+    [
+        "符文 A".to_string(),
+        "符文 B".to_string(),
+        "符文 C".to_string(),
+        "符文 D".to_string(),
+        "符文 E".to_string(),
+    ]
 }
 
 #[derive(Clone, Debug)]
@@ -881,7 +909,522 @@ pub struct SkillSpec {
     pub color: [f32; 4],
     pub anim: AnimState,
     pub effect: SkillEffect,
-    pub desc: &'static str,
+    pub desc: String,
+    /// Optional inline D3 `Power` formula string (e.g. `SF_4 + 0.5`) evaluated via `formula.rs`.
+    pub dmg_formula: String,
+    /// Extracted numeric `SF_*` scalar floats from the `Power` `TagMap`.
+    pub sf_scalars: [f32; 8],
+    /// Localized rune names for Runes A..E (`rune` index `1..=5`).
+    pub rune_names: [String; 5],
+    pub unlock_level: u8,
+    pub category: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct PassiveSpec {
+    pub power_sno: i32,
+    pub name: String,
+    pub unlock_level: u8,
+    /// `0 = +8% dmg`, `1 = +10% armor`, `2 = +4% crit`, `3 = +6% move/regen`.
+    pub kind: u8,
+}
+
+impl PassiveSpec {
+    pub fn from_catalog(
+        power_sno: i32,
+        internal_name: &str,
+        display_name: &str,
+        unlock_level: u8,
+    ) -> Self {
+        let low = internal_name.to_ascii_lowercase();
+        let kind = if low.contains("armor")
+            || low.contains("tough")
+            || low.contains("nerve")
+            || low.contains("blur")
+            || low.contains("harmony")
+            || low.contains("resolve")
+            || low.contains("shield")
+            || low.contains("iron")
+            || low.contains("def")
+            || low.contains("vital")
+            || low.contains("jungle")
+            || low.contains("indestructible")
+        {
+            1
+        } else if low.contains("crit")
+            || low.contains("sharpshooter")
+            || low.contains("ruthless")
+            || low.contains("weaponsmaster")
+            || low.contains("archery")
+            || low.contains("serrated")
+            || low.contains("prec")
+            || low.contains("seize")
+        {
+            2
+        } else if low.contains("speed")
+            || low.contains("fleet")
+            || low.contains("tactical")
+            || low.contains("evocation")
+            || low.contains("astral")
+            || low.contains("blood")
+            || low.contains("spirit")
+            || low.contains("exalted")
+            || low.contains("boon")
+            || low.contains("pound")
+            || low.contains("unforgiving")
+        {
+            3
+        } else {
+            (power_sno.unsigned_abs() % 4) as u8
+        };
+        let name = if display_name.trim().is_empty() {
+            internal_name.to_string()
+        } else {
+            display_name.to_string()
+        };
+        Self {
+            power_sno,
+            name,
+            unlock_level: unlock_level.max(1),
+            kind,
+        }
+    }
+
+    pub const fn desc_zh(&self) -> &'static str {
+        match self.kind {
+            1 => "护甲与全抗提升 +10%",
+            2 => "暴击几率提升 +4%，暴击伤害 +10%",
+            3 => "移动速度 +6%，资源回复速度提升",
+            _ => "所有技能伤害提升 +8%",
+        }
+    }
+}
+
+/// Returns `(tinted_rgba, dmg_scale, cd_scale, radius_scale, element_label_zh)` for rune `0..=5`.
+pub fn rune_modifier(rune: u8, base: [f32; 4]) -> ([f32; 4], f32, f32, f32, &'static str) {
+    let blend = |tint: [f32; 3]| -> [f32; 4] {
+        [
+            (base[0] * 0.42 + tint[0] * 0.58).clamp(0.0, 1.0),
+            (base[1] * 0.42 + tint[1] * 0.58).clamp(0.0, 1.0),
+            (base[2] * 0.42 + tint[2] * 0.58).clamp(0.0, 1.0),
+            base[3],
+        ]
+    };
+    match rune {
+        1 => (blend([1.0, 0.36, 0.12]), 1.18, 1.05, 1.08, "烈焰"),
+        2 => (blend([0.36, 0.84, 1.0]), 1.08, 0.94, 1.12, "寒冰"),
+        3 => (blend([0.62, 0.68, 1.0]), 1.12, 0.88, 1.05, "闪电"),
+        4 => (blend([0.52, 0.96, 0.40]), 1.15, 0.96, 1.15, "剧毒/秘法"),
+        5 => (blend([1.0, 0.88, 0.42]), 1.24, 1.00, 1.00, "神圣/强击"),
+        _ => (base, 1.0, 1.0, 1.0, "无符文"),
+    }
+}
+
+/// Build a playable `SkillSpec` for any active skill in a hero's `SkillKit`, reusing the
+/// hand-tuned starter spec when `power_sno` matches one of the 28 defaults and otherwise
+/// classifying cleanly into the 8 generic `SkillEffect` primitives from `Power` metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_skill_spec(
+    class: HeroClass,
+    starters: &[SkillSpec; 4],
+    power_sno: i32,
+    category: i32,
+    unlock_level: u8,
+    internal_name: &str,
+    display_name: &str,
+    rune_names: [String; 5],
+    dmg_formula: String,
+    sf_scalars: [f32; 8],
+) -> SkillSpec {
+    if let Some(base) = starters.iter().find(|s| s.power_sno == power_sno) {
+        let mut s = base.clone();
+        if !display_name.trim().is_empty() {
+            s.name = display_name.to_string();
+        }
+        s.rune_names = rune_names;
+        s.dmg_formula = dmg_formula;
+        s.sf_scalars = sf_scalars;
+        s.unlock_level = unlock_level.max(1);
+        s.category = category;
+        return s;
+    }
+
+    let name = if display_name.trim().is_empty() {
+        internal_name.to_string()
+    } else {
+        display_name.to_string()
+    };
+    let short_name: String = name.chars().take(3).collect();
+    let low = internal_name.to_ascii_lowercase();
+    let ranged_cls = matches!(
+        class,
+        HeroClass::DemonHunter | HeroClass::Wizard | HeroClass::WitchDoctor
+    );
+    let h = power_sno.unsigned_abs();
+    let tier_mult = 1.0 + ((unlock_level.clamp(1, 61) as f32) / 61.0) * 0.55;
+    let accent = class.accent_rgba();
+    let color = if low.contains("fire")
+        || low.contains("flame")
+        || low.contains("meteor")
+        || low.contains("burn")
+        || low.contains("inferno")
+    {
+        [1.0, 0.44, 0.16, 1.0]
+    } else if low.contains("frost")
+        || low.contains("ice")
+        || low.contains("cold")
+        || low.contains("blizzard")
+        || low.contains("frozen")
+    {
+        [0.42, 0.86, 1.0, 1.0]
+    } else if low.contains("lightn")
+        || low.contains("shock")
+        || low.contains("storm")
+        || low.contains("thunder")
+        || low.contains("static")
+    {
+        [0.64, 0.72, 1.0, 1.0]
+    } else if low.contains("poison")
+        || low.contains("acid")
+        || low.contains("plague")
+        || low.contains("locust")
+        || low.contains("blight")
+    {
+        [0.42, 0.94, 0.36, 1.0]
+    } else if low.contains("blood") || low.contains("siphon") || low.contains("crimson") {
+        [0.92, 0.20, 0.28, 1.0]
+    } else if low.contains("holy") || low.contains("heaven") || low.contains("sanct") {
+        [1.0, 0.90, 0.46, 1.0]
+    } else {
+        accent
+    };
+
+    let (res_delta, res_ps, cd, anim, effect, desc) = if low.contains("whirlwind")
+        || low.contains("disintegrate")
+        || low.contains("rayoffrost")
+        || low.contains("arcanetorrent")
+        || low.contains("rapidfire")
+        || low.contains("strafe")
+        || low.contains("tempestrush")
+        || low.contains("firebats")
+        || low.contains("siphonblood")
+    {
+        (
+            0.0,
+            16.0 + (h % 6) as f32,
+            0.0,
+            AnimState::Whirlwind,
+            SkillEffect::ChannelAoe {
+                range: if ranged_cls { 22.0 } else { 15.0 },
+                dmg_mult: 0.76 * tier_mult,
+                tick: 0.20,
+                move_speed_mult: if ranged_cls { 0.35 } else { 0.80 },
+            },
+            "持续引导能量冲击周围目标",
+        )
+    } else if low.contains("dash")
+        || low.contains("charge")
+        || low.contains("vault")
+        || low.contains("teleport")
+        || low.contains("leap")
+        || low.contains("steed")
+        || low.contains("bloodrush")
+        || low.contains("spiritwalk")
+        || low.contains("falling_sword")
+        || low.contains("fallingsword")
+    {
+        (
+            if matches!(class, HeroClass::Barbarian) {
+                12.0
+            } else {
+                0.0
+            },
+            0.0,
+            2.6 + (h % 4) as f32 * 0.45,
+            AnimState::Dash,
+            SkillEffect::Dash {
+                speed: 94.0 + (h % 3) as f32 * 14.0,
+                duration: 0.22,
+                dmg_mult: 1.15 * tier_mult,
+                invuln: true,
+                knockback: 4.5,
+            },
+            "高速突进或闪现位移，规避伤害并冲击沿途敌人",
+        )
+    } else if low.contains("summon")
+        || low.contains("dog")
+        || low.contains("gargantuan")
+        || low.contains("fetish")
+        || low.contains("companion")
+        || low.contains("sentry")
+        || low.contains("hydra")
+        || low.contains("skeleton")
+        || low.contains("golem")
+        || low.contains("revive")
+        || low.contains("mystically")
+        || low.contains("phalanx")
+        || low.contains("calloftheancients")
+    {
+        let cnt = if low.contains("gargantuan") || low.contains("golem") || low.contains("hydra") {
+            1
+        } else {
+            2
+        };
+        (
+            -24.0,
+            0.0,
+            5.5,
+            AnimState::Attack2,
+            SkillEffect::Summon {
+                count: cnt,
+                max_active: (cnt + 2).min(4),
+                duration: 24.0,
+                hp_frac: if cnt == 1 { 1.1 } else { 0.65 },
+                dmg_mult: (if cnt == 1 { 0.92 } else { 0.58 }) * tier_mult,
+                speed: 24.0,
+            },
+            "召唤盟友或炮台协同作战",
+        )
+    } else if low.contains("armor")
+        || low.contains("skin")
+        || low.contains("shield") && !low.contains("bash") && !low.contains("throw")
+        || low.contains("shout")
+        || low.contains("warcry")
+        || low.contains("mantra")
+        || low.contains("laws")
+        || low.contains("serenity")
+        || low.contains("vengeance")
+        || low.contains("shadowpower")
+        || low.contains("smokescreen")
+        || low.contains("preparation")
+        || low.contains("wrathoftheberserker")
+        || low.contains("archon")
+        || low.contains("akarats")
+        || low.contains("ignorepain")
+        || low.contains("battlerage")
+        || low.contains("epiphany")
+        || low.contains("familiar")
+        || low.contains("magicweapon")
+        || low.contains("breathofheaven")
+        || low.contains("inner_sanctuary")
+        || low.contains("innersanctuary")
+        || low.contains("bigbadvoodoo")
+        || low.contains("simulacrum")
+        || low.contains("landofthedead")
+    {
+        (
+            if matches!(class, HeroClass::Barbarian) {
+                18.0
+            } else {
+                -15.0
+            },
+            0.0,
+            7.0 + (h % 5) as f32 * 0.8,
+            AnimState::Attack2,
+            SkillEffect::Buff {
+                duration: 7.5,
+                dmg_bonus: 0.22 + (h % 4) as f32 * 0.06,
+                armor_bonus: 0.28,
+                speed_bonus: 0.14,
+                shield_frac: 0.26,
+            },
+            "激发强力护盾与战斗增益，全面提升攻防",
+        )
+    } else if low.contains("nova")
+        || low.contains("stomp")
+        || low.contains("cyclone")
+        || low.contains("blinding")
+        || low.contains("condemn")
+        || low.contains("glare")
+        || low.contains("provoke")
+        || low.contains("blackhole")
+        || low.contains("waveofforce")
+        || low.contains("horrify")
+        || low.contains("massconfusion")
+        || low.contains("hex")
+        || low.contains("threatening")
+        || low.contains("decrepify")
+        || low.contains("frailty")
+        || low.contains("leech")
+        || low.contains("fanofknives")
+        || low.contains("slowtime")
+        || low.contains("judgment")
+    {
+        (
+            -12.0,
+            0.0,
+            4.8 + (h % 4) as f32 * 0.6,
+            AnimState::Attack2,
+            SkillEffect::CrowdControl {
+                range: 19.0 + (h % 5) as f32,
+                dmg_mult: 1.05 * tier_mult,
+                freeze_secs: if low.contains("frost") || low.contains("ice") {
+                    2.4
+                } else {
+                    0.0
+                },
+                stun_secs: if low.contains("frost") || low.contains("slow") {
+                    0.0
+                } else {
+                    1.8
+                },
+                slow_secs: 2.5,
+                pull: low.contains("cyclone") || low.contains("stomp") || low.contains("blackhole"),
+            },
+            "释放范围控制波动，震晕、冻结或减速附近敌人",
+        )
+    } else if low.contains("blizzard")
+        || low.contains("meteor")
+        || low.contains("earthquake")
+        || low.contains("avalanche")
+        || low.contains("rainofvengeance")
+        || low.contains("caltrops")
+        || low.contains("spiketrap")
+        || low.contains("grasp")
+        || low.contains("acid")
+        || low.contains("wallofdeath")
+        || low.contains("piranhas")
+        || low.contains("locust")
+        || low.contains("haunt")
+        || low.contains("consecration")
+        || low.contains("fistoftheheavens")
+        || low.contains("heavensfury")
+        || low.contains("bombardment")
+        || low.contains("corpseexplosion")
+        || low.contains("deathsnova")
+        || low.contains("explosiveblast")
+        || low.contains("energytwister")
+        || low.contains("armyofthedead")
+    {
+        (
+            -22.0,
+            0.0,
+            1.4 + (h % 4) as f32 * 0.8,
+            AnimState::Attack2,
+            SkillEffect::GroundDot {
+                cast_range: if ranged_cls { 30.0 } else { 14.0 },
+                radius: 13.0 + (h % 4) as f32 * 1.5,
+                dmg_mult: 0.96 * tier_mult,
+                tick: 0.34,
+                duration: 2.8,
+                delay: if low.contains("meteor") || low.contains("bombard") {
+                    0.45
+                } else {
+                    0.05
+                },
+                slow_frac: if low.contains("blizzard") || low.contains("grasp") {
+                    0.35
+                } else {
+                    0.12
+                },
+            },
+            "在目标区域降下持续伤害领域",
+        )
+    } else if ranged_cls
+        || low.contains("arrow")
+        || low.contains("shot")
+        || low.contains("bolt")
+        || low.contains("missile")
+        || low.contains("orb")
+        || low.contains("spear")
+        || low.contains("lance")
+        || low.contains("dart")
+        || low.contains("spider")
+        || low.contains("toad")
+        || low.contains("bomb")
+        || low.contains("grenade")
+        || low.contains("chakram")
+        || low.contains("impale")
+        || low.contains("throw")
+        || low.contains("hammer")
+        || low.contains("spikes")
+        || low.contains("barrage")
+        || low.contains("waveoflight")
+        || low.contains("smite")
+        || low.contains("justice")
+        || low.contains("electrocute")
+        || low.contains("shockpulse")
+        || low.contains("spectral")
+        || low.contains("lashingtail")
+        || low.contains("seismicslam")
+    {
+        let is_primary = category <= 0 || unlock_level <= 3;
+        let multi = low.contains("multi")
+            || low.contains("split")
+            || low.contains("cluster")
+            || low.contains("grenade")
+            || low.contains("toad")
+            || low.contains("shockpulse")
+            || low.contains("fan");
+        (
+            if is_primary { 8.0 } else { -18.0 },
+            0.0,
+            if is_primary { 0.0 } else { 0.36 },
+            if is_primary {
+                AnimState::Attack1
+            } else {
+                AnimState::Attack2
+            },
+            SkillEffect::Projectile {
+                count: if multi { 3 } else { 1 },
+                spread_rad: if multi { 0.24 } else { 0.0 },
+                speed: 74.0 + (h % 5) as f32 * 5.0,
+                range: 48.0,
+                dmg_mult: (if is_primary { 1.02 } else { 1.48 }) * tier_mult,
+                radius: if multi { 1.8 } else { 2.2 },
+                pierce: low.contains("spear") || low.contains("lance") || low.contains("impale"),
+                homing: low.contains("hungering")
+                    || low.contains("missile")
+                    || low.contains("barrage"),
+            },
+            "发射远程能量投射物打击前方敌人",
+        )
+    } else {
+        let is_primary = category <= 0 || unlock_level <= 3;
+        (
+            if is_primary { 12.0 } else { -18.0 },
+            0.0,
+            if is_primary { 0.0 } else { 0.38 },
+            if is_primary {
+                AnimState::Attack1
+            } else {
+                AnimState::Attack2
+            },
+            SkillEffect::MeleeCone {
+                range: 15.0 + (h % 4) as f32 * 1.2,
+                half_cos: if low.contains("sweep") || low.contains("rend") {
+                    -0.1
+                } else {
+                    0.18
+                },
+                dmg_mult: (if is_primary { 1.08 } else { 1.56 }) * tier_mult,
+                knockback: if low.contains("bash") || low.contains("revenge") {
+                    5.0
+                } else {
+                    2.6
+                },
+            },
+            "挥动武器重击前方扇形范围内的敌人",
+        )
+    };
+
+    SkillSpec {
+        power_sno,
+        name,
+        short_name,
+        resource_delta: res_delta,
+        resource_per_sec: res_ps,
+        cooldown: cd,
+        color,
+        anim,
+        effect,
+        desc: desc.to_string(),
+        dmg_formula,
+        sf_scalars,
+        rune_names,
+        unlock_level: unlock_level.max(1),
+        category,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

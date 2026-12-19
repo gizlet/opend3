@@ -45,7 +45,7 @@ fn usage() -> ! {
            opend3 audit   --data <casc_dir> [--group <name>] [--limit <n>]\n\
            opend3 model   --data <dir> (--name <name> | --sno <id>) [view options]\n\
            opend3 scene   --data <dir> (--name <name> | --sno <id>) [view options]\n\
-           opend3 world   --data <dir> [--area tristram|cain|cathedral|inn] [view options]\n\
+           opend3 world   --data <dir> [--area tristram|cain|inn|old_ruins|cathedral|cath_l1|cath_l2|crypt] [view options]\n\
            opend3 pack    --data <casc_dir> --out <pack_dir> [pack options]\n\
          \n\
          View & world options (`--data` auto-detects `.opend3/pack.json` or raw CASC):\n\
@@ -68,6 +68,8 @@ fn usage() -> ! {
            --test-combat         Run headless combat/AI smoke test on a packed area and exit\n\
            --test-loot           Run headless loot/equip/blacksmith/vendor/save smoke test and exit\n\
            --test-skills         Run headless 7-class skill/affix smoke test and exit\n\
+           --test-skills-all     Exercise every catalog active skill & rune across all 7 classes\n\
+           --test-props          Test destructibles, chests, shrines & all 8 monster behaviors\n\
            --test-quest          Run headless Act I quest chain + 3-phase Skeleton King smoke test\n\
            --test-audio          Decode every packed SFX/BGM clip and verify non-silent PCM\n\
            --test-drlg           Run headless seeded DRLG generation & NavMesh connectivity test\n\
@@ -120,6 +122,8 @@ pub(crate) struct Opts {
     pub(crate) test_combat: bool,
     pub(crate) test_loot: bool,
     pub(crate) test_skills: bool,
+    pub(crate) test_skills_all: bool,
+    pub(crate) test_props: bool,
     pub(crate) test_quest: bool,
     pub(crate) test_audio: bool,
     pub(crate) test_drlg: bool,
@@ -186,6 +190,8 @@ fn parse_opts(args: &[String]) -> Opts {
             "--test-combat" => o.test_combat = true,
             "--test-loot" => o.test_loot = true,
             "--test-skills" => o.test_skills = true,
+            "--test-skills-all" => o.test_skills_all = true,
+            "--test-props" => o.test_props = true,
             "--test-quest" => o.test_quest = true,
             "--test-audio" => o.test_audio = true,
             "--test-drlg" => o.test_drlg = true,

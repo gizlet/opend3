@@ -31,14 +31,16 @@ use opend3_render::particles::{
 use opend3_render::skin::{SkinInstance, SkinTemplate};
 use opend3_render::{CullSphere, DrawCall, FrameStats, FxBeam, FxOrb, GpuAppearance, Renderer};
 use opend3_sim::combat::{
-    AnimState, CombatInput, CombatWorld, HeroSim, MonsterStats, PopupKind, SoundEvent,
-    HERO_CLEAVE_RANGE,
+    AnimState, CombatInput, CombatWorld, HeroSim, MonsterBehavior, MonsterStats, PopupKind,
+    SoundEvent, WorldPropKind, HERO_CLEAVE_RANGE,
 };
 use opend3_sim::drlg::{generate_dungeon, verify_nav_connected, DrlgTileDef};
 use opend3_sim::items::{DropKind, EquipSlot, Inventory, ItemRarity, ItemTemplate};
 use opend3_sim::quest::{filter_dialogue_for_class, LoreEntry, QuestEvent, QuestLog};
 use opend3_sim::save::{SaveData, DEFAULT_SAVE_FILE, SAVE_FORMAT_VERSION};
-use opend3_sim::skills::{HeroClass, SkillEffect};
+use opend3_sim::skills::{
+    rune_modifier, synthesize_skill_spec, HeroClass, PassiveSpec, SkillEffect, SkillSpec,
+};
 use opend3_sim::{NavTile, NavWorld};
 
 use crate::audio::{verify_audio_pack, GameAudio};
@@ -550,6 +552,8 @@ fn load_area_state(
     skin_templates: &mut HashMap<i32, SkinTemplate>,
     clips: &mut HashMap<(i32, i32), PackedAnimClip>,
     monster_stats: &[MonsterStats],
+    allowed_monsters: &[usize],
+    prop_templates: &[(u8, u8, String, i32)],
 ) -> Result<(CombatWorld, LoadedAreaGpu), String> {
     let meta = prepare_area_with_seed(source, area_name, opts.no_props, opts.drlg_seed)?;
     load_area_from_meta(
@@ -562,6 +566,8 @@ fn load_area_state(
         skin_templates,
         clips,
         monster_stats,
+        allowed_monsters,
+        prop_templates,
     )
 }
 
@@ -576,6 +582,8 @@ fn load_area_from_meta(
     skin_templates: &mut HashMap<i32, SkinTemplate>,
     clips: &mut HashMap<(i32, i32), PackedAnimClip>,
     monster_stats: &[MonsterStats],
+    allowed_monsters: &[usize],
+    prop_templates: &[(u8, u8, String, i32)],
 ) -> Result<(CombatWorld, LoadedAreaGpu), String> {
     let spawn = meta
         .nav
@@ -583,7 +591,16 @@ fn load_area_from_meta(
         .ok_or_else(|| "no walkable spawn square".to_string())?;
     let mut world = CombatWorld::new(meta.nav, meta.area_id.clone(), spawn, existing_hero);
     if !world.is_town && !monster_stats.is_empty() {
-        world.spawn_wave(monster_stats, WAVE_MONSTER_COUNT);
+        world.spawn_wave_filtered(monster_stats, allowed_monsters, WAVE_MONSTER_COUNT);
+    }
+    if !world.is_town && !prop_templates.is_empty() {
+        let pseed = area_prop_seed(&world.area_id, opts.drlg_seed);
+        world.spawn_interact_props(
+            prop_templates,
+            pseed,
+            world.area_id == "old_ruins",
+            world.area_id == "crypt",
+        );
     }
 
     let view_max_tex = opts.max_tex.unwrap_or(512);
@@ -615,6 +632,15 @@ fn load_area_from_meta(
         }
         if let Ok(ga) = upload_static_app(source, renderer, gpu, p.app_sno, view_max_tex.min(256)) {
             prop_apps.insert(p.app_sno, ga);
+        }
+    }
+    for ip in &world.interact_props {
+        if ip.app_sno > 0 && !prop_apps.contains_key(&ip.app_sno) {
+            if let Ok(ga) =
+                upload_static_app(source, renderer, gpu, ip.app_sno, view_max_tex.min(256))
+            {
+                prop_apps.insert(ip.app_sno, ga);
+            }
         }
     }
 
@@ -724,22 +750,34 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         opts.no_props,
         opts.drlg_seed,
     )?;
-    let monster_stats: Vec<MonsterStats> = match &source {
-        WorldSource::Pack(pack) => pack
-            .world
-            .monsters()
-            .iter()
-            .map(|m| MonsterStats {
-                max_hp: m.max_hp,
-                damage: m.damage,
-                move_speed: m.move_speed,
-                radius: m.radius,
-                aggro_range: m.aggro_range,
-                attack_range: m.attack_range,
-                xp: m.xp,
-            })
-            .collect(),
-        WorldSource::Casc(_) => Vec::new(),
+    let (monster_stats, monster_area_masks): (Vec<MonsterStats>, Vec<u8>) = match &source {
+        WorldSource::Pack(pack) => {
+            let meta_map: HashMap<String, (u8, bool, u8)> = pack
+                .catalog
+                .monster_meta()
+                .into_iter()
+                .map(|m| (m.id, (m.behavior, m.is_skeleton, m.area_mask)))
+                .collect();
+            let mut stats = Vec::new();
+            let mut masks = Vec::new();
+            for (idx, m) in pack.world.monsters().iter().enumerate() {
+                let (bh, skel, mask) = meta_map.get(&m.id).copied().unwrap_or((0, idx >= 2, 0b111));
+                stats.push(MonsterStats {
+                    max_hp: m.max_hp,
+                    damage: m.damage,
+                    move_speed: m.move_speed,
+                    radius: m.radius,
+                    aggro_range: m.aggro_range,
+                    attack_range: m.attack_range,
+                    xp: m.xp,
+                    behavior: MonsterBehavior::from_u8(bh),
+                    is_skeleton: skel,
+                });
+                masks.push(mask);
+            }
+            (stats, masks)
+        }
+        WorldSource::Casc(_) => (Vec::new(), Vec::new()),
     };
 
     let (
@@ -750,45 +788,61 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         power_names,
         dialogues,
         lore_entries,
-        boss_def,
+        all_bosses,
         gizmos,
         area_lights,
         area_weather,
+        hero_skill_pools,
+        prop_templates,
     ) = match &source {
-        WorldSource::Pack(pack) => (
-            convert_item_templates(&pack.catalog.items()),
-            pack.catalog.exp_table(),
-            pack.catalog.town_npcs(),
-            pack.catalog
-                .hero_anims()
-                .into_iter()
-                .map(|h| (h.hero_id.clone(), h))
-                .collect::<HashMap<String, PackedHeroAnims>>(),
-            pack.catalog
+        WorldSource::Pack(pack) => {
+            let pnames: HashMap<i32, String> = pack
+                .catalog
                 .powers()
                 .into_iter()
                 .map(|p| (p.sno_id, p.display_name))
-                .collect::<HashMap<i32, String>>(),
-            pack.catalog
-                .dialogues()
+                .collect();
+            let pools = build_hero_skill_pools(pack, &pnames);
+            let tpls: Vec<(u8, u8, String, i32)> = pack
+                .catalog
+                .interact_props()
                 .into_iter()
-                .map(|d| (d.id.clone(), d))
-                .collect::<HashMap<String, PackedDialogue>>(),
-            pack.catalog
-                .lore()
-                .into_iter()
-                .map(|l| LoreEntry {
-                    id: l.id,
-                    sno_id: l.sno_id,
-                    title: l.title,
-                    body: l.body,
-                })
-                .collect::<Vec<LoreEntry>>(),
-            pack.catalog.bosses().into_iter().next(),
-            pack.catalog.gizmos(),
-            pack.catalog.area_lights(),
-            pack.catalog.area_weather(),
-        ),
+                .filter(|p| p.area_id == "@tpl")
+                .map(|p| (p.kind, p.subtype, p.label, p.app_sno))
+                .collect();
+            (
+                convert_item_templates(&pack.catalog.items()),
+                pack.catalog.exp_table(),
+                pack.catalog.town_npcs(),
+                pack.catalog
+                    .hero_anims()
+                    .into_iter()
+                    .map(|h| (h.hero_id.clone(), h))
+                    .collect::<HashMap<String, PackedHeroAnims>>(),
+                pnames,
+                pack.catalog
+                    .dialogues()
+                    .into_iter()
+                    .map(|d| (d.id.clone(), d))
+                    .collect::<HashMap<String, PackedDialogue>>(),
+                pack.catalog
+                    .lore()
+                    .into_iter()
+                    .map(|l| LoreEntry {
+                        id: l.id,
+                        sno_id: l.sno_id,
+                        title: l.title,
+                        body: l.body,
+                    })
+                    .collect::<Vec<LoreEntry>>(),
+                pack.catalog.bosses(),
+                pack.catalog.gizmos(),
+                pack.catalog.area_lights(),
+                pack.catalog.area_weather(),
+                pools,
+                tpls,
+            )
+        }
         WorldSource::Casc(_) => (
             Vec::new(),
             Vec::new(),
@@ -797,12 +851,15 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             HashMap::new(),
             HashMap::new(),
             Vec::new(),
-            None,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
             Vec::new(),
         ),
     };
+    let mut boss_def = boss_for_area(&all_bosses, &canonical_area(&opts.area)).cloned();
 
     if opts.test_audio {
         let WorldSource::Pack(pack) = &source else {
@@ -906,6 +963,60 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         println!(
             "PASS --test-world-graph | nodes={} portals={total_portals}",
             nodes.len()
+        );
+        return Ok(());
+    }
+
+    if opts.test_skills_all {
+        if monster_stats.is_empty() {
+            return Err("--test-skills-all requires a packed `.opend3/` dataset".into());
+        }
+        let spawn = initial_meta
+            .nav
+            .find_spawn(initial_meta.spawn_hint)
+            .ok_or_else(|| "no walkable spawn square".to_string())?;
+        let mut world = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
+        world.exp_table = exp_table;
+        let pools_vec: Vec<(HeroClass, Vec<SkillSpec>, Vec<PassiveSpec>)> = HeroClass::ALL
+            .iter()
+            .map(|&cls| {
+                let (a, p) = hero_skill_pools
+                    .get(&cls)
+                    .cloned()
+                    .unwrap_or_else(|| (cls.build_skills(&power_names).to_vec(), Vec::new()));
+                (cls, a, p)
+            })
+            .collect();
+        let (skills_tested, passives_seen, rune_swaps, max_dmg) =
+            world.run_all_skills_smoke(&pools_vec, &monster_stats)?;
+        let formulas_present: usize = pools_vec
+            .iter()
+            .flat_map(|(_, a, _)| a.iter())
+            .filter(|s| !s.dmg_formula.is_empty())
+            .count();
+        println!(
+            "PASS --test-skills-all | classes=7 active_skills={skills_tested} passives={passives_seen} rune_swaps={rune_swaps} formulas={formulas_present} max_dmg={max_dmg:.0}"
+        );
+        return Ok(());
+    }
+
+    if opts.test_props {
+        if monster_stats.is_empty() {
+            return Err("--test-props requires a packed `.opend3/` dataset".into());
+        }
+        let spawn = initial_meta
+            .nav
+            .find_spawn(initial_meta.spawn_hint)
+            .ok_or_else(|| "no walkable spawn square".to_string())?;
+        let mut world = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
+        world.item_templates = item_templates;
+        let (broken, chests, shrines, peak_eproj) =
+            world.run_props_and_behaviors_smoke(&monster_stats)?;
+        println!(
+            "PASS --test-props | archetypes={} bosses={} prop_tpls={} broken={broken} chests={chests} shrines={shrines} peak_enemy_proj={peak_eproj}",
+            monster_stats.len(),
+            all_bosses.len(),
+            prop_templates.len()
         );
         return Ok(());
     }
@@ -1114,17 +1225,17 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 weapon_apps.insert(hero_weapon_sno, ga);
             }
         }
-        let start_is_town = matches!(
-            canonical_area(&opts.area).as_str(),
-            "tristram" | "cain" | "inn"
-        );
+        let start_canon = canonical_area(&opts.area);
+        let start_is_town = matches!(start_canon.as_str(), "tristram" | "cain" | "inn");
         if !start_is_town || opts.spawn_boss {
+            let allowed = allowed_monsters_for_area(&monster_area_masks, &start_canon);
+            let subset = filter_archetypes(pack.world.monsters(), &allowed);
             ensure_combat_skins_loaded(
                 pack,
                 &source,
                 &mut renderer,
                 &mut gpu,
-                pack.world.monsters(),
+                &subset,
                 boss_def.as_ref(),
                 opts.spawn_boss,
                 &mut skin_templates,
@@ -1152,6 +1263,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         .map(|d| PathBuf::from(d).join(DEFAULT_SAVE_FILE));
     let loaded_save = save_path.as_ref().and_then(|p| SaveData::read_file(p).ok());
 
+    let start_allowed = allowed_monsters_for_area(&monster_area_masks, &canonical_area(&opts.area));
     let (mut world, mut area_gpu) = load_area_state(
         &source,
         &mut renderer,
@@ -1162,6 +1274,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         &mut skin_templates,
         &mut clips,
         &monster_stats,
+        &start_allowed,
+        &prop_templates,
     )?;
     world.item_templates = item_templates.clone();
     world.exp_table = exp_table.clone();
@@ -1185,6 +1299,19 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     world
         .hero
         .set_class(desired_class, &power_names, &world.exp_table.clone());
+    apply_hero_skill_pools(&mut world.hero, &hero_skill_pools);
+    if let Some(ref sv) = loaded_save {
+        if opts.hero_class.is_none()
+            || HeroClass::from_str_loose(&sv.hero_class) == Some(desired_class)
+        {
+            for (slot, &sno) in sv.skill_snos.iter().take(4).enumerate() {
+                let _ = world.hero.equip_skill_by_sno(slot, sno as i32);
+            }
+            for (slot, &rn) in sv.skill_runes.iter().take(4).enumerate() {
+                world.hero.skill_runes[slot] = rn.min(5);
+            }
+        }
+    }
     switch_hero_visuals(
         &source,
         &hero_anims_map,
@@ -1454,8 +1581,16 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             }
             ui.open(p, &mut world);
             if pname.eq_ignore_ascii_case("class") || pname.eq_ignore_ascii_case("classes") {
-                ui.tab = 1;
+                ui.tab = 2;
                 ui.cursor = world.hero.class as usize;
+            }
+            if pname.eq_ignore_ascii_case("passive") || pname.eq_ignore_ascii_case("passives") {
+                ui.panel = UiPanel::Skills;
+                ui.tab = 1;
+                ui.cursor = 0;
+            }
+            if p == UiPanel::Skills && ui.tab == 0 && opts.demo_gear {
+                world.hero.skill_runes[0] = 1;
             }
             if pname.eq_ignore_ascii_case("lore") {
                 ui.tab = 1;
@@ -1862,6 +1997,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 let near_npc = find_nearby_npc(&town_npcs, &world.area_id, world.hero.pos, 18.0)
                     .is_some()
                     || find_nearby_gizmo(&gizmos, &world.area_id, world.hero.pos, 18.0).is_some()
+                    || world.nearest_interact_prop(world.hero.pos, 15.5).is_some()
                     || find_nearby_portal(&area_gpu.portals, world.hero.pos, 17.5).is_some();
                 let near_drop = world.nearest_item_drop(world.hero.pos, 14.0).is_some();
                 let near_enemy = world
@@ -1965,7 +2101,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         }
         if open_classes {
             ui.open(UiPanel::Skills, &mut world);
-            ui.tab = 1;
+            ui.tab = 2;
             ui.cursor = world.hero.class as usize;
         }
         if ui.is_open() {
@@ -2001,7 +2137,22 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 }
             }
             if ui_salvage_bulk {
-                if ui.panel == UiPanel::WorldMap {
+                if ui.panel == UiPanel::Skills && ui.tab == 0 {
+                    let slot = ui.skill_slot.min(3);
+                    let next_r = world.hero.cycle_skill_rune(slot);
+                    let rlabel = if next_r == 0 {
+                        "无符文".to_string()
+                    } else {
+                        let sk = &world.hero.skills[slot];
+                        let (_, _, _, _, el) = rune_modifier(next_r, sk.color);
+                        format!("{} ({el})", sk.rune_names[(next_r - 1) as usize])
+                    };
+                    world.sound_events.push(SoundEvent::UiClick);
+                    world.push_toast(
+                        format!("槽位 {} 符文：{rlabel}", slot + 1),
+                        world.hero.skill_color(slot),
+                    );
+                } else if ui.panel == UiPanel::WorldMap {
                     if let Some(node) = ui.world_nodes.get(ui.cursor) {
                         if node.is_drlg {
                             let cur = area_seeds.get(&node.id).copied().unwrap_or(node.seed);
@@ -2029,6 +2180,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             world
                 .hero
                 .set_class(next_cls, &power_names, &world.exp_table.clone());
+            apply_hero_skill_pools(&mut world.hero, &hero_skill_pools);
             switch_hero_visuals(
                 &source,
                 &hero_anims_map,
@@ -2093,6 +2245,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                         silent_save = true;
                     }
                 }
+            } else if world.try_interact_nearest_prop(15.5) {
+                // Chest opened or shrine activated (toast + SFX handled inside).
             } else if let Some(pt) = find_nearby_portal(&area_gpu.portals, world.hero.pos, 17.5) {
                 switch_area = Some(pt.to_area.clone());
                 world.sound_events.push(SoundEvent::UiClick);
@@ -2149,15 +2303,20 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                         );
                         let next_is_town =
                             matches!(next_canon.as_str(), "tristram" | "cain" | "inn");
+                        boss_def = boss_for_area(&all_bosses, &next_canon).cloned();
                         let need_boss = qlog.wants_boss_in_area(&next_canon).is_some();
+                        let next_allowed =
+                            allowed_monsters_for_area(&monster_area_masks, &next_canon);
                         if let WorldSource::Pack(pack) = &source {
                             if !next_is_town || need_boss {
+                                let subset =
+                                    filter_archetypes(pack.world.monsters(), &next_allowed);
                                 ensure_combat_skins_loaded(
                                     pack,
                                     &source,
                                     &mut renderer,
                                     &mut gpu,
-                                    pack.world.monsters(),
+                                    &subset,
                                     boss_def.as_ref(),
                                     need_boss,
                                     &mut skin_templates,
@@ -2177,6 +2336,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                             &mut skin_templates,
                             &mut clips,
                             &monster_stats,
+                            &next_allowed,
+                            &prop_templates,
                         ) {
                             Ok((new_world, new_gpu)) => {
                                 world = new_world;
@@ -2230,13 +2391,14 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         }
 
         if respawn_pressed {
+            let allowed = allowed_monsters_for_area(&monster_area_masks, &world.area_id);
             if !world.hero.is_alive() {
                 world.hero.respawn(area_gpu.spawn);
                 if !world.is_town && !monster_stats.is_empty() && world.alive_monsters() == 0 {
-                    world.spawn_wave(&monster_stats, WAVE_MONSTER_COUNT);
+                    world.spawn_wave_filtered(&monster_stats, &allowed, WAVE_MONSTER_COUNT);
                 }
             } else if !world.is_town && !monster_stats.is_empty() {
-                world.spawn_wave(&monster_stats, WAVE_MONSTER_COUNT);
+                world.spawn_wave_filtered(&monster_stats, &allowed, WAVE_MONSTER_COUNT);
             }
         }
 
@@ -2360,12 +2522,14 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         if is_packed {
             if !world.summons.is_empty() && skin_templates.len() <= 1 {
                 if let WorldSource::Pack(pack) = &source {
+                    let allowed = allowed_monsters_for_area(&monster_area_masks, &world.area_id);
+                    let subset = filter_archetypes(pack.world.monsters(), &allowed);
                     ensure_combat_skins_loaded(
                         pack,
                         &source,
                         &mut renderer,
                         &mut gpu,
-                        pack.world.monsters(),
+                        &subset,
                         boss_def.as_ref(),
                         false,
                         &mut skin_templates,
@@ -2806,6 +2970,26 @@ fn render_frame(
         }
     }
 
+    for ip in &world.interact_props {
+        if ip.opened {
+            continue;
+        }
+        if let Some(ga) = area_gpu.prop_apps.get(&ip.app_sno) {
+            draws.push(DrawCall {
+                appearance: ga,
+                model: translation(ip.pos),
+                tint: match ip.kind {
+                    WorldPropKind::Chest { rare: true } => [1.35, 1.18, 0.72, 1.0],
+                    WorldPropKind::Shrine(_) => [1.22, 1.26, 1.32, 1.0],
+                    _ => [1.05, 1.02, 0.98, 1.0],
+                },
+                use_lightmap: false,
+                lm_gain: 1.0,
+            });
+            shadows.push((ip.pos, ip.radius * 0.9));
+        }
+    }
+
     for m in &world.monsters {
         let weapon_sno = if m.is_boss {
             boss_def.map_or(-1, |b| b.weapon_app_sno)
@@ -3011,6 +3195,47 @@ fn render_frame(
             radius: p.radius * 0.55,
             color: [p.color[0], p.color[1], p.color[2], 0.52],
         });
+    }
+    for p in &world.enemy_projectiles {
+        fx_orbs.push(FxOrb {
+            pos: p.pos,
+            radius: p.radius * (1.0 + pulse * 0.18),
+            color: [p.color[0], p.color[1], p.color[2], 0.98],
+        });
+    }
+    for ip in &world.interact_props {
+        if ip.opened {
+            continue;
+        }
+        match ip.kind {
+            WorldPropKind::Chest { rare } => {
+                let c = if rare {
+                    [1.0, 0.84, 0.24, 0.72 + pulse * 0.20]
+                } else {
+                    [0.88, 0.72, 0.36, 0.56 + pulse * 0.16]
+                };
+                fx_rings.push((ip.pos, 3.2 + pulse * 0.35, c));
+                if rare {
+                    fx_beams.push(FxBeam {
+                        pos: ip.pos,
+                        radius: 1.4,
+                        height: 14.0,
+                        color: [1.0, 0.84, 0.26, 0.45],
+                    });
+                }
+            }
+            WorldPropKind::Shrine(sk) => {
+                let c = sk.color_rgba();
+                fx_rings.push((ip.pos, 4.0 + pulse * 0.45, c));
+                fx_beams.push(FxBeam {
+                    pos: ip.pos,
+                    radius: 1.5,
+                    height: 19.0,
+                    color: [c[0], c[1], c[2], 0.48],
+                });
+            }
+            WorldPropKind::Destructible { .. } => {}
+        }
     }
     for hz in &world.hazards {
         let c = hz.color;
@@ -3287,6 +3512,24 @@ fn update_minimap(
         );
         if world.is_town || area_gpu.explored.contains(&fog_key) {
             plot(pt.pos[0], pt.pos[1], 1, [110, 215, 255, 245]);
+        }
+    }
+    for ip in &world.interact_props {
+        if ip.opened || matches!(ip.kind, WorldPropKind::Destructible { .. }) {
+            continue;
+        }
+        let fog_key = (
+            (ip.pos[0] / 5.0).floor() as i32,
+            (ip.pos[1] / 5.0).floor() as i32,
+        );
+        if area_gpu.explored.contains(&fog_key) {
+            let col = match ip.kind {
+                WorldPropKind::Chest { rare: true } => [255, 224, 68, 255],
+                WorldPropKind::Chest { rare: false } => [216, 178, 86, 235],
+                WorldPropKind::Shrine(_) => [92, 242, 168, 255],
+                WorldPropKind::Destructible { .. } => continue,
+            };
+            plot(ip.pos[0], ip.pos[1], 1, col);
         }
     }
     for m in &world.monsters {
@@ -3730,28 +3973,28 @@ fn build_hud(
             &world.hero.skills[0].short_name,
             world.hero.is_skill_ready(0),
             world.hero.skill_cds[0],
-            tint_of(world.hero.skills[0].color),
+            tint_of(world.hero.skill_color(0)),
         ),
         (
             "X/K",
             &world.hero.skills[1].short_name,
             world.hero.is_skill_ready(1),
             world.hero.skill_cds[1],
-            tint_of(world.hero.skills[1].color),
+            tint_of(world.hero.skill_color(1)),
         ),
         (
             "B/Spc",
             &world.hero.skills[2].short_name,
             world.hero.is_skill_ready(2),
             world.hero.skill_cds[2],
-            tint_of(world.hero.skills[2].color),
+            tint_of(world.hero.skill_color(2)),
         ),
         (
             "R1/U",
             &world.hero.skills[3].short_name,
             world.hero.is_skill_ready(3),
             world.hero.skill_cds[3],
-            tint_of(world.hero.skills[3].color),
+            tint_of(world.hero.skill_color(3)),
         ),
         (
             "Y/F",
@@ -3804,6 +4047,24 @@ fn build_hud(
                 [168, 168, 172, 220]
             },
         );
+    }
+    if let Some((sk, rem)) = world.hero.shrine_buff {
+        let c = sk.color_rgba();
+        let cu = [
+            (c[0] * 255.0) as u8,
+            (c[1] * 255.0) as u8,
+            (c[2] * 255.0) as u8,
+            255,
+        ];
+        let txt = format!("★ {} · {:.0}s", sk.name_zh(), rem.ceil());
+        let tw = hud.measure_text(&txt, scale * 0.68);
+        let bw = tw + 12.0;
+        let bh = 16.0 * scale;
+        let bx = (swf - bw) * 0.5;
+        let by = bar_y - bh - 4.0 * scale;
+        hud.rect(bx, by, bw, bh, [16, 14, 18, 215]);
+        hud.rect_outline(bx, by, bw, bh, 1.2, cu);
+        hud.text(bx + 6.0, by + 2.5 * scale, scale * 0.68, &txt, cu);
     }
 
     // Left red HP globe
@@ -4200,6 +4461,9 @@ fn drain_combat_vfx(ps: &mut ParticleSystem, world: &mut CombatWorld) {
             pr.color,
         );
     }
+    for pr in &world.enemy_projectiles {
+        ps.emit_trail([pr.pos[0], pr.pos[1], pr.pos[2]], 0.70, 0.18, pr.color);
+    }
     for hz in world.hazards.iter().take(4) {
         ps.emit_trail(
             [hz.pos[0], hz.pos[1], hz.pos[2] + 1.2],
@@ -4505,6 +4769,140 @@ fn write_hero_save(
         muted,
         inventory: world.hero.inventory.clone(),
         completed_quests: qlog.completed.clone(),
+        skill_snos: world
+            .hero
+            .skills
+            .iter()
+            .map(|s| s.power_sno.max(0) as u32)
+            .collect(),
+        skill_runes: world.hero.skill_runes.to_vec(),
     };
     sv.write_atomic(path)
+}
+
+fn build_hero_skill_pools(
+    pack: &PackRuntime,
+    power_names: &HashMap<i32, String>,
+) -> HashMap<HeroClass, (Vec<SkillSpec>, Vec<PassiveSpec>)> {
+    let entries = pack.catalog.skill_catalog();
+    let mut out = HashMap::new();
+    for cls in HeroClass::ALL {
+        let starters = cls.build_skills(power_names);
+        let mut actives = Vec::new();
+        let mut passives = Vec::new();
+        let mut seen_a = HashSet::new();
+        let mut seen_p = HashSet::new();
+        for e in entries
+            .iter()
+            .filter(|e| HeroClass::from_str_loose(&e.hero_id) == Some(cls) || e.hero_id == cls.id())
+        {
+            if e.is_passive {
+                if seen_p.insert(e.power_sno) {
+                    passives.push(PassiveSpec::from_catalog(
+                        e.power_sno,
+                        &e.internal_name,
+                        &e.display_name,
+                        e.unlock_level,
+                    ));
+                }
+            } else if seen_a.insert(e.power_sno) {
+                actives.push(synthesize_skill_spec(
+                    cls,
+                    &starters,
+                    e.power_sno,
+                    e.category,
+                    e.unlock_level,
+                    &e.internal_name,
+                    &e.display_name,
+                    e.runes.clone(),
+                    e.dmg_formula.clone(),
+                    e.sf_scalars,
+                ));
+            }
+        }
+        // Guarantee all 4 starter skills are present even if a SkillKit omits one.
+        for s in &starters {
+            if !actives.iter().any(|a| a.power_sno == s.power_sno) {
+                actives.push(s.clone());
+            }
+        }
+        let starter_rank = |sno: i32| -> usize {
+            starters
+                .iter()
+                .position(|s| s.power_sno == sno)
+                .unwrap_or(100)
+        };
+        actives.sort_by_key(|s| (starter_rank(s.power_sno), s.unlock_level, s.power_sno));
+        passives.sort_by_key(|p| (p.unlock_level, p.power_sno));
+        out.insert(cls, (actives, passives));
+    }
+    out
+}
+
+fn apply_hero_skill_pools(
+    hero: &mut HeroSim,
+    pools: &HashMap<HeroClass, (Vec<SkillSpec>, Vec<PassiveSpec>)>,
+) {
+    if let Some((a, p)) = pools.get(&hero.class) {
+        hero.set_skill_pools(a.clone(), p.clone());
+    }
+}
+
+fn allowed_monsters_for_area(masks: &[u8], area_id: &str) -> Vec<usize> {
+    if masks.is_empty() {
+        return Vec::new();
+    }
+    let bit: u8 = if area_id == "old_ruins" {
+        0b001
+    } else if area_id == "crypt" {
+        0b100
+    } else {
+        0b010
+    };
+    let mut out: Vec<usize> = masks
+        .iter()
+        .enumerate()
+        .filter(|(_, &m)| (m & bit) != 0)
+        .map(|(i, _)| i)
+        .take(6)
+        .collect();
+    if masks.len() > 2 && !out.contains(&2) {
+        out.push(2);
+    }
+    out
+}
+
+fn filter_archetypes(
+    all: &[PackedMonsterArchetype],
+    allowed: &[usize],
+) -> Vec<PackedMonsterArchetype> {
+    if allowed.is_empty() {
+        return all.iter().take(6).cloned().collect();
+    }
+    allowed
+        .iter()
+        .filter_map(|&i| all.get(i).cloned())
+        .collect()
+}
+
+fn boss_for_area<'a>(bosses: &'a [PackedBossDef], area_id: &str) -> Option<&'a PackedBossDef> {
+    let pref = match area_id {
+        "crypt" => "captain_daltyn",
+        "cath_l2" => "butcher",
+        _ => "skeleton_king",
+    };
+    bosses
+        .iter()
+        .find(|b| b.id == pref)
+        .or_else(|| bosses.iter().find(|b| b.id == "skeleton_king"))
+        .or_else(|| bosses.first())
+}
+
+fn area_prop_seed(area_id: &str, seed_override: Option<u64>) -> u64 {
+    let mut h = seed_override.unwrap_or(0x9E37_79B9_7F4A_7C15);
+    for b in area_id.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x1000_0000_01B3);
+    }
+    h
 }
