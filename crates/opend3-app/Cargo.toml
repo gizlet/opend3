@@ -25,4 +25,5 @@ opend3-formats.workspace = true
 opend3-pack.workspace = true
 opend3-render.workspace = true
 opend3-sim.workspace = true
+lewton.workspace = true
 zune-jpeg.workspace = true

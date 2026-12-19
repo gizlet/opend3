@@ -201,6 +201,7 @@ version = "0.1.0"
 dependencies = [
  "game-kit-gfx",
  "game-kit-host",
+ "lewton",
  "opend3-formats",
  "opend3-pack",
  "opend3-render",

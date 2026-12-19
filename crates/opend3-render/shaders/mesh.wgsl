@@ -132,6 +132,11 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
 
     var light = hemi + frame_u.sun_color.rgb * ndl + in.pt_lit.rgb;
     var spec_add = vec3<f32>(0.0, 0.0, 0.0);
+    // Fast algebraic squaring (ndh^16) avoids expensive transcendental pow() on Mali-G31.
+    let s2 = ndh * ndh;
+    let s4 = s2 * s2;
+    let s8 = s4 * s4;
+    let s16 = s8 * s8;
 
     if (draw_u.flags.x > 0.5) {
         // Lightmapped static architecture/floor: moody gothic stone occlusion + warm torch pools.
@@ -141,15 +146,15 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
         let lm_shaped = lm_c * mix(vec3<f32>(0.56), vec3<f32>(0.90), clamp(lm_c, vec3<f32>(0.0), vec3<f32>(1.0)));
         let dyn_l = (frame_u.sun_color.rgb * (ndl * 0.22) + in.pt_lit.rgb * 0.52);
         light = max(lm_shaped, frame_u.hemi_ground.rgb * 0.18) + dyn_l / (vec3<f32>(1.0) + dyn_l * 0.35);
-        let floor_spec = pow(ndh, 28.0) * (0.06 + luma * 0.11);
+        let floor_spec = s16 * (0.06 + luma * 0.11);
         spec_add = (frame_u.sun_color.rgb * 0.65 + in.pt_lit.rgb * 0.35) * floor_spec;
     } else {
         // Dynamic heroes, monsters, weapons & props: crisp metallic specular + gothic Fresnel rim.
         light = light / (vec3<f32>(1.0) + light * 0.26);
         let gloss = 0.16 + luma * 0.28;
-        let spec = pow(ndh, 24.0) * gloss;
-        let fresnel = pow(clamp(1.0 - max(dot(wn, vd), 0.0), 0.0, 1.0), 3.0);
-        let rim = fresnel * 0.34;
+        let spec = s16 * gloss;
+        let f1 = clamp(1.0 - max(dot(wn, vd), 0.0), 0.0, 1.0);
+        let rim = (f1 * f1 * f1) * 0.34;
         spec_add = frame_u.sun_color.rgb * spec + mix(frame_u.hemi_sky.rgb, vec3<f32>(0.85, 0.68, 0.46), 0.28) * rim;
     }
 
