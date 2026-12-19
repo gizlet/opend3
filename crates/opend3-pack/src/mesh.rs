@@ -207,6 +207,9 @@ pub fn optimize_appearance(
                     .map(|sid| tex_queue.add_diffuse(sid, needs_alpha));
                 (dk, false, false)
             };
+        if params.is_scene && diffuse_key.is_none() {
+            continue;
+        }
 
         let lightmap_key = sm
             .and_then(|m| m.lightmap_sno)

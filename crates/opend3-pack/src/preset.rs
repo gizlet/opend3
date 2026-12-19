@@ -23,7 +23,7 @@ pub const HERO_WEAPON_APP_SNO: i32 = 12704; // Axe_norm_base_04
 pub const SKELETON_WEAPON_APP_SNO: i32 = 15464; // Sword_norm_base_01
 pub const TILE_WORLD_SIZE: f32 = 240.0;
 
-pub const ALL_SUBSET_AREAS: &[&str] = &["tristram", "cain", "cathedral", "inn"];
+pub const ALL_SUBSET_AREAS: &[&str] = &["tristram", "cain", "inn", "old_ruins", "cathedral"];
 
 /// Clean-room monster spawn archetype definitions referencing official actor names.
 #[derive(Clone, Copy, Debug)]
@@ -223,8 +223,41 @@ pub fn load_area_preset(arc: &CascArchive, area: &str) -> Result<AreaPreset, Str
                 clear_rgba: [0.04, 0.03, 0.03, 1.0],
             })
         }
+        "old_ruins" | "oldruins" => {
+            let mut tiles = Vec::new();
+            for e in arc.all_in_group(SnoGroup::Scene as i32) {
+                let low = e.name.to_ascii_lowercase();
+                if !low.starts_with("trout_old_tristram_") {
+                    continue;
+                }
+                if let Some((east, south)) = parse_grid_coords(&e.name) {
+                    if (2..=3).contains(&east) && (2..=3).contains(&south) {
+                        tiles.push(WorldTileSpec {
+                            scene_sno: e.sno_id,
+                            origin_x: (south - 2) as f32 * TILE_WORLD_SIZE,
+                            origin_y: (east - 2) as f32 * TILE_WORLD_SIZE,
+                        });
+                    }
+                }
+            }
+            if tiles.is_empty() {
+                return Err("no trOut_Old_Tristram_E*_S* scenes found".into());
+            }
+            tiles.sort_by_key(|t| t.scene_sno);
+            Ok(AreaPreset {
+                id: "old_ruins",
+                display_key: "A1_trOut_OldRuins",
+                fallback_title: "旧废墟",
+                tiles,
+                spawn_hint: Some([220.0, 220.0]),
+                default_yaw: 45.0,
+                default_pitch: 46.0,
+                default_dist: 64.0,
+                clear_rgba: [0.05, 0.06, 0.09, 1.0],
+            })
+        }
         other => Err(format!(
-            "unknown --area `{other}` (expected tristram|cain|cathedral|inn)"
+            "unknown --area `{other}` (expected tristram|cain|inn|old_ruins|cathedral)"
         )),
     }
 }
@@ -456,4 +489,90 @@ pub fn collect_scene_props(arc: &CascArchive, scenes: &[(Scene, f32, f32)]) -> V
         }
     }
     props
+}
+
+/// Discovered DRLG dungeon tile candidate from CASC `Scene` entries.
+#[derive(Clone, Debug)]
+pub struct DiscoveredDrlgTile {
+    pub scene_sno: i32,
+    pub exit_mask: u8,
+    pub role: opend3_formats::world_data::SceneRole,
+}
+
+/// Scan CASC `Scene` records matching `prefix` (case-insensitive, e.g. `"trdun_cath_"`) and
+/// select up to `max_tiles` standard `96×96` tiles giving broad cardinal-exit coverage for DRLG.
+/// Combines the scene-name cardinal mask with actual `NavGridSquare` border walkability.
+pub fn discover_drlg_pool(
+    arc: &CascArchive,
+    prefix: &str,
+    max_tiles: usize,
+) -> Vec<DiscoveredDrlgTile> {
+    use opend3_formats::world_data::{classify_scene_role, parse_scene_exit_mask, SceneRole};
+
+    let pref = prefix.to_ascii_lowercase();
+    let mut entries = arc.all_in_group(SnoGroup::Scene as i32);
+    entries.sort_by_key(|e| e.sno_id);
+
+    let mut chosen: Vec<DiscoveredDrlgTile> = Vec::new();
+    let mut seen_key: HashMap<(u8, u8), usize> = HashMap::new(); // (exit_mask, role_u8) -> count
+    for e in entries {
+        if chosen.len() >= max_tiles {
+            break;
+        }
+        let low = e.name.to_ascii_lowercase();
+        if !low.starts_with(&pref)
+            || low.contains("filler")
+            || low.contains("pillar")
+            || low.contains("throne")
+            || low.contains("event")
+            || low.contains("cain_intro")
+            || low.contains("skeletonking")
+            || low.contains("1000dead")
+            || low.contains("jarsouls")
+            || low.contains("warden")
+            || low.contains("pof")
+            || low.contains("dungeonstone")
+        {
+            continue;
+        }
+        let name_mask = parse_scene_exit_mask(&e.name);
+        if name_mask == 0 {
+            continue;
+        }
+        let role = classify_scene_role(&e.name);
+        if role == SceneRole::Filler {
+            continue;
+        }
+        let role_u8 = role as u8;
+        if seen_key.get(&(name_mask, role_u8)).copied().unwrap_or(0) >= 1 {
+            continue;
+        }
+        let Ok(raw) = arc.read_sno(e.sno_id) else {
+            continue;
+        };
+        let Ok(sc) = Scene::parse(&raw) else {
+            continue;
+        };
+        if sc.squares_x != 96 || sc.squares_y != 96 || sc.appearance_sno <= 0 {
+            continue;
+        }
+        if sc.walkable_count() < 120 {
+            continue;
+        }
+        let nav_mask = sc.compute_nav_edge_mask(1);
+        let eff_mask = if (name_mask & nav_mask) != 0 {
+            name_mask
+        } else if nav_mask != 0 {
+            nav_mask
+        } else {
+            continue;
+        };
+        *seen_key.entry((name_mask, role_u8)).or_insert(0) += 1;
+        chosen.push(DiscoveredDrlgTile {
+            scene_sno: e.sno_id,
+            exit_mask: eff_mask,
+            role,
+        });
+    }
+    chosen
 }

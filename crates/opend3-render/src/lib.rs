@@ -8,7 +8,7 @@ pub mod particles;
 mod shaders_gen;
 pub mod skin;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use game_kit_gfx::{
@@ -158,6 +158,13 @@ pub struct FrameStats {
     pub point_lights: usize,
 }
 
+#[derive(Clone, Copy)]
+struct CachedPackedTex {
+    id: TextureId,
+    vram_bytes: usize,
+    etc2_bytes: usize,
+}
+
 pub struct Renderer {
     sh_mesh: ShaderId,
     sh_blit: ShaderId,
@@ -181,7 +188,7 @@ pub struct Renderer {
     particle_count: usize,
     tex_cache: HashMap<(i32, u32), TextureId>,
     tex_failed: HashMap<(i32, u32), ()>,
-    packed_tex_cache: HashMap<(String, bool), TextureId>,
+    packed_tex_cache: HashMap<(String, bool), CachedPackedTex>,
     packed_tex_failed: HashMap<(String, bool), ()>,
     vram_tex_bytes: usize,
     etc2_vram_bytes: usize,
@@ -792,8 +799,8 @@ impl Renderer {
         clamp: bool,
     ) -> Option<TextureId> {
         let cache_key = (key.to_string(), clamp);
-        if let Some(&id) = self.packed_tex_cache.get(&cache_key) {
-            return Some(id);
+        if let Some(entry) = self.packed_tex_cache.get(&cache_key) {
+            return Some(entry.id);
         }
         if self.packed_tex_failed.contains_key(&cache_key) {
             return None;
@@ -817,7 +824,7 @@ impl Renderer {
             wrap_u: wrap,
             wrap_v: wrap,
         };
-        let tid = if gpu.caps().supports_etc2 {
+        let (tid, vram_bytes, etc2_bytes) = if gpu.caps().supports_etc2 {
             let format = match enc.format {
                 Etc2Format::Rgb8 => TextureFormat::Etc2Rgb8,
                 Etc2Format::Rgba8Eac => TextureFormat::Etc2Rgba8,
@@ -849,7 +856,7 @@ impl Renderer {
                 .ok()?;
             self.vram_tex_bytes += enc.data.len();
             self.etc2_vram_bytes += enc.data.len();
-            id
+            (id, enc.data.len(), enc.data.len())
         } else {
             let (w0, h0, m0) = enc.mip_slice(0)?;
             let rgba = decode_etc2_rgba(m0, w0, h0, enc.format);
@@ -869,11 +876,19 @@ impl Renderer {
                 })
                 .ok()?;
             let base = (w0 as usize) * (h0 as usize) * 4;
-            self.vram_tex_bytes += base + base / 3;
+            let vram = base + base / 3;
+            self.vram_tex_bytes += vram;
             self.etc2_vram_bytes += enc.data.len();
-            id
+            (id, vram, enc.data.len())
         };
-        self.packed_tex_cache.insert(cache_key, tid);
+        self.packed_tex_cache.insert(
+            cache_key,
+            CachedPackedTex {
+                id: tid,
+                vram_bytes,
+                etc2_bytes,
+            },
+        );
         Some(tid)
     }
 
@@ -1013,6 +1028,42 @@ impl Renderer {
             gpu.destroy_buffer(sm.vbo);
             gpu.destroy_buffer(sm.ibo);
         }
+    }
+
+    pub fn collect_appearance_textures(app: &GpuAppearance, out: &mut HashSet<TextureId>) {
+        for sm in &app.submeshes {
+            out.insert(sm.diffuse);
+            if let Some(lm) = sm.lightmap {
+                out.insert(lm);
+            }
+        }
+    }
+
+    /// Evict every cached packed texture whose `TextureId` is not in `keep`, freeing GPU/unified RAM.
+    /// Returns `(evicted_count, freed_vram_bytes)`.
+    pub fn evict_unused_textures(
+        &mut self,
+        gpu: &mut GfxDevice,
+        keep: &HashSet<TextureId>,
+    ) -> (usize, usize) {
+        let mut evicted = 0usize;
+        let mut freed_vram = 0usize;
+        let mut freed_etc2 = 0usize;
+        let white = self.white_tex;
+        self.packed_tex_cache.retain(|_, entry| {
+            if entry.id == white || keep.contains(&entry.id) {
+                true
+            } else {
+                gpu.destroy_texture(entry.id);
+                evicted += 1;
+                freed_vram += entry.vram_bytes;
+                freed_etc2 += entry.etc2_bytes;
+                false
+            }
+        });
+        self.vram_tex_bytes = self.vram_tex_bytes.saturating_sub(freed_vram);
+        self.etc2_vram_bytes = self.etc2_vram_bytes.saturating_sub(freed_etc2);
+        (evicted, freed_vram)
     }
 
     /// Render 3D draw calls, blob shadows, additive ground VFX rings, vertical loot beams,
@@ -1434,8 +1485,8 @@ impl Renderer {
         for tid in self.tex_cache.into_values() {
             gpu.destroy_texture(tid);
         }
-        for tid in self.packed_tex_cache.into_values() {
-            gpu.destroy_texture(tid);
+        for entry in self.packed_tex_cache.into_values() {
+            gpu.destroy_texture(entry.id);
         }
         gpu.destroy_texture(self.white_tex);
         gpu.destroy_texture(self.shadow_tex);

@@ -51,6 +51,17 @@ pub const TAG_GIZMOS: [u8; 4] = *b"GZMO";
 pub const TAG_LIGHTS: [u8; 4] = *b"LGHT";
 pub const TAG_WEATHER: [u8; 4] = *b"WTHR";
 pub const TAG_PARTICLES: [u8; 4] = *b"PART";
+pub const TAG_PORTALS: [u8; 4] = *b"PORT";
+pub const TAG_WORLD_NODES: [u8; 4] = *b"WNOD";
+pub const TAG_DRLG_POOLS: [u8; 4] = *b"DRLG";
+
+pub mod portal_kind {
+    pub const DOOR: u8 = 0;
+    pub const STAIRS_DOWN: u8 = 1;
+    pub const STAIRS_UP: u8 = 2;
+    pub const PORTAL: u8 = 3;
+    pub const WAYPOINT: u8 = 4;
+}
 
 pub mod npc_role {
     pub const BLACKSMITH: u8 = 1;
@@ -224,6 +235,40 @@ pub struct PackedVfxPreset {
     pub rate: f32,
     pub lifetime: f32,
     pub size: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedPortal {
+    pub from_area: String,
+    pub to_area: String,
+    pub pos: [f32; 3],
+    pub label: String,
+    pub kind: u8,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedWorldNode {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub act: u8,
+    pub is_town: bool,
+    pub is_drlg: bool,
+    pub pool_id: String,
+    pub rooms: u8,
+    pub seed: u64,
+    pub map_x: f32,
+    pub map_y: f32,
+    pub links: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedDrlgPoolTile {
+    pub pool_id: String,
+    pub area_key: String,
+    pub scene_sno: i32,
+    pub exit_mask: u8,
+    pub role: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1018,6 +1063,167 @@ impl CatalogPack {
             }
         }
         self.set_section(TAG_WEATHER, w.into_bytes());
+    }
+
+    pub fn set_portals(&mut self, rows: &[PackedPortal]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 48 + 4);
+        w.write_u32(rows.len() as u32);
+        for p in rows {
+            w.write_str(&p.from_area);
+            w.write_str(&p.to_area);
+            for &v in &p.pos {
+                w.write_f32(v);
+            }
+            w.write_str(&p.label);
+            w.write_u8(p.kind);
+        }
+        self.set_section(TAG_PORTALS, w.into_bytes());
+    }
+
+    pub fn portals(&self) -> Vec<PackedPortal> {
+        let Some(buf) = self.section(TAG_PORTALS) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let (Ok(from_area), Ok(to_area)) = (r.read_str(), r.read_str()) else {
+                break;
+            };
+            let (Ok(px), Ok(py), Ok(pz)) = (r.read_f32(), r.read_f32(), r.read_f32()) else {
+                break;
+            };
+            let (Ok(label), Ok(kind)) = (r.read_str(), r.read_u8()) else {
+                break;
+            };
+            out.push(PackedPortal {
+                from_area,
+                to_area,
+                pos: [px, py, pz],
+                label,
+                kind,
+            });
+        }
+        out
+    }
+
+    pub fn set_world_nodes(&mut self, rows: &[PackedWorldNode]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 72 + 4);
+        w.write_u32(rows.len() as u32);
+        for n in rows {
+            w.write_str(&n.id);
+            w.write_str(&n.title);
+            w.write_str(&n.subtitle);
+            w.write_u8(n.act);
+            let flags = (u8::from(n.is_town)) | (u8::from(n.is_drlg) << 1);
+            w.write_u8(flags);
+            w.write_str(&n.pool_id);
+            w.write_u8(n.rooms);
+            w.write_u64(n.seed);
+            w.write_f32(n.map_x);
+            w.write_f32(n.map_y);
+            w.write_u8(n.links.len().min(16) as u8);
+            for l in n.links.iter().take(16) {
+                w.write_str(l);
+            }
+        }
+        self.set_section(TAG_WORLD_NODES, w.into_bytes());
+    }
+
+    pub fn world_nodes(&self) -> Vec<PackedWorldNode> {
+        let Some(buf) = self.section(TAG_WORLD_NODES) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let (Ok(id), Ok(title), Ok(subtitle)) = (r.read_str(), r.read_str(), r.read_str())
+            else {
+                break;
+            };
+            let (Ok(act), Ok(flags), Ok(pool_id), Ok(rooms), Ok(seed)) = (
+                r.read_u8(),
+                r.read_u8(),
+                r.read_str(),
+                r.read_u8(),
+                r.read_u64(),
+            ) else {
+                break;
+            };
+            let (Ok(map_x), Ok(map_y), Ok(nl)) = (r.read_f32(), r.read_f32(), r.read_u8()) else {
+                break;
+            };
+            let mut links = Vec::with_capacity(nl as usize);
+            for _ in 0..nl {
+                if let Ok(l) = r.read_str() {
+                    links.push(l);
+                }
+            }
+            out.push(PackedWorldNode {
+                id,
+                title,
+                subtitle,
+                act,
+                is_town: (flags & 1) != 0,
+                is_drlg: (flags & 2) != 0,
+                pool_id,
+                rooms,
+                seed,
+                map_x,
+                map_y,
+                links,
+            });
+        }
+        out
+    }
+
+    pub fn set_drlg_pools(&mut self, rows: &[PackedDrlgPoolTile]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 40 + 4);
+        w.write_u32(rows.len() as u32);
+        for t in rows {
+            w.write_str(&t.pool_id);
+            w.write_str(&t.area_key);
+            w.write_i32(t.scene_sno);
+            w.write_u8(t.exit_mask);
+            w.write_u8(t.role);
+        }
+        self.set_section(TAG_DRLG_POOLS, w.into_bytes());
+    }
+
+    pub fn drlg_pools(&self) -> Vec<PackedDrlgPoolTile> {
+        let Some(buf) = self.section(TAG_DRLG_POOLS) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let (Ok(pool_id), Ok(area_key), Ok(scene_sno), Ok(exit_mask), Ok(role)) = (
+                r.read_str(),
+                r.read_str(),
+                r.read_i32(),
+                r.read_u8(),
+                r.read_u8(),
+            ) else {
+                break;
+            };
+            out.push(PackedDrlgPoolTile {
+                pool_id,
+                area_key,
+                scene_sno,
+                exit_mask,
+                role,
+            });
+        }
+        out
     }
 
     pub fn area_weather(&self) -> Vec<PackedAreaWeather> {
@@ -2190,7 +2396,7 @@ fn hero_display_zh(name: &str) -> &'static str {
     }
 }
 
-fn snap_to_area_walkable(area: &PackedArea, hint: [f32; 2]) -> [f32; 3] {
+pub(crate) fn snap_to_area_walkable(area: &PackedArea, hint: [f32; 2]) -> [f32; 3] {
     let cell = opend3_formats::NAV_CELL_SIZE;
     let mut best = [hint[0], hint[1], 0.0];
     let mut best_d2 = f32::MAX;

@@ -70,6 +70,9 @@ fn usage() -> ! {
            --test-skills         Run headless 7-class skill/affix smoke test and exit\n\
            --test-quest          Run headless Act I quest chain + 3-phase Skeleton King smoke test\n\
            --test-audio          Decode every packed SFX/BGM clip and verify non-silent PCM\n\
+           --test-drlg           Run headless seeded DRLG generation & NavMesh connectivity test\n\
+           --test-world-graph    Traverse all connected Act I areas/portals headlessly\n\
+           --seed <u64>          Override DRLG dungeon seed for the target area\n\
            --class <name>        Hero class: barbarian|demonhunter|wizard|witchdoctor|monk|crusader|necromancer\n\
            --spawn-boss          Spawn the Skeleton King boss immediately in the current area\n\
            --title               Start on the live 3D Title / Character Select screen\n\
@@ -87,10 +90,11 @@ fn usage() -> ! {
            --mode <mode>         subset (default, 4 playable areas) | full (all scenes)\n\
            --profile <name>      rk3326 (default) | h700 | desktop\n\
            --lightmap-tex <dim>  Override baked lightmap max dimension\n\
-           --floor-tex <dim>     Override baked 5-layer floor texture size (default: 1024)\n\
+           --floor-tex <dim>     Override baked 5-layer floor texture size (default: 512 rk3326)\n\
            --chunk-size <units>  Override static chunk batch size (default: 120)\n\
            --qem-ratio <f32>     Override scene QEM surviving triangle ratio (0.1..=1.0)\n\
-           --limit-scenes <n>    Cap extra scenes in `full` mode"
+           --limit-scenes <n>    Cap extra scenes in `full` mode\n\
+           --split-gzla          Also emit Gizlet `.gzla` Schema 1 staging dirs under `<out>/gzla/`"
     );
     process::exit(2);
 }
@@ -118,6 +122,10 @@ pub(crate) struct Opts {
     pub(crate) test_skills: bool,
     pub(crate) test_quest: bool,
     pub(crate) test_audio: bool,
+    pub(crate) test_drlg: bool,
+    pub(crate) test_world_graph: bool,
+    pub(crate) drlg_seed: Option<u64>,
+    pub(crate) split_gzla: bool,
     pub(crate) hero_class: Option<String>,
     pub(crate) spawn_boss: bool,
     pub(crate) start_title: bool,
@@ -180,6 +188,10 @@ fn parse_opts(args: &[String]) -> Opts {
             "--test-skills" => o.test_skills = true,
             "--test-quest" => o.test_quest = true,
             "--test-audio" => o.test_audio = true,
+            "--test-drlg" => o.test_drlg = true,
+            "--test-world-graph" => o.test_world_graph = true,
+            "--seed" => o.drlg_seed = Some(next(&mut i).parse().unwrap_or_else(|_| usage())),
+            "--split-gzla" => o.split_gzla = true,
             "--class" => o.hero_class = Some(next(&mut i).to_string()),
             "--spawn-boss" => o.spawn_boss = true,
             "--title" => o.start_title = true,
@@ -376,6 +388,7 @@ fn run_pack(data: &str, opts: &Opts) -> Result<(), String> {
     }
     po.locale = opts.locale.clone();
     po.limit_scenes = opts.limit_scenes;
+    po.split_gzla = opts.split_gzla;
 
     let report = build_pack(data, out, &po)?;
     let m = &report.manifest;
@@ -398,6 +411,16 @@ fn run_pack(data: &str, opts: &Opts) -> Result<(), String> {
         m.tris_after,
         m.total_bytes as f64 / 1_048_576.0
     );
+    for sh in &report.gzla_shards {
+        println!(
+            "  gzla stage `{}` (mount=`{}`, {} files, {:.2} MiB) -> {}",
+            sh.name,
+            sh.mount,
+            sh.file_count,
+            sh.total_bytes as f64 / 1_048_576.0,
+            sh.stage_dir.display()
+        );
+    }
     Ok(())
 }
 

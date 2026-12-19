@@ -24,6 +24,10 @@ use crate::vfx::{
     parse_anim2d, parse_anim_tree, parse_cloth, parse_effect_group, parse_explosion, parse_light,
     parse_particle, parse_rope, parse_trail, parse_ui, parse_weather,
 };
+use crate::world_data::{
+    parse_adventure, parse_condition, parse_level_area, parse_recipe, parse_scene_group, ActRecord,
+    EncounterRecord, ShakeRecord, WorldRecord,
+};
 use crate::{read_sno_header, SnoGroup};
 
 #[derive(Clone, Debug)]
@@ -107,8 +111,9 @@ pub fn audit_archive(
 
 fn parser_mode_label(group: i32) -> &'static str {
     match group {
-        1 | 6 | 7 | 8 | 9 | 11 | 12 | 14 | 17 | 20 | 21 | 23 | 24 | 25 | 27 | 29 | 31 | 32 | 33
-        | 39 | 40 | 41 | 42 | 45 | 46 | 47 | 58 | 59 | 64 | 66 => "full",
+        1 | 2 | 6 | 7 | 8 | 9 | 11 | 12 | 14 | 15 | 17 | 20 | 21 | 22 | 23 | 24 | 25 | 27 | 29
+        | 31 | 32 | 33 | 34 | 38 | 39 | 40 | 41 | 42 | 45 | 46 | 47 | 48 | 49 | 51 | 56 | 58
+        | 59 | 64 | 66 => "full",
         _ => "header",
     }
 }
@@ -116,6 +121,7 @@ fn parser_mode_label(group: i32) -> &'static str {
 fn parse_one(group: i32, raw: &[u8]) -> std::result::Result<(), String> {
     match group {
         1 => Actor::parse(raw).map(|_| ()),
+        2 => parse_adventure(raw).map(|_| ()),
         6 => Anim::parse(raw).map(|_| ()),
         7 => parse_anim2d(raw).map(|_| ()),
         8 => AnimSet::parse(raw).map(|_| ()),
@@ -123,9 +129,11 @@ fn parse_one(group: i32, raw: &[u8]) -> std::result::Result<(), String> {
         11 => parse_cloth(raw).map(|_| ()),
         12 => Conversation::parse(raw).map(|_| ()),
         14 => parse_effect_group(raw).map(|_| ()),
+        15 => EncounterRecord::parse(raw).map(|_| ()),
         17 => parse_explosion(raw).map(|_| ()),
         20 => GameBalance::parse(raw).map(|_| ()),
         21 => Globals::parse(raw).map(|_| ()),
+        22 => parse_level_area(raw).map(|_| ()),
         23 => parse_light(raw).map(|_| ()),
         24 => MarkerSet::parse(raw).map(|_| ()),
         25 => Monster::parse(raw).map(|_| ()),
@@ -134,6 +142,8 @@ fn parse_one(group: i32, raw: &[u8]) -> std::result::Result<(), String> {
         31 => Quest::parse(raw).map(|_| ()),
         32 => parse_rope(raw).map(|_| ()),
         33 => Scene::parse(raw).map(|_| ()),
+        34 => parse_scene_group(raw).map(|_| ()),
+        38 => ShakeRecord::parse(raw).map(|_| ()),
         39 => SkillKit::parse(raw).map(|_| ()),
         40 => Sound::parse(raw).map(|_| ()),
         41 => SoundBank::parse(raw).map(|_| ()),
@@ -141,6 +151,10 @@ fn parse_one(group: i32, raw: &[u8]) -> std::result::Result<(), String> {
         45 => parse_trail(raw).map(|_| ()),
         46 => parse_ui(raw).map(|_| ()),
         47 => parse_weather(raw).map(|_| ()),
+        48 => WorldRecord::parse(raw).map(|_| ()),
+        49 => parse_recipe(raw).map(|_| ()),
+        51 => parse_condition(raw).map(|_| ()),
+        56 => ActRecord::parse(raw).map(|_| ()),
         58 => QuestRange::parse(raw).map(|_| ()),
         59 => Lore::parse(raw).map(|_| ()),
         64 => BossEncounter::parse(raw).map(|_| ()),

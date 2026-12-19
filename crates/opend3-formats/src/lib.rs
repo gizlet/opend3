@@ -23,6 +23,7 @@ pub mod soundbank;
 pub mod stringlist;
 pub mod texture;
 pub mod vfx;
+pub mod world_data;
 
 use std::fmt;
 

@@ -15,10 +15,12 @@ use opend3_sim::combat::SoundEvent;
 use opend3_sim::items::ItemRarity;
 
 struct LoopingClipSource {
+    /// Interleaved stereo `i16` when `mono == false`, or mono `i16` (50% RAM) when `mono == true`.
     samples: Vec<i16>,
     cursor: usize,
     label: String,
     looping: bool,
+    mono: bool,
 }
 
 impl PcmSource for LoopingClipSource {
@@ -27,6 +29,25 @@ impl PcmSource for LoopingClipSource {
             return 0;
         }
         let mut written = 0;
+        if self.mono {
+            let max_frames = out.len() / 2;
+            let mut frames = 0;
+            while frames < max_frames {
+                if self.cursor >= self.samples.len() {
+                    if self.looping {
+                        self.cursor = 0;
+                    } else {
+                        break;
+                    }
+                }
+                let s = self.samples[self.cursor];
+                self.cursor += 1;
+                out[frames * 2] = s;
+                out[frames * 2 + 1] = s;
+                frames += 1;
+            }
+            return frames * 2;
+        }
         while written < out.len() {
             if self.cursor >= self.samples.len() {
                 if self.looping {
@@ -199,7 +220,14 @@ impl GameAudio {
             .name("opend3-bgm-decode".into())
             .spawn(move || {
                 if let Ok(clip) = decode_packed_audio_clip(codec, &raw) {
-                    let _ = tx.send((label, clip));
+                    // Downmix looping BGM to mono i16 (halves PCM RAM for long ambient tracks).
+                    let frames = clip.samples.len() / 2;
+                    let mut mono = Vec::with_capacity(frames);
+                    for f in 0..frames {
+                        let m = (clip.samples[f * 2] as i32 + clip.samples[f * 2 + 1] as i32) / 2;
+                        mono.push(m as i16);
+                    }
+                    let _ = tx.send((label, AudioClip { samples: mono }));
                 }
             });
     }
@@ -265,6 +293,7 @@ impl GameAudio {
                             cursor: 0,
                             label,
                             looping: true,
+                            mono: true,
                         }),
                         0.42,
                         1.2,
