@@ -143,6 +143,9 @@ impl QuestLog {
 
     pub fn npc_marker(&self, npc_id: &str) -> Option<char> {
         let step = self.current_step()?;
+        if npc_id == "rumford" && step.id == "defend_gate" {
+            return Some('!');
+        }
         if let Objective::TalkToNpc { npc_id: target } = &step.objective {
             if target == npc_id {
                 return Some(if step.id == "turnin_leah" { '?' } else { '!' });
@@ -171,9 +174,12 @@ impl QuestLog {
     pub fn dialogue_id_for_npc(&self, npc_id: &str) -> &'static str {
         let step_id = self.current_step().map_or("", |s| s.id);
         match (npc_id, step_id) {
+            ("rumford", "defend_gate") => "rumford_gate",
+            ("rumford", _) => "rumford_open",
             ("leah", "turnin_leah") => "leah_turnin",
             ("leah", _) => "leah_intro",
             ("cain", _) => "cain_intro",
+            ("blacksmith", _) => "blacksmith_intro",
             _ => "leah_intro",
         }
     }
@@ -354,9 +360,17 @@ pub fn act1_fallen_star() -> ActiveQuest {
         },
         steps: vec![
             QuestStep {
+                id: "defend_gate",
+                title: "击退新崔斯特姆镇门外的亡灵",
+                hint_area: "新崔斯特姆镇门",
+                objective: Objective::KillMonsters { count: 4 },
+                progress: 0,
+                target: 4,
+            },
+            QuestStep {
                 id: "talk_leah",
-                title: "在新崔斯特姆与莉娅交谈",
-                hint_area: "按 1 新崔斯特姆",
+                title: "进入新崔斯特姆与莉娅交谈",
+                hint_area: "新崔斯特姆",
                 objective: Objective::TalkToNpc {
                     npc_id: "leah".into(),
                 },
@@ -366,7 +380,7 @@ pub fn act1_fallen_star() -> ActiveQuest {
             QuestStep {
                 id: "talk_cain",
                 title: "前往凯恩的房子寻找凯恩",
-                hint_area: "按 3 凯恩的房子",
+                hint_area: "凯恩的房子",
                 objective: Objective::TalkToNpc {
                     npc_id: "cain".into(),
                 },
@@ -376,7 +390,7 @@ pub fn act1_fallen_star() -> ActiveQuest {
             QuestStep {
                 id: "activate_seal",
                 title: "激活李奥瑞克密道的封印祭坛",
-                hint_area: "按 2 李奥瑞克的密道",
+                hint_area: "李奥瑞克的密道",
                 objective: Objective::InteractGizmo {
                     gizmo_id: "cath_seal".into(),
                 },
@@ -404,7 +418,7 @@ pub fn act1_fallen_star() -> ActiveQuest {
             QuestStep {
                 id: "turnin_leah",
                 title: "返回新崔斯特姆向莉娅复命",
-                hint_area: "按 1 新崔斯特姆",
+                hint_area: "新崔斯特姆",
                 objective: Objective::TalkToNpc {
                     npc_id: "leah".into(),
                 },
@@ -422,6 +436,9 @@ mod tests {
     #[test]
     fn quest_chain_completes_end_to_end() {
         let mut log = QuestLog::new();
+        assert_eq!(log.npc_marker("rumford"), Some('!'));
+        assert!(log.on_kill_monster(2).is_none());
+        assert!(log.on_kill_monster(2).is_some());
         assert_eq!(log.npc_marker("leah"), Some('!'));
         assert!(log.on_talk_npc("cain").is_none());
         assert!(log.on_talk_npc("leah").is_some());

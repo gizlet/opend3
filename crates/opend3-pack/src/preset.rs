@@ -23,7 +23,17 @@ pub const HERO_WEAPON_APP_SNO: i32 = 12704; // Axe_norm_base_04
 pub const SKELETON_WEAPON_APP_SNO: i32 = 15464; // Sword_norm_base_01
 pub const TILE_WORLD_SIZE: f32 = 240.0;
 
-pub const ALL_SUBSET_AREAS: &[&str] = &["tristram", "cain", "inn", "old_ruins", "cathedral"];
+pub const ALL_SUBSET_AREAS: &[&str] = &[
+    "town_attack",
+    "tristram",
+    "cain",
+    "inn",
+    "old_ruins",
+    "cathedral",
+    "weeping_hollow",
+    "festering_woods",
+    "highlands",
+];
 
 /// Clean-room monster spawn archetype definitions referencing official actor names.
 #[derive(Clone, Copy, Debug)]
@@ -39,7 +49,7 @@ pub struct MonsterDef {
     pub aggro_range: f32,
     pub attack_range: f32,
     pub xp: u32,
-    /// `0=Melee, 1=Ranged, 2=Summoner, 3=Charger, 4=Exploder, 5=Resurrector, 6=Burrower, 7=Shielded`
+    /// `0=Melee, 1=Ranged, 2=Summoner, 3=Charger, 4=Exploder, 5=Resurrector, 6=Burrower, 7=Shielded, 8=Goblin`
     pub behavior: u8,
     pub is_skeleton: bool,
     /// Area bitmask: bit 0 = old_ruins/outdoor, bit 1 = cathedral/cath_*, bit 2 = crypt.
@@ -303,6 +313,22 @@ pub const MONSTER_DEFS: &[MonsterDef] = &[
         is_skeleton: false,
         area_mask: 0b110,
     },
+    MonsterDef {
+        id: "treasure_goblin",
+        actor_name: "treasureGoblin_C",
+        fallback_name: "盗宝地精",
+        weapon_app_sno: -1,
+        max_hp: 240.0,
+        damage: 0.0,
+        move_speed: 23.5,
+        radius: 2.0,
+        aggro_range: 36.0,
+        attack_range: 4.0,
+        xp: 180,
+        behavior: 8, // Goblin (fleeing loot pinata, spawned via dedicated helper)
+        is_skeleton: false,
+        area_mask: 0b000,
+    },
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -465,8 +491,156 @@ pub fn load_area_preset(arc: &CascArchive, area: &str) -> Result<AreaPreset, Str
                 clear_rgba: [0.05, 0.06, 0.09, 1.0],
             })
         }
+        "town_attack" | "townattack" | "gate" => {
+            // Authentic Act I opening road (`E08_S13 -> E08_S14 -> E09_S14 -> E09_S15`)
+            // leading straight to New Tristram Gate where Captain Rumford holds the line.
+            let mut tiles = Vec::new();
+            let wanted = [(8, 13), (8, 14), (9, 14), (9, 15)];
+            for e in arc.all_in_group(SnoGroup::Scene as i32) {
+                let low = e.name.to_ascii_lowercase();
+                if !low.starts_with("trout_townattack_") {
+                    continue;
+                }
+                if let Some((east, south)) = parse_grid_coords(&e.name) {
+                    if wanted.contains(&(east, south)) {
+                        tiles.push(WorldTileSpec {
+                            scene_sno: e.sno_id,
+                            origin_x: (south - 14) as f32 * TILE_WORLD_SIZE,
+                            origin_y: (east - 8) as f32 * TILE_WORLD_SIZE,
+                        });
+                    }
+                }
+            }
+            if tiles.is_empty() {
+                return Err("no trOut_TownAttack_E*_S* scenes found".into());
+            }
+            tiles.sort_by_key(|t| t.scene_sno);
+            Ok(AreaPreset {
+                id: "town_attack",
+                display_key: "A1_trOut_OldTristramRoad",
+                fallback_title: "新崔斯特姆镇门",
+                tiles,
+                // Start on the Old Tristram Road (`E08_S14`) approaching New Tristram Gate & Captain Rumford
+                spawn_hint: Some([112.0, 186.0]),
+                default_yaw: 45.0,
+                default_pitch: 46.0,
+                default_dist: 42.0,
+                clear_rgba: [0.05, 0.06, 0.09, 1.0],
+            })
+        }
+        "weeping_hollow" | "weepinghollow" => {
+            // 48x48 NavGridSquare exterior tiles => 120.0 world units per tile.
+            let mut tiles = Vec::new();
+            let half_tile = TILE_WORLD_SIZE * 0.5;
+            for e in arc.all_in_group(SnoGroup::Scene as i32) {
+                let low = e.name.to_ascii_lowercase();
+                if !low.starts_with("trout_wilderness_maingraveyard_") {
+                    continue;
+                }
+                if let Some((east, south)) = parse_grid_coords(&e.name) {
+                    if (2..=3).contains(&east) && (2..=3).contains(&south) {
+                        tiles.push(WorldTileSpec {
+                            scene_sno: e.sno_id,
+                            origin_x: (south - 2) as f32 * half_tile,
+                            origin_y: (east - 2) as f32 * half_tile,
+                        });
+                    }
+                }
+            }
+            if tiles.is_empty() {
+                return Err("no trOut_Wilderness_MainGraveyard_E*_S* scenes found".into());
+            }
+            tiles.sort_by_key(|t| t.scene_sno);
+            Ok(AreaPreset {
+                id: "weeping_hollow",
+                display_key: "A1_trOut_WeepingHollow",
+                fallback_title: "悲泣荒原",
+                tiles,
+                spawn_hint: Some([64.0, 64.0]),
+                default_yaw: 45.0,
+                default_pitch: 46.0,
+                default_dist: 42.0,
+                clear_rgba: [0.04, 0.06, 0.09, 1.0],
+            })
+        }
+        "festering_woods" | "festeringwoods" => {
+            let half_tile = TILE_WORLD_SIZE * 0.5;
+            let specs = [
+                ("trOut_FesteringWoods_Sub120_Waypoint", 0.0, 0.0),
+                ("trOut_FesteringWoods_Sub120_Generic_01", half_tile, 0.0),
+                (
+                    "trOut_FesteringWoods_Sub120_NephalemEntranceA",
+                    0.0,
+                    half_tile,
+                ),
+                (
+                    "trOut_FesteringWoods_Sub120_NephalemEntranceB",
+                    half_tile,
+                    half_tile,
+                ),
+            ];
+            let mut tiles = Vec::new();
+            for (name, ox, oy) in specs {
+                if let Some(sid) = arc.find_sno(SnoGroup::Scene as i32, name) {
+                    tiles.push(WorldTileSpec {
+                        scene_sno: sid,
+                        origin_x: ox,
+                        origin_y: oy,
+                    });
+                }
+            }
+            if tiles.is_empty() {
+                return Err("no trOut_FesteringWoods_Sub120_* scenes found".into());
+            }
+            Ok(AreaPreset {
+                id: "festering_woods",
+                display_key: "A1_trOut_FesteringWoods",
+                fallback_title: "腐溃之林",
+                tiles,
+                spawn_hint: Some([60.0, 60.0]),
+                default_yaw: 45.0,
+                default_pitch: 46.0,
+                default_dist: 42.0,
+                clear_rgba: [0.03, 0.06, 0.05, 1.0],
+            })
+        }
+        "highlands" | "leoric_manor" => {
+            let mut tiles = Vec::new();
+            for e in arc.all_in_group(SnoGroup::Scene as i32) {
+                let low = e.name.to_ascii_lowercase();
+                if !low.starts_with("trout_highlands_leoricmanor_")
+                    || low.contains("dungeonstone")
+                {
+                    continue;
+                }
+                if let Some((east, south)) = parse_grid_coords(&e.name) {
+                    if (2..=3).contains(&east) && (1..=2).contains(&south) {
+                        tiles.push(WorldTileSpec {
+                            scene_sno: e.sno_id,
+                            origin_x: (south - 1) as f32 * TILE_WORLD_SIZE,
+                            origin_y: (east - 2) as f32 * TILE_WORLD_SIZE,
+                        });
+                    }
+                }
+            }
+            if tiles.is_empty() {
+                return Err("no trOut_Highlands_LeoricManor_E*_S* scenes found".into());
+            }
+            tiles.sort_by_key(|t| t.scene_sno);
+            Ok(AreaPreset {
+                id: "highlands",
+                display_key: "A1_trOut_Highlands",
+                fallback_title: "高地庄园",
+                tiles,
+                spawn_hint: Some([340.0, 140.0]),
+                default_yaw: 45.0,
+                default_pitch: 46.0,
+                default_dist: 42.0,
+                clear_rgba: [0.05, 0.06, 0.08, 1.0],
+            })
+        }
         other => Err(format!(
-            "unknown --area `{other}` (expected tristram|cain|inn|old_ruins|cathedral)"
+            "unknown --area `{other}` (expected town_attack|tristram|cain|inn|old_ruins|cathedral|weeping_hollow|festering_woods|highlands)"
         )),
     }
 }

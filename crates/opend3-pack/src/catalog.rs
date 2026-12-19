@@ -2046,6 +2046,41 @@ pub fn collect_game_catalog(
         }
     }
 
+    // Place Captain Rumford at the burning New Tristram Gate (`town_attack`).
+    if let Some(gate_area) = areas.iter().find(|a| a.id == "town_attack") {
+        let rumford_actor = arc
+            .find_sno(SnoGroup::Actor as i32, "CaptainRumfoord")
+            .or_else(|| arc.find_sno(SnoGroup::Actor as i32, "TristramGuard_C_GateAttack"));
+        if let Some(actor_sno) = rumford_actor {
+            if let Ok(ab) = arc.read_sno_base(actor_sno) {
+                if let Ok(actor) = Actor::parse(&ab) {
+                    if actor.appearance_sno > 0 {
+                        let anims = resolve_actor_combat_anims(arc, aset_cache, actor.anim_set_sno);
+                        let idle = anims[ANIM_IDLE];
+                        needed_apps
+                            .entry(actor.appearance_sno)
+                            .or_insert((false, false));
+                        if idle > 0 {
+                            needed_clips.insert((actor.appearance_sno, idle));
+                        }
+                        let pos = snap_to_area_walkable(gate_area, [142.0, 204.0]);
+                        town_npcs.push(PackedTownNpc {
+                            id: "rumford".into(),
+                            area_id: "town_attack".into(),
+                            name: "拉姆福德队长".into(),
+                            title: "新崔斯特姆民兵".into(),
+                            role: npc_role::QUEST_GIVER,
+                            pos,
+                            yaw: -2.4,
+                            app_sno: actor.appearance_sno,
+                            idle_anim_sno: idle,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     // Place interactive shrine gizmo in Cathedral (`cathedral`).
     let mut gizmos = Vec::new();
     if let Some(cath) = areas.iter().find(|a| a.id == "cathedral") {
@@ -2601,6 +2636,69 @@ fn collect_area_lights(areas: &[PackedArea]) -> Vec<PackedAreaLight> {
             1.35,
             0.20,
         ),
+        (
+            "town_attack",
+            [142.0, 204.0],
+            6.5,
+            [1.0, 0.56, 0.20],
+            36.0,
+            1.45,
+            0.26,
+        ),
+        (
+            "town_attack",
+            [112.0, 186.0],
+            6.0,
+            [1.0, 0.48, 0.16],
+            32.0,
+            1.25,
+            0.22,
+        ),
+        (
+            "old_ruins",
+            [220.0, 220.0],
+            6.5,
+            [1.0, 0.62, 0.26],
+            32.0,
+            1.20,
+            0.20,
+        ),
+        (
+            "weeping_hollow",
+            [64.0, 64.0],
+            6.5,
+            [0.44, 0.72, 1.0],
+            34.0,
+            1.15,
+            0.14,
+        ),
+        (
+            "festering_woods",
+            [60.0, 60.0],
+            6.5,
+            [0.42, 0.92, 0.52],
+            34.0,
+            1.15,
+            0.18,
+        ),
+        (
+            "highlands",
+            [340.0, 140.0],
+            7.0,
+            [1.0, 0.62, 0.26],
+            36.0,
+            1.30,
+            0.22,
+        ),
+        (
+            "halls_of_agony",
+            [120.0, 120.0],
+            7.0,
+            [1.0, 0.36, 0.14],
+            38.0,
+            1.45,
+            0.28,
+        ),
     ];
     for (area_id, xy, dz, color, radius, intensity, flicker) in specs {
         let z = areas
@@ -2674,6 +2772,78 @@ fn collect_area_weather(arc: &CascArchive) -> Vec<PackedAreaWeather> {
             mote_rate: 22.0,
             mote_color: [1.0, 0.78, 0.42],
         },
+        PackedAreaWeather {
+            area_id: "town_attack".into(),
+            fog_color: [0.07, 0.07, 0.11],
+            fog_start: 78.0,
+            fog_range: 132.0,
+            sun_color: [0.76, 0.68, 0.74],
+            hemi_sky: [0.34, 0.36, 0.52],
+            hemi_ground: [0.22, 0.16, 0.14],
+            rain_rate: if has_rain_sno { 95.0 } else { 70.0 },
+            mote_rate: 26.0,
+            mote_color: [1.0, 0.64, 0.24],
+        },
+        PackedAreaWeather {
+            area_id: "old_ruins".into(),
+            fog_color: [0.05, 0.07, 0.11],
+            fog_start: 76.0,
+            fog_range: 132.0,
+            sun_color: [0.64, 0.72, 0.88],
+            hemi_sky: [0.28, 0.36, 0.54],
+            hemi_ground: [0.16, 0.16, 0.16],
+            rain_rate: 55.0,
+            mote_rate: 16.0,
+            mote_color: [0.78, 0.86, 1.0],
+        },
+        PackedAreaWeather {
+            area_id: "weeping_hollow".into(),
+            fog_color: [0.04, 0.07, 0.11],
+            fog_start: 68.0,
+            fog_range: 120.0,
+            sun_color: [0.58, 0.70, 0.90],
+            hemi_sky: [0.24, 0.36, 0.56],
+            hemi_ground: [0.14, 0.16, 0.18],
+            rain_rate: 65.0,
+            mote_rate: 22.0,
+            mote_color: [0.56, 0.82, 1.0],
+        },
+        PackedAreaWeather {
+            area_id: "festering_woods".into(),
+            fog_color: [0.04, 0.08, 0.06],
+            fog_start: 64.0,
+            fog_range: 116.0,
+            sun_color: [0.62, 0.78, 0.64],
+            hemi_sky: [0.24, 0.42, 0.32],
+            hemi_ground: [0.14, 0.18, 0.12],
+            rain_rate: 30.0,
+            mote_rate: 28.0,
+            mote_color: [0.56, 0.96, 0.58],
+        },
+        PackedAreaWeather {
+            area_id: "highlands".into(),
+            fog_color: [0.07, 0.06, 0.09],
+            fog_start: 80.0,
+            fog_range: 138.0,
+            sun_color: [0.80, 0.70, 0.64],
+            hemi_sky: [0.34, 0.34, 0.46],
+            hemi_ground: [0.20, 0.16, 0.14],
+            rain_rate: 40.0,
+            mote_rate: 20.0,
+            mote_color: [1.0, 0.76, 0.42],
+        },
+        PackedAreaWeather {
+            area_id: "halls_of_agony".into(),
+            fog_color: [0.08, 0.03, 0.03],
+            fog_start: 62.0,
+            fog_range: 112.0,
+            sun_color: [0.92, 0.56, 0.40],
+            hemi_sky: [0.38, 0.20, 0.18],
+            hemi_ground: [0.22, 0.10, 0.08],
+            rain_rate: 0.0,
+            mote_rate: 42.0,
+            mote_color: [1.0, 0.42, 0.16],
+        },
     ]
 }
 
@@ -2718,6 +2888,54 @@ fn read_sl_map(arc: &CascArchive, sno_id: i32) -> HashMap<String, String> {
 
 fn collect_act1_dialogues(arc: &CascArchive) -> Vec<PackedDialogue> {
     let mut out = Vec::new();
+
+    // Captain Rumford — New Tristram Gate opening (exact Act I start)
+    let rum2_sl = read_sl_map(arc, 198200); // Conv_Rumford_GateIntro2
+    let rum1_sl = read_sl_map(arc, 151088); // Conv_Rumford_GateIntro
+    let rum_open_sl = read_sl_map(arc, 151103); // Conv_Rumford_OpenGates
+    out.push(PackedDialogue {
+        id: "rumford_gate".into(),
+        lines: vec![
+            PackedDialogueLine {
+                speaker: "民兵哨兵".into(),
+                class_filter: String::new(),
+                text: rum2_sl
+                    .get("line5")
+                    .cloned()
+                    .unwrap_or_else(|| "拉姆福德队长，有更多的亡灵出现了！".into()),
+                voice_key: "voice_rumford_warn".into(),
+            },
+            PackedDialogueLine {
+                speaker: "拉姆福德队长".into(),
+                class_filter: String::new(),
+                text: rum2_sl
+                    .get("line6")
+                    .cloned()
+                    .unwrap_or_else(|| "先把这波活死人摆平了再给你开门吧！".into()),
+                voice_key: "voice_rumford_gate".into(),
+            },
+            PackedDialogueLine {
+                speaker: "拉姆福德队长".into(),
+                class_filter: String::new(),
+                text: rum1_sl.get("line3").cloned().unwrap_or_else(|| {
+                    "它砸在了老教堂的房顶上。当时只有一个幸存者——莉娅。你应该跟她谈谈。".into()
+                }),
+                voice_key: "voice_rumford_star".into(),
+            },
+        ],
+    });
+    out.push(PackedDialogue {
+        id: "rumford_open".into(),
+        lines: vec![PackedDialogueLine {
+            speaker: "拉姆福德队长".into(),
+            class_filter: String::new(),
+            text: rum_open_sl.get("line1").cloned().unwrap_or_else(|| {
+                "我从没见过这么英勇的战士！守卫，打开大门！莉娅就在屠牛旅馆。".into()
+            }),
+            voice_key: "voice_rumford_open".into(),
+        }],
+    });
+
     let cain_sl = read_sl_map(arc, 51499); // Conv_A1C1CainIntro
     let mut cain_lines = Vec::new();
     let greet = cain_sl
@@ -2745,7 +2963,7 @@ fn collect_act1_dialogues(arc: &CascArchive) -> Vec<PackedDialogue> {
                 speaker: speaker.into(),
                 class_filter: cls_id.into(),
                 text: txt.clone(),
-                voice_key: String::new(),
+                voice_key: "voice_cain_sk_quest".into(),
             });
         }
     }
@@ -2781,19 +2999,20 @@ fn collect_act1_dialogues(arc: &CascArchive) -> Vec<PackedDialogue> {
 
     let leah_sl = read_sl_map(arc, 198542); // conv_leah_cainrescueintro_new
     let mut leah_lines = Vec::new();
+    let leah_voices = ["voice_leah_intro_0", "voice_leah_intro_1"];
     let mut keys: Vec<&String> = leah_sl
         .keys()
         .filter(|k| !k.ends_with('f') && !k.ends_with('m') && k.starts_with("line"))
         .collect();
     keys.sort();
-    for k in keys.into_iter().take(2) {
+    for (idx, k) in keys.into_iter().take(2).enumerate() {
         if let Some(v) = leah_sl.get(k) {
             if !v.trim().is_empty() {
                 leah_lines.push(PackedDialogueLine {
                     speaker: "莉娅".into(),
                     class_filter: String::new(),
                     text: v.clone(),
-                    voice_key: String::new(),
+                    voice_key: leah_voices[idx.min(1)].into(),
                 });
             }
         }
@@ -2804,7 +3023,7 @@ fn collect_act1_dialogues(arc: &CascArchive) -> Vec<PackedDialogue> {
             class_filter: String::new(),
             text: "陨星坠落在大教堂里，迪卡德叔叔仍在等我们。请先去凯恩的房子找他，再前往李奥瑞克的密道。"
                 .into(),
-            voice_key: String::new(),
+            voice_key: "voice_leah_intro_0".into(),
         });
     }
     out.push(PackedDialogue {
@@ -2818,7 +3037,20 @@ fn collect_act1_dialogues(arc: &CascArchive) -> Vec<PackedDialogue> {
             class_filter: String::new(),
             text: "你击败了骷髅王，救下了新崔斯特姆！这件传奇遗物与赏金请你收下，我们的旅程才刚刚开始。"
                 .into(),
-            voice_key: String::new(),
+            voice_key: "voice_leah_turnin".into(),
+        }],
+    });
+    let bs_sl = read_sl_map(arc, 198293); // Conv_BlacksmithIntro_New
+    out.push(PackedDialogue {
+        id: "blacksmith_intro".into(),
+        lines: vec![PackedDialogueLine {
+            speaker: "铁匠 海德格".into(),
+            class_filter: String::new(),
+            text: bs_sl
+                .get("line14")
+                .cloned()
+                .unwrap_or_else(|| "这批活死人越来越猖狂了，来我这儿打造趁手的兵刃吧！".into()),
+            voice_key: "voice_blacksmith_intro".into(),
         }],
     });
     out

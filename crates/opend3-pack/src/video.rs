@@ -298,10 +298,25 @@ pub fn build_video_pack_from_casc(
     let pref_locale = arc.active_locale().unwrap_or("zhCN").to_ascii_lowercase();
     let pick_ogv = |patterns: &[&str]| -> Option<(String, String)> {
         for &pat in patterns {
-            // Prefer matching active locale first
+            // Prefer exact non-stream file matching active locale first
+            if let Some((pkg, name, _)) = named.iter().find(|(_, n, _)| {
+                let l = n.to_ascii_lowercase();
+                l.ends_with(".ogv")
+                    && !l.contains("-stream.ogv")
+                    && l.contains(&pref_locale)
+                    && l.contains(pat)
+            }) {
+                return Some((pkg.clone(), name.clone()));
+            }
             if let Some((pkg, name, _)) = named.iter().find(|(_, n, _)| {
                 let l = n.to_ascii_lowercase();
                 l.ends_with(".ogv") && l.contains(&pref_locale) && l.contains(pat)
+            }) {
+                return Some((pkg.clone(), name.clone()));
+            }
+            if let Some((pkg, name, _)) = named.iter().find(|(_, n, _)| {
+                let l = n.to_ascii_lowercase();
+                l.ends_with(".ogv") && !l.contains("-stream.ogv") && l.contains(pat)
             }) {
                 return Some((pkg.clone(), name.clone()));
             }
@@ -315,11 +330,78 @@ pub fn build_video_pack_from_casc(
         None
     };
 
-    let wanted: &[(&str, &str, &[&str])] = &[(
-        "intro",
-        "暗黑破坏神 III · 开场动画",
-        &["cinematic_1_intro-stream.ogv", "cinematic_1_intro.ogv"],
-    )];
+    // Main intro CG at full requested HD resolution, plus all 7 official Act I class ink-painting
+    // origin cutscenes at crisp 480x270 @ 15fps for authentic New Game startup.
+    let class_w = width.min(480);
+    let class_h = height.min(270);
+    let class_fps = fps.min(15);
+    type CutsceneSpec<'a> = (&'a str, &'a str, u16, u16, u16, &'a [&'a str]);
+    let wanted: &[CutsceneSpec<'_>] = &[
+        (
+            "intro",
+            "暗黑破坏神 III · 开场动画",
+            width,
+            height,
+            fps,
+            &["cinematic_1_intro.ogv", "cinematic_1_intro-stream.ogv"],
+        ),
+        (
+            "intro_barbarian",
+            "第一幕 · 野蛮人序章",
+            class_w,
+            class_h,
+            class_fps,
+            &["interstitial_act1_00_barb_m.ogv"],
+        ),
+        (
+            "intro_demonhunter",
+            "第一幕 · 猎魔人序章",
+            class_w,
+            class_h,
+            class_fps,
+            &["interstitial_act1_00_dhunter_f.ogv"],
+        ),
+        (
+            "intro_wizard",
+            "第一幕 · 魔法师序章",
+            class_w,
+            class_h,
+            class_fps,
+            &["interstitial_act1_00_wiz_f.ogv"],
+        ),
+        (
+            "intro_witchdoctor",
+            "第一幕 · 巫医序章",
+            class_w,
+            class_h,
+            class_fps,
+            &["interstitial_act1_00_witchdoc_m.ogv"],
+        ),
+        (
+            "intro_monk",
+            "第一幕 · 武僧序章",
+            class_w,
+            class_h,
+            class_fps,
+            &["interstitial_act1_00_monk_m.ogv"],
+        ),
+        (
+            "intro_crusader",
+            "第一幕 · 圣教军序章",
+            class_w,
+            class_h,
+            class_fps,
+            &["interstitial_act1_00_crusader_m.ogv"],
+        ),
+        (
+            "intro_necromancer",
+            "第一幕 · 死灵法师序章",
+            class_w,
+            class_h,
+            class_fps,
+            &["interstitial_act1_00_necromancer_m.ogv"],
+        ),
+    ];
 
     let tmp_root = out_path
         .parent()
@@ -331,12 +413,15 @@ pub fn build_video_pack_from_casc(
     struct BuiltClip {
         id: String,
         title: String,
+        width: u16,
+        height: u16,
+        fps: u16,
         frames: Vec<Vec<u8>>,
         audio_ogg: Vec<u8>,
     }
     let mut built = Vec::new();
 
-    for &(id, title, pats) in wanted {
+    for &(id, title, cw, ch, cfps, pats) in wanted {
         let Some((pkg, name)) = pick_ogv(pats) else {
             continue;
         };
@@ -350,7 +435,7 @@ pub fn build_video_pack_from_casc(
         fs::write(&ogv_path, &raw_ogv).map_err(|e| format!("failed to stage ogv: {e}"))?;
 
         let vf = format!(
-            "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,fps={fps}"
+            "scale={cw}:{ch}:force_original_aspect_ratio=decrease,pad={cw}:{ch}:(ow-iw)/2:(oh-ih)/2:black,fps={cfps}"
         );
         let frame_pat = clip_dir.join("f_%05d.jpg");
         let st_v = Command::new(&ffmpeg)
@@ -412,6 +497,9 @@ pub fn build_video_pack_from_casc(
         built.push(BuiltClip {
             id: id.to_string(),
             title: title.to_string(),
+            width: cw,
+            height: ch,
+            fps: cfps,
             frames,
             audio_ogg,
         });
@@ -425,9 +513,9 @@ pub fn build_video_pack_from_casc(
         .map(|b| VideoClipInput {
             id: &b.id,
             title: &b.title,
-            width,
-            height,
-            fps_num: fps,
+            width: b.width,
+            height: b.height,
+            fps_num: b.fps,
             fps_den: 1,
             frames: &b.frames,
             audio_ogg: &b.audio_ogg,

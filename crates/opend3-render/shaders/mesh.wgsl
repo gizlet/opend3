@@ -45,6 +45,7 @@ struct MeshOut {
     @location(3) w_norm: vec3<f32>,   // interpolated world normal
     @location(4) view_dir: vec3<f32>, // interpolated view direction (world)
     @location(5) v_dye: vec3<f32>,    // vertex color dye (1,1,1 when unused)
+    @location(6) w_pos: vec3<f32>,    // world-space position for screen-space relief bump
 };
 
 @vertex
@@ -54,6 +55,7 @@ fn vs_mesh(in: MeshIn) -> MeshOut {
     out.clip_pos = frame_u.view_proj * wp;
     out.uv0 = in.uv0;
     out.uv1 = in.uv1;
+    out.w_pos = wp.xyz;
 
     if (draw_u.flags.z > 2.5) {
         out.pt_lit = vec4<f32>(0.0, 0.0, 0.0, 0.0);
@@ -131,9 +133,26 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    let wn = normalize(in.w_norm);
+    let wn_geo = normalize(in.w_norm);
     let vd = normalize(in.view_dir);
     let luma = dot(albedo.rgb, vec3<f32>(0.299, 0.587, 0.114));
+
+    // Tangent-free screen-space relief normal perturbation derived from albedo luminance gradient
+    // via hardware dpdx/dpdy: turns brick mortar, cobblestones & armor engravings into crisp 3D
+    // lit relief with 0 extra texture fetches and 0 extra VRAM on Mali-G31.
+    let dpx = dpdx(in.w_pos);
+    let dpy = dpdy(in.w_pos);
+    let r1 = cross(dpy, wn_geo);
+    let r2 = cross(wn_geo, dpx);
+    let det = dot(dpx, r1);
+    let dlx = clamp(dpdx(luma), -0.35, 0.35);
+    let dly = clamp(dpdy(luma), -0.35, 0.35);
+    var wn = wn_geo;
+    if (abs(det) > 0.00001) {
+        let bump_str = select(0.75, 1.35, draw_u.flags.x > 0.5);
+        let surf_grad = sign(det) * (dlx * r1 + dly * r2);
+        wn = normalize(abs(det) * wn_geo - bump_str * surf_grad);
+    }
 
     // Per-pixel hemisphere + directional sun + albedo-weighted metallic specular
     let ndl = max(dot(wn, frame_u.sun_dir.xyz), 0.0);
@@ -153,32 +172,33 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     let micro = clamp(luma * 1.24 - 0.12, 0.0, 1.0);
 
     if (draw_u.flags.x > 0.5) {
-        // Lightmapped static architecture/floor: deep Diablo III shadows + warm flickering torch pools.
+        // Lightmapped static architecture/floor: deep Diablo III shadows + relief stone highlights.
         let lm_raw = textureSample(tex_lm, smp_lm, in.uv1).rgb * draw_u.flags.w;
         // Gothic contrast curve deepens shadows while keeping torchlit stone & gold trim glowing.
         let lm_c = clamp(lm_raw, vec3<f32>(0.0), vec3<f32>(1.5));
         let lm_shaped = lm_c * mix(vec3<f32>(0.38), vec3<f32>(0.86), clamp(lm_c, vec3<f32>(0.0), vec3<f32>(1.0)));
-        let dyn_l = (frame_u.sun_color.rgb * (ndl * 0.24) + in.pt_lit.rgb * 0.88);
-        light = max(lm_shaped, frame_u.hemi_ground.rgb * 0.14) + dyn_l / (vec3<f32>(1.0) + dyn_l * 0.28);
-        let floor_spec = s16 * (0.05 + micro * 0.14);
-        spec_add = (frame_u.sun_color.rgb * 0.55 + in.pt_lit.rgb * 0.55) * floor_spec;
+        let relief_mod = clamp(0.84 + ndl * 0.34, 0.78, 1.18);
+        let dyn_l = (frame_u.sun_color.rgb * (ndl * 0.30) + in.pt_lit.rgb * 0.90);
+        light = max(lm_shaped * relief_mod, frame_u.hemi_ground.rgb * 0.14) + dyn_l / (vec3<f32>(1.0) + dyn_l * 0.28);
+        let floor_spec = s16 * (0.06 + micro * 0.18);
+        spec_add = (frame_u.sun_color.rgb * 0.62 + in.pt_lit.rgb * 0.60) * floor_spec;
     } else {
         // Dynamic heroes, monsters, weapons & props: crisp metallic specular + torchlit Fresnel rim.
         light = light / (vec3<f32>(1.0) + light * 0.25);
-        let gloss = 0.16 + micro * 0.34;
+        let gloss = 0.18 + micro * 0.38;
         let spec = s16 * gloss;
         let f1 = clamp(1.0 - max(dot(wn, vd), 0.0), 0.0, 1.0);
-        let rim = (f1 * f1 * f1) * 0.36;
+        let rim = (f1 * f1 * f1) * 0.38;
         spec_add = (frame_u.sun_color.rgb + in.pt_lit.rgb * 0.45) * spec
             + mix(frame_u.hemi_sky.rgb, vec3<f32>(0.90, 0.66, 0.40), 0.34) * rim;
     }
 
     var rgb = (albedo.rgb * in.v_dye * draw_u.tint.rgb) * light + spec_add;
 
-    // Hit-flash white-hot blend when `tint.r > 1.8` (triggered on monster/hero damage).
-    if (draw_u.tint.r > 1.8) {
-        let flash = clamp((draw_u.tint.r - 1.5) * 0.48, 0.0, 0.72);
-        rgb = mix(rgb, vec3<f32>(1.0, 0.96, 0.88), flash);
+    // Crisp red-gold hit-flash rim when `tint.r > 1.5` (preserves monster texture detail instead of whiteout).
+    if (draw_u.tint.r > 1.5) {
+        let flash = clamp((draw_u.tint.r - 1.4) * 0.42, 0.0, 0.28);
+        rgb = mix(rgb, vec3<f32>(1.0, 0.78, 0.56), flash);
     }
     rgb = mix(rgb, frame_u.fog_color.rgb, in.pt_lit.a);
     return vec4<f32>(rgb, albedo.a * draw_u.tint.a);

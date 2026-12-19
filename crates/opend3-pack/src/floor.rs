@@ -14,7 +14,7 @@ use opend3_formats::appearance::{tex_stage, MatTexSlot, SubMaterial};
 use opend3_formats::casc::CascArchive;
 use opend3_formats::texture::decode_texture_sno;
 
-const SPLAT_SOURCE_MAX_DIM: u32 = 512;
+const SPLAT_SOURCE_MAX_DIM: u32 = 1024;
 
 /// Resolved recipe for a single 5-layer splatted floor material.
 #[derive(Clone, Copy, Debug)]
