@@ -28,7 +28,7 @@ use opend3_pack::PackedAppearance;
 
 use crate::hud::HudRenderer;
 use crate::math::{mul_mat4, normalize3, transform_aabb, Frustum, Mat4, MAT4_IDENTITY};
-use crate::particles::{ParticleQuad, MAX_PARTICLES_DESKTOP};
+use crate::particles::{ParticleOrient, ParticleQuad, MAX_PARTICLES_DESKTOP};
 
 pub const MAX_POINT_LIGHTS: usize = 8;
 
@@ -186,6 +186,7 @@ pub struct Renderer {
     particle_ibo: BufferId,
     particle_scratch: Vec<MeshVertex>,
     particle_count: usize,
+    decals: Vec<([f32; 3], f32, [f32; 4])>,
     tex_cache: HashMap<(i32, u32), TextureId>,
     tex_failed: HashMap<(i32, u32), ()>,
     packed_tex_cache: HashMap<(String, bool), CachedPackedTex>,
@@ -585,6 +586,7 @@ impl Renderer {
             particle_ibo,
             particle_scratch,
             particle_count: 0,
+            decals: Vec::with_capacity(36),
             tex_cache: HashMap::new(),
             tex_failed: HashMap::new(),
             packed_tex_cache: HashMap::new(),
@@ -967,6 +969,12 @@ impl Renderer {
         })
     }
 
+    /// Set persistent ground decals (blood pools, scorch marks, frost/arcane splatters)
+    /// rendered blended over terrain immediately after shadows.
+    pub fn set_decals(&mut self, decals: Vec<([f32; 3], f32, [f32; 4])>) {
+        self.decals = decals;
+    }
+
     /// Upload a batch of billboard/vertical particle quads drawn in a single additive draw call
     /// during the next `render_to_offscreen_fx_ex` pass.
     pub fn upload_particles(
@@ -993,11 +1001,19 @@ impl Renderer {
         for (i, q) in quads.iter().take(n).enumerate() {
             let hw = q.width * 0.5;
             let hh = q.height * 0.5;
-            let (rx, ry, rz) = (right[0] * hw, right[1] * hw, right[2] * hw);
-            let (ux, uy, uz) = if q.vertical {
-                (0.0, 0.0, hh)
-            } else {
-                (up[0] * hh, up[1] * hh, up[2] * hh)
+            let (ux, uy, uz, rx, ry, rz) = match q.orient {
+                ParticleOrient::Vertical => {
+                    (0.0, 0.0, hh, right[0] * hw, right[1] * hw, right[2] * hw)
+                }
+                ParticleOrient::Ground => (0.0, hh, 0.0, hw, 0.0, 0.0),
+                ParticleOrient::Billboard => (
+                    up[0] * hh,
+                    up[1] * hh,
+                    up[2] * hh,
+                    right[0] * hw,
+                    right[1] * hw,
+                    right[2] * hw,
+                ),
             };
             let b = i * 4;
             let c = q.pos;
@@ -1169,7 +1185,7 @@ impl Renderer {
                     stats.triangles += (sm.index_count / 3) as usize;
                 }
             }
-            if !transparent_pass && !shadows.is_empty() {
+            if !transparent_pass && (!shadows.is_empty() || !self.decals.is_empty()) {
                 if active_pipe != Some(self.pipe_blend) {
                     pass.set_pipeline(self.pipe_blend);
                     active_pipe = Some(self.pipe_blend);
@@ -1182,34 +1198,73 @@ impl Renderer {
                     index_buffer: Some((self.shadow_ibo, IndexType::U16, 0)),
                     textures: &[self.shadow_tex, self.white_tex],
                 });
+                let sdir = frame.sun_dir;
+                let s_len = (sdir[0] * sdir[0] + sdir[1] * sdir[1]).sqrt().max(0.001);
+                let sx_off = -sdir[0] / s_len;
+                let sy_off = -sdir[1] / s_len;
                 for &(pos, radius) in shadows {
-                    let smin = [pos[0] - radius, pos[1] - radius, pos[2] - 1.0];
-                    let smax = [pos[0] + radius, pos[1] + radius, pos[2] + 1.0];
+                    let eff_r = radius * 1.28;
+                    let ox = pos[0] + sx_off * radius * 0.36;
+                    let oy = pos[1] + sy_off * radius * 0.36;
+                    let smin = [ox - eff_r, oy - eff_r, pos[2] - 1.0];
+                    let smax = [ox + eff_r, oy + eff_r, pos[2] + 1.0];
                     if !frustum.intersects_aabb(smin, smax)
                         || !cull_sphere_intersects_xy(cull, smin, smax)
                     {
                         continue;
                     }
-                    let model = mul_mat4(
+                    // Directional elongated soft shadow offset away from the sun vector.
+                    let model = [
                         [
-                            [1.0, 0.0, 0.0, 0.0],
-                            [0.0, 1.0, 0.0, 0.0],
-                            [0.0, 0.0, 1.0, 0.0],
-                            [pos[0], pos[1], pos[2] + 0.14, 1.0],
+                            radius * (1.0 + sx_off.abs() * 0.38),
+                            sx_off * sy_off * radius * 0.25,
+                            0.0,
+                            0.0,
                         ],
                         [
-                            [radius, 0.0, 0.0, 0.0],
-                            [0.0, radius, 0.0, 0.0],
-                            [0.0, 0.0, 1.0, 0.0],
-                            [0.0, 0.0, 0.0, 1.0],
+                            sx_off * sy_off * radius * 0.25,
+                            radius * (1.0 + sy_off.abs() * 0.38),
+                            0.0,
+                            0.0,
                         ],
-                    );
+                        [0.0, 0.0, 1.0, 0.0],
+                        [ox, oy, pos[2] + 0.14, 1.0],
+                    ];
                     pass.set_uniform(
                         1,
                         &DrawParams {
                             model,
                             tint: [1.0, 1.0, 1.0, 1.0],
                             flags: [0.0, 0.0, 0.0, 1.0],
+                        },
+                    );
+                    pass.draw_indexed(0, 6, 1);
+                    stats.draws += 1;
+                    stats.triangles += 2;
+                }
+                for &(pos, radius, color) in self.decals.iter().take(28) {
+                    if radius <= 0.05 || color[3] <= 0.02 {
+                        continue;
+                    }
+                    let dmin = [pos[0] - radius, pos[1] - radius, pos[2] - 1.0];
+                    let dmax = [pos[0] + radius, pos[1] + radius, pos[2] + 1.0];
+                    if !frustum.intersects_aabb(dmin, dmax)
+                        || !cull_sphere_intersects_xy(cull, dmin, dmax)
+                    {
+                        continue;
+                    }
+                    let model = [
+                        [radius, 0.0, 0.0, 0.0],
+                        [0.0, radius, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [pos[0], pos[1], pos[2] + 0.10, 1.0],
+                    ];
+                    pass.set_uniform(
+                        1,
+                        &DrawParams {
+                            model,
+                            tint: color,
+                            flags: [0.0, 0.01, 0.0, 1.0],
                         },
                     );
                     pass.draw_indexed(0, 6, 1);

@@ -494,6 +494,8 @@ struct LoadedAreaGpu {
     spawn: [f32; 3],
     waypoint_pos: Option<[f32; 3]>,
     portals: Vec<PackedPortal>,
+    explored: HashSet<(i32, i32)>,
+    hero_anim_event: bool,
 }
 
 impl LoadedAreaGpu {
@@ -513,6 +515,8 @@ impl LoadedAreaGpu {
             spawn: [0.0; 3],
             waypoint_pos: None,
             portals: Vec::new(),
+            explored: HashSet::new(),
+            hero_anim_event: false,
         }
     }
 
@@ -635,6 +639,8 @@ fn load_area_from_meta(
         spawn,
         waypoint_pos,
         portals: meta.portals,
+        explored: HashSet::new(),
+        hero_anim_event: false,
     };
 
     if let WorldSource::Pack(_) = source {
@@ -1324,6 +1330,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         ui.world_nodes = pack.catalog.world_nodes();
     }
     let mut area_seeds: HashMap<String, u64> = HashMap::new();
+    let mut explored_map: HashMap<String, HashSet<(i32, i32)>> = HashMap::new();
+    reveal_minimap(&mut area_gpu.explored, world.hero.pos, 64.0);
     let mut particles = ParticleSystem::new(if rw <= 480 {
         MAX_PARTICLES_HANDHELD
     } else {
@@ -1338,6 +1346,26 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         &area_lights,
         opts.sim_ticks > 0,
     );
+    if opts.sim_ticks > 0 {
+        // Also drain any combat hit/death bursts produced during deterministic --sim-ticks so
+        // screenshots show live M7 slash arcs, sparks, shockwaves, and decals.
+        drain_combat_vfx(&mut particles, &mut world);
+        if matches!(
+            world.hero.state,
+            AnimState::Attack1 | AnimState::Attack2 | AnimState::Whirlwind
+        ) || world.hero.kills > 0
+        {
+            particles.emit_slash_arc(
+                world.hero.pos,
+                world.hero.yaw,
+                2.0,
+                9.5,
+                world.hero.class.accent_rgba(),
+            );
+        }
+        particles.step(0.06);
+        reveal_minimap(&mut area_gpu.explored, world.hero.pos, 64.0);
+    }
     if opts.demo_gear {
         let hp = world.hero.pos;
         for (slot, rarity) in [
@@ -2101,7 +2129,13 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                         let keep_hero = world.hero.clone();
                         // Destroy old GPU buffers & evict unused skins/clips/textures BEFORE loading
                         // the next area to avoid 2× peak RAM on unified-memory handhelds (RK3326).
+                        let old_area_id = world.area_id.clone();
                         let old_gpu = std::mem::replace(&mut area_gpu, LoadedAreaGpu::empty());
+                        if !force_reload_area {
+                            explored_map.insert(old_area_id, old_gpu.explored.clone());
+                        } else {
+                            explored_map.remove(&next_canon);
+                        }
                         old_gpu.destroy(&renderer, &mut gpu);
                         let (ev_tex, freed_b) = evict_inactive_resources(
                             &mut renderer,
@@ -2150,6 +2184,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                                 world.exp_table = exp_table.clone();
                                 world.hero.recompute_stats(&world.exp_table);
                                 area_gpu = new_gpu;
+                                if let Some(prev_exp) = explored_map.remove(&world.area_id) {
+                                    area_gpu.explored = prev_exp;
+                                }
+                                reveal_minimap(&mut area_gpu.explored, world.hero.pos, 64.0);
                                 yaw = opts.yaw.unwrap_or(area_gpu.default_yaw);
                                 pitch = opts.pitch.unwrap_or(area_gpu.default_pitch);
                                 dist = if opts.dist > 0.0 {
@@ -2283,7 +2321,16 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             ui.open(UiPanel::Dialogue, &mut world);
         }
 
-        let sfx = world.drain_sound_events();
+        reveal_minimap(&mut area_gpu.explored, world.hero.pos, 60.0);
+        let mut sfx = world.drain_sound_events();
+        if std::mem::take(&mut area_gpu.hero_anim_event) && !ui.is_open() {
+            match world.hero.state {
+                AnimState::Run => sfx.push(SoundEvent::Footstep),
+                AnimState::Attack1 | AnimState::Attack2 => sfx.push(SoundEvent::Swing),
+                _ => {}
+            }
+        }
+        drain_combat_vfx(&mut particles, &mut world);
         emit_combat_particles(
             &mut particles,
             &world,
@@ -2509,9 +2556,10 @@ fn render_frame(
     force_skin: bool,
     compose_target: Option<RenderTargetId>,
 ) -> Result<FrameStats, String> {
+    let sh_off = world.shake_offset(now_sec);
     let target = [
-        world.hero.pos[0],
-        world.hero.pos[1],
+        world.hero.pos[0] + sh_off[0],
+        world.hero.pos[1] + sh_off[1],
         world.hero.pos[2] + 3.2,
     ];
     let mut frame = make_frame(
@@ -2534,6 +2582,18 @@ fn render_frame(
             wt.fog_start,
         ];
         frame.fog_params[0] = 1.0 / wt.fog_range.max(10.0);
+    } else if world.area_id == "old_ruins" {
+        frame.sun_color = [0.76, 0.56, 0.40, 0.0];
+        frame.hemi_sky = [0.34, 0.36, 0.46, 0.0];
+        frame.hemi_ground = [0.16, 0.12, 0.09, 0.0];
+        frame.fog_color = [0.14, 0.11, 0.10, 78.0];
+        frame.fog_params[0] = 1.0 / 165.0;
+    } else if world.area_id.starts_with("cath") || world.area_id == "crypt" {
+        frame.sun_color = [0.58, 0.62, 0.78, 0.0];
+        frame.hemi_sky = [0.22, 0.28, 0.42, 0.0];
+        frame.hemi_ground = [0.09, 0.08, 0.11, 0.0];
+        frame.fog_color = [0.06, 0.07, 0.11, 70.0];
+        frame.fog_params[0] = 1.0 / 145.0;
     }
     let mut pt_lights: Vec<([f32; 3], f32, [f32; 3])> = Vec::with_capacity(8);
     // Soft hero personal lantern light
@@ -2614,7 +2674,7 @@ fn render_frame(
                 } else {
                     0.0
                 };
-            hs.update_staggered(
+            let hit_evt = hs.update_staggered(
                 gpu,
                 tmpl,
                 clip,
@@ -2624,6 +2684,9 @@ fn render_frame(
                 frame_idx,
                 force_skin || world.hero.state != AnimState::Idle,
             );
+            if hit_evt {
+                area_gpu.hero_anim_event = true;
+            }
         }
     }
 
@@ -3058,6 +3121,20 @@ fn render_frame(
         }
     }
 
+    let decal_list: Vec<([f32; 3], f32, [f32; 4])> = world
+        .decals
+        .iter()
+        .map(|d| {
+            let fade = (1.0 - (d.age / d.max_age).clamp(0.0, 1.0)).powf(0.6);
+            (
+                d.pos,
+                d.radius,
+                [d.color[0], d.color[1], d.color[2], d.color[3] * fade],
+            )
+        })
+        .collect();
+    renderer.set_decals(decal_list);
+
     let (rt, stats) = renderer.render_to_offscreen_fx_ex(
         gpu,
         rw,
@@ -3161,9 +3238,18 @@ fn update_minimap(
             let wx = hpos[0] + right.0 * dx + fwd.0 * dy;
             let wy = hpos[1] + right.1 * dx + fwd.1 * dy;
             let i = (py * MINIMAP_SIZE + px) * 4;
-            if let Some(sq) = world.nav.sample(wx, wy) {
+            let fog_key = ((wx / 5.0).floor() as i32, (wy / 5.0).floor() as i32);
+            let in_sight = (wx - hpos[0]).powi(2) + (wy - hpos[1]).powi(2) <= 62.0 * 62.0;
+            let seen = world.is_town || in_sight || area_gpu.explored.contains(&fog_key);
+            if !seen {
+                buf[i..i + 4].copy_from_slice(&[8, 9, 13, 155]);
+            } else if let Some(sq) = world.nav.sample(wx, wy) {
                 if sq.is_walkable() {
-                    buf[i..i + 4].copy_from_slice(&[126, 110, 86, 185]);
+                    if in_sight || world.is_town {
+                        buf[i..i + 4].copy_from_slice(&[138, 122, 96, 195]);
+                    } else {
+                        buf[i..i + 4].copy_from_slice(&[76, 66, 52, 175]);
+                    }
                 } else {
                     buf[i..i + 4].copy_from_slice(&[24, 26, 32, 150]);
                 }
@@ -3194,11 +3280,26 @@ fn update_minimap(
         let p = area_gpu.props[pi].pos;
         plot(p[0], p[1], 1, [90, 210, 240, 235]);
     }
+    for pt in &area_gpu.portals {
+        let fog_key = (
+            (pt.pos[0] / 5.0).floor() as i32,
+            (pt.pos[1] / 5.0).floor() as i32,
+        );
+        if world.is_town || area_gpu.explored.contains(&fog_key) {
+            plot(pt.pos[0], pt.pos[1], 1, [110, 215, 255, 245]);
+        }
+    }
     for m in &world.monsters {
         if !m.is_alive() {
             continue;
         }
-        if m.is_elite {
+        let d2 = (m.pos[0] - hpos[0]).powi(2) + (m.pos[1] - hpos[1]).powi(2);
+        if !m.is_boss && d2 > 68.0 * 68.0 {
+            continue;
+        }
+        if m.is_boss {
+            plot(m.pos[0], m.pos[1], 2, [255, 86, 210, 255]);
+        } else if m.is_elite {
             plot(m.pos[0], m.pos[1], 1, [255, 200, 52, 255]);
         } else {
             plot(m.pos[0], m.pos[1], 1, [235, 58, 52, 255]);
@@ -4070,6 +4171,45 @@ fn prewarm_particles(
     }
 }
 
+fn reveal_minimap(explored: &mut HashSet<(i32, i32)>, pos: [f32; 3], radius: f32) {
+    let cx = (pos[0] / 5.0).floor() as i32;
+    let cy = (pos[1] / 5.0).floor() as i32;
+    let r = (radius / 5.0).ceil() as i32;
+    let r2 = r * r;
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if dx * dx + dy * dy <= r2 {
+                explored.insert((cx + dx, cy + dy));
+            }
+        }
+    }
+}
+
+fn drain_combat_vfx(ps: &mut ParticleSystem, world: &mut CombatWorld) {
+    for hb in world.hit_bursts.drain(..) {
+        ps.emit_hit_burst(hb.pos, hb.color, hb.is_crit);
+    }
+    for db in world.death_bursts.drain(..) {
+        ps.emit_death_burst(db.pos, db.is_skeleton, db.is_boss);
+    }
+    for pr in &world.projectiles {
+        ps.emit_trail(
+            [pr.pos[0], pr.pos[1], pr.pos[2] + 3.0],
+            0.85,
+            0.22,
+            pr.color,
+        );
+    }
+    for hz in world.hazards.iter().take(4) {
+        ps.emit_trail(
+            [hz.pos[0], hz.pos[1], hz.pos[2] + 1.2],
+            hz.radius * 0.16,
+            0.40,
+            hz.color,
+        );
+    }
+}
+
 fn emit_combat_particles(
     ps: &mut ParticleSystem,
     world: &CombatWorld,
@@ -4080,6 +4220,10 @@ fn emit_combat_particles(
 ) {
     if let Some(w) = weathers.iter().find(|w| w.area_id == world.area_id) {
         ps.emit_weather(world.hero.pos, w.rain_rate, w.mote_rate, w.mote_color, dt);
+    } else if world.area_id == "old_ruins" {
+        ps.emit_weather(world.hero.pos, 0.0, 26.0, [0.95, 0.62, 0.28], dt);
+    } else if world.area_id.starts_with("cath") || world.area_id == "crypt" {
+        ps.emit_weather(world.hero.pos, 0.0, 22.0, [0.58, 0.72, 0.96], dt);
     }
     let hpos = world.hero.pos;
     let ac = world.hero.class.accent_rgba();
@@ -4099,34 +4243,17 @@ fn emit_combat_particles(
     for ev in sfx {
         match ev {
             SoundEvent::Cleave | SoundEvent::SkillCast => {
-                let fx = world.hero.yaw.cos();
-                let fy = world.hero.yaw.sin();
-                ps.emit_burst(
-                    [hpos[0] + fx * 5.0, hpos[1] + fy * 5.0, hpos[2] + 4.0],
-                    10,
-                    14.0,
-                    0.95,
-                    0.36,
-                    ac,
-                    10.0,
-                );
+                ps.emit_slash_arc(hpos, world.hero.yaw, 2.0, 9.2, ac);
             }
-            SoundEvent::MonsterDeath { is_skeleton } => {
-                let col = if *is_skeleton {
-                    [0.86, 0.84, 0.72, 0.88]
-                } else {
-                    [0.88, 0.16, 0.16, 0.90]
-                };
-                ps.emit_burst(
-                    [hpos[0], hpos[1], hpos[2] + 4.0],
-                    14,
-                    16.0,
-                    0.9,
-                    0.45,
-                    col,
-                    14.0,
-                );
+            SoundEvent::Charge => {
+                ps.emit_shockwave(hpos, 1.8, 28.0, 0.28, ac);
             }
+            SoundEvent::BossRoar => {
+                if let Some(b) = world.monsters.iter().find(|m| m.is_boss) {
+                    ps.emit_shockwave(b.pos, 3.0, 46.0, 0.48, [0.42, 0.88, 1.0, 0.88]);
+                }
+            }
+            SoundEvent::MonsterDeath { .. } => {}
             SoundEvent::LevelUp | SoundEvent::QuestComplete => {
                 ps.emit_burst(
                     [hpos[0], hpos[1], hpos[2] + 3.0],

@@ -28,7 +28,7 @@ use crate::archive::{
 use crate::audio::{collect_core_audio, write_audio_pack, AudioPack};
 use crate::catalog::{
     collect_game_catalog, portal_kind, snap_to_area_walkable, CatalogPack, PackedDrlgPoolTile,
-    PackedPortal, PackedWorldNode,
+    PackedPortal, PackedShake, PackedWorldNode,
 };
 use crate::floor::bake_five_layer_floor;
 use crate::gzla::{write_split_gzla_stages, GzlaShardReport};
@@ -410,6 +410,23 @@ pub fn build_pack<P: AsRef<Path>>(
     cat_summary.catalog.set_drlg_pools(&drlg_pool_tiles);
     cat_summary.catalog.set_world_nodes(&world_nodes);
     cat_summary.catalog.set_portals(&portals);
+    let mut shakes = Vec::new();
+    for e in arc.all_in_group(SnoGroup::Shakes as i32) {
+        if let Ok(raw) = arc.read_sno(e.sno_id) {
+            if let Ok(sh) = opend3_formats::world_data::ShakeRecord::parse(&raw) {
+                if sh.duration > 0.01 && sh.amplitude > 0.001 && shakes.len() < 64 {
+                    shakes.push(PackedShake {
+                        id: e.name.clone(),
+                        sno_id: sh.sno_id,
+                        duration: sh.duration.clamp(0.05, 2.0),
+                        amplitude: sh.amplitude.clamp(0.05, 5.0),
+                        frequency: sh.frequency.clamp(5.0, 120.0),
+                    });
+                }
+            }
+        }
+    }
+    cat_summary.catalog.set_shakes(&shakes);
     eprintln!(
         "Pack: catalog built ({} items, {} weapon models, {} heroes, {} powers, {} affixes, {} bosses, {} lore, {} town NPCs) in {:.2}s",
         cat_summary.item_count,
