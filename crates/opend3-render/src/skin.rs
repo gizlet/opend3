@@ -103,6 +103,15 @@ impl SkinTemplate {
         })
     }
 
+    pub fn collect_textures(&self, out: &mut std::collections::HashSet<TextureId>) {
+        for sm in &self.submeshes {
+            out.insert(sm.diffuse);
+            if let Some(lm) = sm.lightmap {
+                out.insert(lm);
+            }
+        }
+    }
+
     pub fn destroy(self, gpu: &mut GfxDevice) {
         for sm in self.submeshes {
             gpu.destroy_buffer(sm.ibo);

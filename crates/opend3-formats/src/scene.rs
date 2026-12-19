@@ -174,10 +174,71 @@ impl Scene {
         }
         best
     }
+
+    /// Count walkable `NavGridSquare` cells along the 4 outer border strips `[N, E, S, W]`
+    /// (matching `South -> +X`, `East -> +Y`).
+    pub fn compute_nav_edge_counts(&self) -> [u16; 4] {
+        let mut out = [0u16; 4];
+        if self.squares_x < 2 || self.squares_y < 2 {
+            return out;
+        }
+        let sx = self.squares_x;
+        let sy = self.squares_y;
+        let band = 2usize.min(sx / 2).min(sy / 2);
+        // N: x in 0..band
+        for gy in 0..sy {
+            if (0..band).any(|gx| {
+                self.nav_squares
+                    .get(gy * sx + gx)
+                    .is_some_and(|s| s.is_walkable())
+            }) {
+                out[0] = out[0].saturating_add(1);
+            }
+            if ((sx - band)..sx).any(|gx| {
+                self.nav_squares
+                    .get(gy * sx + gx)
+                    .is_some_and(|s| s.is_walkable())
+            }) {
+                out[2] = out[2].saturating_add(1);
+            }
+        }
+        // E: y in (sy-band)..sy, W: y in 0..band
+        for gx in 0..sx {
+            if ((sy - band)..sy).any(|gy| {
+                self.nav_squares
+                    .get(gy * sx + gx)
+                    .is_some_and(|s| s.is_walkable())
+            }) {
+                out[1] = out[1].saturating_add(1);
+            }
+            if (0..band).any(|gy| {
+                self.nav_squares
+                    .get(gy * sx + gx)
+                    .is_some_and(|s| s.is_walkable())
+            }) {
+                out[3] = out[3].saturating_add(1);
+            }
+        }
+        out
+    }
+
+    /// Compute a cardinal exit bitmask (`EXIT_N | EXIT_E | EXIT_S | EXIT_W`) from actual
+    /// border `NavGridSquare` walkability counts (`>= min_cells` walkable border squares).
+    pub fn compute_nav_edge_mask(&self, min_cells: u16) -> u8 {
+        let counts = self.compute_nav_edge_counts();
+        let mut mask = 0u8;
+        for (i, &c) in counts.iter().enumerate() {
+            if c >= min_cells {
+                mask |= 1u8 << i;
+            }
+        }
+        mask
+    }
 }
 
-/// Parse trailing `_E{east}_S{south}` grid coordinates from a D3 exterior scene name.
-/// In D3 world coordinates, South (`S`) maps to `+X` and East (`E`) maps to `+Y`.
+/// Parse trailing `_[EW]{east}_[SN]{south}` grid coordinates from a D3 exterior scene name.
+/// In D3 world coordinates, South (`S`) maps to `+X` (North `N` to `1 - n` / `-X`) and
+/// East (`E`) maps to `+Y` (West `W` to `1 - w` / `-Y`).
 pub fn parse_grid_coords(name: &str) -> Option<(i32, i32)> {
     let parts: Vec<&str> = name.split('_').collect();
     if parts.len() < 2 {
@@ -185,14 +246,28 @@ pub fn parse_grid_coords(name: &str) -> Option<(i32, i32)> {
     }
     let e_part = parts[parts.len() - 2];
     let s_part = parts[parts.len() - 1];
-    let e_rest = e_part
+    let east = if let Some(r) = e_part
         .strip_prefix('E')
-        .or_else(|| e_part.strip_prefix('e'))?;
-    let s_rest = s_part
+        .or_else(|| e_part.strip_prefix('e'))
+    {
+        r.parse::<i32>().ok()?
+    } else {
+        let r = e_part
+            .strip_prefix('W')
+            .or_else(|| e_part.strip_prefix('w'))?;
+        1 - r.parse::<i32>().ok()?
+    };
+    let south = if let Some(r) = s_part
         .strip_prefix('S')
-        .or_else(|| s_part.strip_prefix('s'))?;
-    let east: i32 = e_rest.parse().ok()?;
-    let south: i32 = s_rest.parse().ok()?;
+        .or_else(|| s_part.strip_prefix('s'))
+    {
+        r.parse::<i32>().ok()?
+    } else {
+        let r = s_part
+            .strip_prefix('N')
+            .or_else(|| s_part.strip_prefix('n'))?;
+        1 - r.parse::<i32>().ok()?
+    };
     Some((east, south))
 }
 
@@ -204,6 +279,14 @@ mod tests {
     fn parses_exterior_grid_coords() {
         assert_eq!(parse_grid_coords("trOut_Tristram_E10_S15"), Some((10, 15)));
         assert_eq!(parse_grid_coords("trOut_Tristram_E08_S14"), Some((8, 14)));
+        assert_eq!(
+            parse_grid_coords("trOut_Old_Tristram_E01_N01"),
+            Some((1, 0))
+        );
+        assert_eq!(
+            parse_grid_coords("trOut_Old_Tristram_E01_N02"),
+            Some((1, -1))
+        );
         assert_eq!(parse_grid_coords("trOut_Tristram_E10_S15_mb313"), None);
         assert_eq!(parse_grid_coords("trOut_Tristram_CainsHouse"), None);
     }

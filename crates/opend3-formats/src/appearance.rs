@@ -449,7 +449,13 @@ impl Appearance {
             || l.contains("naked_geoshape")
             || l.contains("fx_emitter")
             || l.contains("glow_emitter")
+            || l.contains("occlud")
+            || l.contains("nodraw")
+            || l.contains("blocker")
+            || l.contains("fogplane")
             || ml.contains("invis")
+            || ml.contains("nodraw")
+            || ml.contains("collision")
         {
             return false;
         }

@@ -1,7 +1,7 @@
 //! Diablo-style modal overlays (Inventory & Stats, Blacksmith, Merchant) and
 //! world-projected ground drop labels, Town NPC badges, and toast notifications.
 
-use opend3_pack::{npc_role, PackedGizmo, PackedTownNpc};
+use opend3_pack::{npc_role, PackedGizmo, PackedPortal, PackedTownNpc, PackedWorldNode};
 use opend3_render::hud::HudRenderer;
 use opend3_render::math::{project_to_screen, Mat4};
 use opend3_sim::combat::{CombatWorld, SoundEvent};
@@ -52,7 +52,8 @@ pub struct UiState {
     pub has_save: bool,
     pub confirm_new_game: bool,
     pub pending_class_switch: Option<HeroClass>,
-    pub pending_area_teleport: Option<&'static str>,
+    pub pending_area_teleport: Option<String>,
+    pub world_nodes: Vec<PackedWorldNode>,
     rng: u64,
 }
 
@@ -69,6 +70,7 @@ impl UiState {
             confirm_new_game: false,
             pending_class_switch: None,
             pending_area_teleport: None,
+            world_nodes: Vec::new(),
             rng: 0x517C_C1B7_2722_0A95,
         }
     }
@@ -105,6 +107,7 @@ impl UiState {
         }
         let cols: i32 = match (self.panel, self.tab) {
             (UiPanel::Inventory, 0) | (UiPanel::Blacksmith, 0) | (UiPanel::Merchant, 1) => 4,
+            (UiPanel::WorldMap, _) if self.world_nodes.len() > 4 => 2,
             _ => 1,
         };
         let next = (self.cursor as i32 + dx + dy * cols).clamp(0, (len as i32) - 1);
@@ -200,11 +203,17 @@ impl UiState {
                 world.sound_events.push(SoundEvent::QuestUpdate);
             }
             (UiPanel::WorldMap, _) => {
-                const AREAS: [&str; 4] = ["tristram", "cathedral", "cain", "inn"];
-                if let Some(&id) = AREAS.get(self.cursor) {
-                    self.pending_area_teleport = Some(id);
+                if let Some(node) = self.world_nodes.get(self.cursor) {
+                    self.pending_area_teleport = Some(node.id.clone());
                     self.panel = UiPanel::None;
                     world.sound_events.push(SoundEvent::QuestUpdate);
+                } else {
+                    const AREAS: [&str; 4] = ["tristram", "cathedral", "cain", "inn"];
+                    if let Some(&id) = AREAS.get(self.cursor) {
+                        self.pending_area_teleport = Some(id.to_string());
+                        self.panel = UiPanel::None;
+                        world.sound_events.push(SoundEvent::QuestUpdate);
+                    }
                 }
             }
             _ => {}
@@ -253,7 +262,7 @@ impl UiState {
             (UiPanel::Quests, 0) => 6,
             (UiPanel::Quests, 1) => 5,
             (UiPanel::Title, _) => HeroClass::ALL.len(),
-            (UiPanel::WorldMap, _) => 4,
+            (UiPanel::WorldMap, _) => self.world_nodes.len().max(4),
             _ => 0,
         }
     }
@@ -266,6 +275,7 @@ pub fn draw_world_overlays(
     qlog: &QuestLog,
     town_npcs: &[PackedTownNpc],
     gizmos: &[PackedGizmo],
+    portals: &[PackedPortal],
     vp: &Mat4,
     sw: f32,
     sh: f32,
@@ -356,6 +366,40 @@ pub fn draw_world_overlays(
                     [118, 212, 255, 255]
                 };
                 hud.rect(bx, by, tw + 10.0, th + 6.0, [14, 12, 10, 215]);
+                hud.rect_outline(bx, by, tw + 10.0, th + 6.0, 1.2, col);
+                hud.text(bx + 5.0, by + 3.0, sc, &label, col);
+            }
+        }
+
+        // Interactive area portals / doors / stairs
+        for pt in portals {
+            let d2 = (pt.pos[0] - hpos[0]).powi(2) + (pt.pos[1] - hpos[1]).powi(2);
+            if d2 > 95.0 * 95.0 {
+                continue;
+            }
+            if let Some([sx, sy]) = project_to_screen(
+                vp,
+                [pt.pos[0], pt.pos[1], pt.pos[2] + 9.0],
+                sw as u32,
+                sh as u32,
+            ) {
+                let near = d2 <= 17.5 * 17.5;
+                let label = if near {
+                    format!("[G/A] {}", pt.label)
+                } else {
+                    pt.label.clone()
+                };
+                let sc = scale * 0.70;
+                let tw = hud.measure_text(&label, sc);
+                let th = hud.text_height(sc);
+                let bx = sx - tw * 0.5 - 5.0;
+                let by = sy - th - 4.0;
+                let col = if near {
+                    [138, 240, 255, 255]
+                } else {
+                    [102, 186, 232, 225]
+                };
+                hud.rect(bx, by, tw + 10.0, th + 6.0, [10, 16, 22, 215]);
                 hud.rect_outline(bx, by, tw + 10.0, th + 6.0, 1.2, col);
                 hud.text(bx + 5.0, by + 3.0, sc, &label, col);
             }
@@ -1502,144 +1546,163 @@ fn draw_world_map(
         mx + mw * 0.64,
         my + 8.0 * scale,
         sc * 0.88,
-        "后续扩展（M6+ 规划）",
+        "后续扩展（M10 规划）",
         [132, 128, 122, 210],
     );
     hud.rect(mx + mw * 0.60, my + 12.0, 1.0, mh - 24.0, [74, 62, 44, 160]);
 
-    let nodes: [(&str, &str, &str, f32, f32, bool); 7] = [
-        (
-            "tristram",
-            "新崔斯特姆",
-            "城镇 · 铁匠/商人/莉娅",
-            0.30,
-            0.42,
-            true,
-        ),
-        (
-            "cathedral",
-            "李奥瑞克的密道",
-            "地城 · 祭坛/亡灵/骷髅王",
-            0.30,
-            0.20,
-            true,
-        ),
-        (
-            "cain",
-            "凯恩的房子",
-            "安全区 · 迪卡德·凯恩",
-            0.155,
-            0.68,
-            true,
-        ),
-        ("inn", "屠牛旅馆", "安全区 · 休整", 0.445, 0.68, true),
-        (
-            "act2",
-            "第二幕 · 卡尔蒂姆",
-            "未解锁 (M6)",
-            0.80,
-            0.26,
-            false,
-        ),
-        (
-            "act3",
-            "第三幕 · 戍卫要塞",
-            "未解锁 (M6)",
-            0.80,
-            0.48,
-            false,
-        ),
-        ("rift", "奈非天秘境", "未解锁 (M6)", 0.80, 0.70, false),
-    ];
+    let q_hint = qlog.current_step().map_or("", |s| s.hint_area);
+    let has_dynamic = !ui.world_nodes.is_empty();
+    let cols = if has_dynamic { 2usize } else { 1usize };
+    let left_pad = 12.0 * scale;
+    let gap_x = 12.0 * scale;
+    let gap_y = 10.0 * scale;
+    let left_w = mw * 0.60 - left_pad * 2.0;
+    let top_y = my + 34.0 * scale;
 
-    // Subtle connecting lines from New Tristram hub
-    let hub_x = mx + mw * nodes[0].3;
-    let hub_y = my + mh * nodes[0].4;
-    for n in &nodes[1..4] {
-        let nx = mx + mw * n.3;
-        let ny = my + mh * n.4;
-        for step in 1..12 {
-            let t = step as f32 / 12.0;
+    if has_dynamic {
+        let rows = ui.world_nodes.len().div_ceil(cols).max(1);
+        let bw = (left_w - gap_x * (cols as f32 - 1.0)) / cols as f32;
+        let bh = ((mh - 46.0 * scale - gap_y * (rows as f32 - 1.0)) / rows as f32)
+            .clamp(34.0 * scale, 52.0 * scale);
+        for (i, node) in ui.world_nodes.iter().enumerate() {
+            let r = i / cols;
+            let c = i % cols;
+            let bx = mx + left_pad + c as f32 * (bw + gap_x);
+            let by = top_y + r as f32 * (bh + gap_y);
+            let sel = i == ui.cursor;
+            let is_cur = world.area_id == node.id;
+            let has_q = q_hint.contains(node.title.trim_start_matches("新"));
+            let bg = if sel {
+                [68, 46, 22, 245]
+            } else if is_cur {
+                [28, 48, 62, 235]
+            } else if node.is_drlg {
+                [34, 24, 38, 230]
+            } else {
+                [28, 24, 20, 230]
+            };
+            let rim = if sel {
+                [255, 232, 132, 255]
+            } else if has_q {
+                [248, 202, 72, 235]
+            } else if is_cur {
+                [92, 198, 248, 235]
+            } else if node.is_drlg {
+                [168, 122, 212, 215]
+            } else {
+                [148, 118, 72, 210]
+            };
+            hud.rect(bx, by, bw, bh, bg);
+            hud.rect_outline(bx, by, bw, bh, if sel { 2.0 } else { 1.1 }, rim);
+            let prefix = if is_cur {
+                "◎ "
+            } else if has_q {
+                "◆ "
+            } else if node.is_drlg {
+                "★ "
+            } else {
+                ""
+            };
+            hud.text(
+                bx + 7.0 * scale,
+                by + 5.0 * scale,
+                sc * 0.84,
+                &format!("{prefix}{}", truncate_chars(&node.title, 10)),
+                [248, 236, 202, 255],
+            );
+            hud.text(
+                bx + 7.0 * scale,
+                by + 21.0 * scale,
+                sc * 0.64,
+                &truncate_chars(&node.subtitle, 14),
+                [184, 178, 164, 235],
+            );
+        }
+    } else {
+        let fallback: [(&str, &str, &str); 4] = [
+            ("tristram", "新崔斯特姆", "城镇 · 铁匠/商人/莉娅"),
+            ("cathedral", "李奥瑞克的密道", "地城 · 祭坛/亡灵/骷髅王"),
+            ("cain", "凯恩的房子", "安全区 · 迪卡德·凯恩"),
+            ("inn", "屠牛旅馆", "安全区 · 休整"),
+        ];
+        for (i, &(id, name, desc)) in fallback.iter().enumerate() {
+            let bx = mx + left_pad + (i % 2) as f32 * (left_w * 0.5 + 6.0);
+            let by = top_y + (i / 2) as f32 * 52.0 * scale;
+            let bw = left_w * 0.5 - 6.0;
+            let bh = 40.0 * scale;
+            let sel = i == ui.cursor;
+            let is_cur = world.area_id == id;
             hud.rect(
-                hub_x + (nx - hub_x) * t - 1.5,
-                hub_y + (ny - hub_y) * t - 1.5,
-                3.0,
-                3.0,
-                [168, 138, 82, 160],
+                bx,
+                by,
+                bw,
+                bh,
+                if sel {
+                    [68, 46, 22, 245]
+                } else {
+                    [28, 24, 20, 230]
+                },
+            );
+            hud.rect_outline(
+                bx,
+                by,
+                bw,
+                bh,
+                if sel { 2.0 } else { 1.1 },
+                if sel {
+                    [255, 232, 132, 255]
+                } else {
+                    [148, 118, 72, 210]
+                },
+            );
+            hud.text(
+                bx + 7.0 * scale,
+                by + 5.0 * scale,
+                sc * 0.84,
+                &format!("{}{name}", if is_cur { "◎ " } else { "" }),
+                [248, 236, 202, 255],
+            );
+            hud.text(
+                bx + 7.0 * scale,
+                by + 21.0 * scale,
+                sc * 0.64,
+                desc,
+                [184, 178, 164, 235],
             );
         }
     }
 
-    let q_hint = qlog.current_step().map_or("", |s| s.hint_area);
-    for (i, &(id, name, desc, fx, fy, unlocked)) in nodes.iter().enumerate() {
-        let cx = mx + mw * fx;
-        let cy = my + mh * fy;
-        let bw = if unlocked {
-            (mw * 0.26).min(140.0 * scale)
-        } else {
-            (mw * 0.34).min(144.0 * scale)
-        };
-        let bh = 38.0 * scale;
-        let bx = cx - bw * 0.5;
-        let by = cy - bh * 0.5;
-        let sel = unlocked && i == ui.cursor;
-        let is_cur = world.area_id == id;
-        let has_q = unlocked && q_hint.contains(name.trim_start_matches("新"));
-        let bg = if !unlocked {
-            [18, 18, 20, 170]
-        } else if sel {
-            [68, 46, 22, 245]
-        } else if is_cur {
-            [28, 48, 62, 235]
-        } else {
-            [28, 24, 20, 230]
-        };
-        let rim = if !unlocked {
-            [68, 66, 64, 150]
-        } else if sel {
-            [255, 232, 132, 255]
-        } else if has_q {
-            [248, 202, 72, 235]
-        } else if is_cur {
-            [92, 198, 248, 235]
-        } else {
-            [148, 118, 72, 210]
-        };
-        hud.rect(bx, by, bw, bh, bg);
-        hud.rect_outline(bx, by, bw, bh, if sel { 2.0 } else { 1.1 }, rim);
-        let prefix = if is_cur {
-            "◎ "
-        } else if has_q {
-            "◆ "
-        } else {
-            ""
-        };
-        let fg = if !unlocked {
-            [124, 122, 118, 200]
-        } else {
-            [248, 236, 202, 255]
-        };
+    let stubs = [
+        ("第二幕 · 卡尔蒂姆", "未解锁 (M10)", 0.24),
+        ("第三幕 · 戍卫要塞", "未解锁 (M10)", 0.42),
+        ("第四幕 · 至高天", "未解锁 (M10)", 0.60),
+        ("奈非天秘境", "未解锁 (M10)", 0.78),
+    ];
+    let sbw = (mw * 0.34).min(148.0 * scale);
+    let sbh = 36.0 * scale;
+    for &(name, desc, fy) in &stubs {
+        let bx = mx + mw * 0.80 - sbw * 0.5;
+        let by = my + mh * fy - sbh * 0.5;
+        hud.rect(bx, by, sbw, sbh, [18, 18, 20, 170]);
+        hud.rect_outline(bx, by, sbw, sbh, 1.0, [68, 66, 64, 150]);
         hud.text(
             bx + 7.0 * scale,
             by + 5.0 * scale,
-            sc * 0.86,
-            &format!("{prefix}{name}"),
-            fg,
+            sc * 0.82,
+            name,
+            [124, 122, 118, 200],
         );
         hud.text(
             bx + 7.0 * scale,
-            by + 21.0 * scale,
-            sc * 0.66,
+            by + 20.0 * scale,
+            sc * 0.64,
             desc,
-            if unlocked {
-                [184, 178, 164, 235]
-            } else {
-                [108, 106, 102, 190]
-            },
+            [108, 106, 102, 190],
         );
     }
 
-    let foot = "方向:选小站  A/Enter:传送  R1:切面板  Start:存档  B/M:关闭";
+    let foot = "方向:选小站 A:传送 Y:刷新种子 R1:切面板 Start:存档 B:关";
     let fw = hud.measure_text(foot, sc * 0.84);
     hud.text(
         px + (pw - fw) * 0.5,

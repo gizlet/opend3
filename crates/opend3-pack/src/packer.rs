@@ -26,14 +26,18 @@ use crate::archive::{
     PACK_FORMAT_VERSION, PACK_MANIFEST_FILE, PACK_TEXTURES_FILE, PACK_WORLD_FILE,
 };
 use crate::audio::{collect_core_audio, write_audio_pack, AudioPack};
-use crate::catalog::{collect_game_catalog, CatalogPack};
+use crate::catalog::{
+    collect_game_catalog, portal_kind, snap_to_area_walkable, CatalogPack, PackedDrlgPoolTile,
+    PackedPortal, PackedWorldNode,
+};
 use crate::floor::bake_five_layer_floor;
+use crate::gzla::{write_split_gzla_stages, GzlaShardReport};
 use crate::manifest::{find_pack_dir, PackManifest};
 use crate::mesh::{optimize_appearance, MeshOptParams, MeshOptStats, TextureQueue, TextureSource};
 use crate::preset::{
-    collect_scene_props, load_area_preset, resolve_actor_combat_anims, resolve_area_title,
-    resolve_hero_anims, resolve_hero_appearance_sno, resolve_monster_names, ALL_SUBSET_AREAS,
-    HERO_WEAPON_APP_SNO, MONSTER_DEFS,
+    collect_scene_props, discover_drlg_pool, load_area_preset, resolve_actor_combat_anims,
+    resolve_area_title, resolve_hero_anims, resolve_hero_appearance_sno, resolve_monster_names,
+    ALL_SUBSET_AREAS, HERO_WEAPON_APP_SNO, MONSTER_DEFS,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +108,8 @@ pub struct PackOptions {
     pub locale: Option<String>,
     /// Optional cap on extra scenes in `PackMode::Full` (for quick verification).
     pub limit_scenes: Option<usize>,
+    /// Also emit Gizlet `.gzla` Schema 1 split-asset staging directories (`<out>/gzla/`).
+    pub split_gzla: bool,
 }
 
 impl PackOptions {
@@ -113,8 +119,8 @@ impl PackOptions {
                 mode: PackMode::Subset,
                 profile,
                 max_tex_dim: 256,
-                lightmap_max_dim: 512,
-                floor_bake_size: 1024,
+                lightmap_max_dim: 256,
+                floor_bake_size: 512,
                 chunk_size: 120.0,
                 scene_qem_ratio: 0.55,
                 scene_qem_err: 0.45,
@@ -122,6 +128,7 @@ impl PackOptions {
                 prop_qem_err: 0.18,
                 locale: None,
                 limit_scenes: None,
+                split_gzla: false,
             },
             PackProfile::H700 => Self {
                 mode: PackMode::Subset,
@@ -136,6 +143,7 @@ impl PackOptions {
                 prop_qem_err: 0.12,
                 locale: None,
                 limit_scenes: None,
+                split_gzla: false,
             },
             PackProfile::Desktop => Self {
                 mode: PackMode::Subset,
@@ -150,6 +158,7 @@ impl PackOptions {
                 prop_qem_err: 0.08,
                 locale: None,
                 limit_scenes: None,
+                split_gzla: false,
             },
         }
     }
@@ -166,6 +175,7 @@ pub struct PackReport {
     pub manifest: PackManifest,
     pub elapsed_secs: f32,
     pub skipped_textures: usize,
+    pub gzla_shards: Vec<GzlaShardReport>,
 }
 
 /// Opened runtime pack directory containing `pack.json`, `textures.od3tex`, `world.od3pak`,
@@ -197,10 +207,16 @@ impl PackRuntime {
             CatalogPack::default()
         };
         let aud_path = pack_dir.join(PACK_AUDIO_FILE);
+        let aud_split = pack_dir.join("audio").join(PACK_AUDIO_FILE);
         let audio = if aud_path.is_file() {
             Some(
                 AudioPack::open(&aud_path)
                     .map_err(|e| format!("failed to open {PACK_AUDIO_FILE}: {e}"))?,
+            )
+        } else if aud_split.is_file() {
+            Some(
+                AudioPack::open(&aud_split)
+                    .map_err(|e| format!("failed to open audio/{PACK_AUDIO_FILE}: {e}"))?,
             )
         } else {
             None
@@ -291,6 +307,78 @@ pub fn build_pack<P: AsRef<Path>>(
         });
     }
 
+    // Discover & pack data-driven DRLG dungeon tile pools directly from CASC `Scene` records.
+    let mut drlg_pool_tiles: Vec<PackedDrlgPoolTile> = Vec::new();
+    for &(pool_id, prefix, max_tiles) in &[
+        ("cath", "trdun_cath_", 10usize),
+        ("crypt", "trdun_crypt_", 8usize),
+    ] {
+        let discovered = discover_drlg_pool(&arc, prefix, max_tiles);
+        for dt in discovered {
+            let Ok(raw) = arc.read_sno(dt.scene_sno) else {
+                continue;
+            };
+            let Ok(sc) = Scene::parse(&raw) else {
+                continue;
+            };
+            if sc.appearance_sno > 0 {
+                needed_apps.insert(sc.appearance_sno, (true, false));
+            }
+            let area_key = format!("__drlg_{pool_id}_{}", dt.scene_sno);
+            let tile = PackedTile {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                app_sno: sc.appearance_sno,
+                squares_x: sc.squares_x.min(u16::MAX as usize) as u16,
+                squares_y: sc.squares_y.min(u16::MAX as usize) as u16,
+                squares: sc.nav_squares.clone(),
+            };
+            let placements = collect_scene_props(&arc, &[(sc, 0.0, 0.0)]);
+            let mut props = Vec::with_capacity(placements.len().min(48));
+            for p in placements.into_iter().take(48) {
+                needed_apps.entry(p.app_sno).or_insert((false, false));
+                if p.idle_anim_sno > 0 {
+                    needed_clips.insert((p.app_sno, p.idle_anim_sno));
+                }
+                props.push(PackedProp {
+                    app_sno: p.app_sno,
+                    quat_xyzw: p.quat_xyzw,
+                    pos: p.pos,
+                    scale: p.scale,
+                    has_shadow: p.has_shadow,
+                    idle_anim_sno: p.idle_anim_sno,
+                });
+            }
+            areas.push(PackedArea {
+                id: area_key.clone(),
+                title: area_key.clone(),
+                clear_rgba: [0.03, 0.035, 0.055, 1.0],
+                spawn_hint: None,
+                default_yaw: 45.0,
+                default_pitch: 48.0,
+                default_dist: 68.0,
+                tiles: vec![tile],
+                props,
+            });
+            drlg_pool_tiles.push(PackedDrlgPoolTile {
+                pool_id: pool_id.to_string(),
+                area_key,
+                scene_sno: dt.scene_sno,
+                exit_mask: dt.exit_mask,
+                role: dt.role as u8,
+            });
+        }
+    }
+    let cath_count = drlg_pool_tiles
+        .iter()
+        .filter(|t| t.pool_id == "cath")
+        .count();
+    let crypt_count = drlg_pool_tiles
+        .iter()
+        .filter(|t| t.pool_id == "crypt")
+        .count();
+    eprintln!("Pack: discovered DRLG pools (cath={cath_count}, crypt={crypt_count})");
+
     let mut aset_cache = HashMap::new();
     let hero_app_sno = resolve_hero_appearance_sno(&arc);
     needed_apps.entry(hero_app_sno).or_insert((false, false));
@@ -310,7 +398,7 @@ pub fn build_pack<P: AsRef<Path>>(
     }
 
     let t_cat = Instant::now();
-    let cat_summary = collect_game_catalog(
+    let mut cat_summary = collect_game_catalog(
         &arc,
         hero_weapon_app_sno,
         &areas,
@@ -318,6 +406,10 @@ pub fn build_pack<P: AsRef<Path>>(
         &mut needed_clips,
         &mut aset_cache,
     );
+    let (world_nodes, portals) = build_act1_world_graph(&areas, cath_count > 0, crypt_count > 0);
+    cat_summary.catalog.set_drlg_pools(&drlg_pool_tiles);
+    cat_summary.catalog.set_world_nodes(&world_nodes);
+    cat_summary.catalog.set_portals(&portals);
     eprintln!(
         "Pack: catalog built ({} items, {} weapon models, {} heroes, {} powers, {} affixes, {} bosses, {} lore, {} town NPCs) in {:.2}s",
         cat_summary.item_count,
@@ -712,10 +804,240 @@ pub fn build_pack<P: AsRef<Path>>(
         textures_bytes + world_bytes + catalog_bytes + audio_bytes + manifest_len;
     manifest.write_to_file(&manifest_path)?;
 
+    let gzla_shards = if opts.split_gzla {
+        write_split_gzla_stages(&pack_dir, out_dir.as_ref())?
+    } else {
+        Vec::new()
+    };
+
     let elapsed_secs = t0.elapsed().as_secs_f32();
     Ok(PackReport {
         manifest,
         elapsed_secs,
         skipped_textures,
+        gzla_shards,
     })
+}
+
+fn build_act1_world_graph(
+    areas: &[PackedArea],
+    has_cath: bool,
+    has_crypt: bool,
+) -> (Vec<PackedWorldNode>, Vec<PackedPortal>) {
+    let find_area = |id: &str| areas.iter().find(|a| a.id == id);
+    let title_of = |id: &str, fb: &str| {
+        find_area(id)
+            .map(|a| a.title.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fb.to_string())
+    };
+    let svec = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+    let mut nodes = vec![
+        PackedWorldNode {
+            id: "tristram".into(),
+            title: title_of("tristram", "新崔斯特姆"),
+            subtitle: "城镇 · 铁匠/商人/莉娅".into(),
+            act: 1,
+            is_town: true,
+            is_drlg: false,
+            pool_id: String::new(),
+            rooms: 0,
+            seed: 0,
+            map_x: 0.30,
+            map_y: 0.50,
+            links: svec(&["cain", "inn", "old_ruins"]),
+        },
+        PackedWorldNode {
+            id: "cain".into(),
+            title: title_of("cain", "凯恩的房子"),
+            subtitle: "安全区 · 迪卡德·凯恩".into(),
+            act: 1,
+            is_town: true,
+            is_drlg: false,
+            pool_id: String::new(),
+            rooms: 0,
+            seed: 0,
+            map_x: 0.16,
+            map_y: 0.72,
+            links: svec(&["tristram"]),
+        },
+        PackedWorldNode {
+            id: "inn".into(),
+            title: title_of("inn", "屠牛旅馆"),
+            subtitle: "安全区 · 休整".into(),
+            act: 1,
+            is_town: true,
+            is_drlg: false,
+            pool_id: String::new(),
+            rooms: 0,
+            seed: 0,
+            map_x: 0.44,
+            map_y: 0.72,
+            links: svec(&["tristram"]),
+        },
+        PackedWorldNode {
+            id: "old_ruins".into(),
+            title: title_of("old_ruins", "旧废墟"),
+            subtitle: "野外 · 通往大教堂".into(),
+            act: 1,
+            is_town: false,
+            is_drlg: false,
+            pool_id: String::new(),
+            rooms: 0,
+            seed: 0,
+            map_x: 0.30,
+            map_y: 0.30,
+            links: svec(&["tristram", "cathedral", "crypt"]),
+        },
+        PackedWorldNode {
+            id: "cathedral".into(),
+            title: title_of("cathedral", "李奥瑞克的密道"),
+            subtitle: "地城 · 祭坛/骷髅王".into(),
+            act: 1,
+            is_town: false,
+            is_drlg: false,
+            pool_id: String::new(),
+            rooms: 0,
+            seed: 0,
+            map_x: 0.16,
+            map_y: 0.14,
+            links: svec(&["old_ruins", "cath_l1"]),
+        },
+    ];
+    if has_cath {
+        nodes.push(PackedWorldNode {
+            id: "cath_l1".into(),
+            title: "大教堂一层".into(),
+            subtitle: "随机地城 · 4 厅".into(),
+            act: 1,
+            is_town: false,
+            is_drlg: true,
+            pool_id: "cath".into(),
+            rooms: 4,
+            seed: 101,
+            map_x: 0.16,
+            map_y: 0.88,
+            links: svec(&["cathedral", "cath_l2"]),
+        });
+        nodes.push(PackedWorldNode {
+            id: "cath_l2".into(),
+            title: "大教堂二层".into(),
+            subtitle: "随机地城 · 5 厅".into(),
+            act: 1,
+            is_town: false,
+            is_drlg: true,
+            pool_id: "cath".into(),
+            rooms: 5,
+            seed: 202,
+            map_x: 0.44,
+            map_y: 0.88,
+            links: svec(&["cath_l1", "crypt"]),
+        });
+    }
+    if has_crypt {
+        nodes.push(PackedWorldNode {
+            id: "crypt".into(),
+            title: "亵渎之墓".into(),
+            subtitle: "随机地城 · 4 厅".into(),
+            act: 1,
+            is_town: false,
+            is_drlg: true,
+            pool_id: "crypt".into(),
+            rooms: 4,
+            seed: 303,
+            map_x: 0.44,
+            map_y: 0.14,
+            links: svec(&["old_ruins", "cath_l2"]),
+        });
+    }
+
+    let mut portals = Vec::new();
+    let mut add_p = |from: &str, to: &str, hint: [f32; 2], label: &str, kind: u8| {
+        if let Some(area) = find_area(from) {
+            let pos = snap_to_area_walkable(area, hint);
+            portals.push(PackedPortal {
+                from_area: from.into(),
+                to_area: to.into(),
+                pos,
+                label: label.into(),
+                kind,
+            });
+        }
+    };
+    add_p(
+        "tristram",
+        "cain",
+        [122.0, 56.0],
+        "进入 凯恩的房子",
+        portal_kind::DOOR,
+    );
+    add_p(
+        "tristram",
+        "inn",
+        [198.0, 56.0],
+        "进入 屠牛旅馆",
+        portal_kind::DOOR,
+    );
+    add_p(
+        "tristram",
+        "old_ruins",
+        [160.0, 128.0],
+        "前往 旧废墟",
+        portal_kind::PORTAL,
+    );
+    add_p(
+        "cain",
+        "tristram",
+        [110.0, 112.0],
+        "返回 新崔斯特姆",
+        portal_kind::DOOR,
+    );
+    add_p(
+        "inn",
+        "tristram",
+        [100.0, 82.0],
+        "返回 新崔斯特姆",
+        portal_kind::DOOR,
+    );
+    add_p(
+        "old_ruins",
+        "tristram",
+        [200.0, 180.0],
+        "返回 新崔斯特姆",
+        portal_kind::PORTAL,
+    );
+    add_p(
+        "old_ruins",
+        "cathedral",
+        [260.0, 220.0],
+        "进入 李奥瑞克的密道",
+        portal_kind::STAIRS_DOWN,
+    );
+    if has_crypt {
+        add_p(
+            "old_ruins",
+            "crypt",
+            [220.0, 280.0],
+            "进入 亵渎之墓 (DRLG)",
+            portal_kind::STAIRS_DOWN,
+        );
+    }
+    add_p(
+        "cathedral",
+        "old_ruins",
+        [118.0, 210.0],
+        "返回 旧废墟",
+        portal_kind::STAIRS_UP,
+    );
+    if has_cath {
+        add_p(
+            "cathedral",
+            "cath_l1",
+            [148.0, 265.0],
+            "下至 大教堂一层 (DRLG)",
+            portal_kind::STAIRS_DOWN,
+        );
+    }
+    (nodes, portals)
 }

@@ -5,19 +5,21 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use game_kit_gfx::{GfxDevice, RenderTargetId};
+use game_kit_gfx::{GfxDevice, RenderTargetId, TextureId};
 use game_kit_host::input::{Button, InputHost};
 use game_kit_host::sdl::{SdlEvent, WindowConfig};
 use opend3_formats::appearance::Appearance;
 use opend3_formats::scene::Scene;
+use opend3_formats::world_data::SceneRole;
 use opend3_formats::NAV_CELL_SIZE;
 use opend3_pack::preset::{
     collect_scene_props, load_area_preset, resolve_area_title, resolve_hero_appearance_sno,
 };
 use opend3_pack::{
-    npc_role, PackRuntime, PackedAnimClip, PackedAreaLight, PackedAreaWeather, PackedBossDef,
-    PackedDialogue, PackedGizmo, PackedHeroAnims, PackedItemTemplate, PackedMonsterArchetype,
-    PackedTownNpc, ANIM_IDLE, ANIM_SLOT_COUNT,
+    npc_role, portal_kind, PackRuntime, PackedAnimClip, PackedAreaLight, PackedAreaWeather,
+    PackedBossDef, PackedDialogue, PackedDrlgPoolTile, PackedGizmo, PackedHeroAnims,
+    PackedItemTemplate, PackedMonsterArchetype, PackedPortal, PackedTownNpc, PackedWorldNode,
+    ANIM_IDLE, ANIM_SLOT_COUNT,
 };
 use opend3_render::hud::MINIMAP_SIZE;
 use opend3_render::math::{
@@ -32,6 +34,7 @@ use opend3_sim::combat::{
     AnimState, CombatInput, CombatWorld, HeroSim, MonsterStats, PopupKind, SoundEvent,
     HERO_CLEAVE_RANGE,
 };
+use opend3_sim::drlg::{generate_dungeon, verify_nav_connected, DrlgTileDef};
 use opend3_sim::items::{DropKind, EquipSlot, Inventory, ItemRarity, ItemTemplate};
 use opend3_sim::quest::{filter_dialogue_for_class, LoreEntry, QuestEvent, QuestLog};
 use opend3_sim::save::{SaveData, DEFAULT_SAVE_FILE, SAVE_FORMAT_VERSION};
@@ -70,7 +73,16 @@ const SCANCODE_TAB: usize = 43;
 const SCANCODE_SPACE: usize = 44;
 const SCANCODE_F5: usize = 62;
 
-const AREA_CYCLE: &[&str] = &["tristram", "cathedral", "cain", "inn"];
+const AREA_CYCLE: &[&str] = &[
+    "tristram",
+    "cain",
+    "inn",
+    "old_ruins",
+    "cathedral",
+    "cath_l1",
+    "cath_l2",
+    "crypt",
+];
 const WAVE_MONSTER_COUNT: usize = 12;
 
 pub enum WorldSource {
@@ -97,20 +109,38 @@ struct AreaMeta {
     clear_rgba: [f32; 4],
     tile_apps_meta: Vec<(i32, f32, f32)>,
     props: Vec<PropInstance>,
+    portals: Vec<PackedPortal>,
     nav: NavWorld,
 }
 
-fn canonical_area(name: &str) -> &'static str {
+fn canonical_area(name: &str) -> String {
     match name {
-        "tristram" | "newtristram" => "tristram",
-        "cathedral" | "cath" => "cathedral",
-        "cain" | "cainshouse" => "cain",
-        "inn" => "inn",
-        _ => "tristram",
+        "tristram" | "newtristram" => "tristram".into(),
+        "cathedral" | "cath" => "cathedral".into(),
+        "cain" | "cainshouse" => "cain".into(),
+        "inn" => "inn".into(),
+        "old_ruins" | "oldruins" => "old_ruins".into(),
+        other => other.to_ascii_lowercase(),
     }
 }
 
-fn prepare_area(source: &WorldSource, area_name: &str, no_props: bool) -> Result<AreaMeta, String> {
+fn role_from_u8(v: u8) -> SceneRole {
+    match v {
+        0 => SceneRole::Entrance,
+        1 => SceneRole::Exit,
+        2 => SceneRole::DeadEnd,
+        3 => SceneRole::Hall,
+        5 => SceneRole::Filler,
+        _ => SceneRole::Normal,
+    }
+}
+
+fn prepare_area_with_seed(
+    source: &WorldSource,
+    area_name: &str,
+    no_props: bool,
+    seed_override: Option<u64>,
+) -> Result<AreaMeta, String> {
     match source {
         WorldSource::Casc(arc) => {
             let preset = load_area_preset(arc, area_name)?;
@@ -154,10 +184,15 @@ fn prepare_area(source: &WorldSource, area_name: &str, no_props: bool) -> Result
                 clear_rgba: preset.clear_rgba,
                 tile_apps_meta,
                 props,
+                portals: Vec::new(),
                 nav,
             })
         }
         WorldSource::Pack(pack) => {
+            let nodes = pack.catalog.world_nodes();
+            if let Some(node) = nodes.iter().find(|n| n.id == area_name && n.is_drlg) {
+                return prepare_drlg_area(pack, node, &nodes, no_props, seed_override);
+            }
             let area = pack.world.area(area_name).ok_or_else(|| {
                 format!(
                     "area `{area_name}` not in pack (available: {})",
@@ -216,6 +251,12 @@ fn prepare_area(source: &WorldSource, area_name: &str, no_props: bool) -> Result
                     });
                 }
             }
+            let portals = pack
+                .catalog
+                .portals()
+                .into_iter()
+                .filter(|p| p.from_area == area.id)
+                .collect();
             Ok(AreaMeta {
                 area_id: area.id.clone(),
                 area_title: area.title.clone(),
@@ -226,10 +267,154 @@ fn prepare_area(source: &WorldSource, area_name: &str, no_props: bool) -> Result
                 clear_rgba: area.clear_rgba,
                 tile_apps_meta,
                 props,
+                portals,
                 nav,
             })
         }
     }
+}
+
+fn build_drlg_defs(tiles: &[PackedDrlgPoolTile], pool_id: &str) -> Vec<DrlgTileDef> {
+    tiles
+        .iter()
+        .filter(|t| t.pool_id == pool_id)
+        .map(|t| DrlgTileDef {
+            scene_sno: t.scene_sno,
+            area_key: t.area_key.clone(),
+            exit_mask: t.exit_mask,
+            role: role_from_u8(t.role),
+        })
+        .collect()
+}
+
+fn prepare_drlg_area(
+    pack: &PackRuntime,
+    node: &PackedWorldNode,
+    all_nodes: &[PackedWorldNode],
+    no_props: bool,
+    seed_override: Option<u64>,
+) -> Result<AreaMeta, String> {
+    let raw_pool = pack.catalog.drlg_pools();
+    let pool = build_drlg_defs(&raw_pool, &node.pool_id);
+    let seed = seed_override.unwrap_or(node.seed);
+    let layout = generate_dungeon(&pool, seed, (node.rooms as usize).max(2))?;
+
+    let mut nav = NavWorld::default();
+    let mut tile_apps_meta = Vec::with_capacity(layout.placements.len());
+    let mut props = Vec::new();
+    let mut tile_centers: Vec<[f32; 2]> = Vec::with_capacity(layout.placements.len());
+
+    for pl in &layout.placements {
+        let Some(area) = pack.world.area(&pl.area_key) else {
+            continue;
+        };
+        let Some(t) = area.tiles.first() else {
+            continue;
+        };
+        nav.push_tile(NavTile {
+            origin_x: pl.origin_x,
+            origin_y: pl.origin_y,
+            squares_x: t.squares_x as usize,
+            squares_y: t.squares_y as usize,
+            squares: t.squares.clone(),
+        });
+        tile_apps_meta.push((t.app_sno, pl.origin_x, pl.origin_y));
+        // Approximate walkable centroid for this tile.
+        let mut sx = 0.0f64;
+        let mut sy = 0.0f64;
+        let mut cnt = 0usize;
+        for gy in (0..t.squares_y as usize).step_by(2) {
+            for gx in (0..t.squares_x as usize).step_by(2) {
+                if let Some(sq) = t.squares.get(gy * t.squares_x as usize + gx) {
+                    if sq.is_walkable() {
+                        sx += (pl.origin_x + (gx as f32 + 0.5) * NAV_CELL_SIZE) as f64;
+                        sy += (pl.origin_y + (gy as f32 + 0.5) * NAV_CELL_SIZE) as f64;
+                        cnt += 1;
+                    }
+                }
+            }
+        }
+        if cnt > 0 {
+            tile_centers.push([(sx / cnt as f64) as f32, (sy / cnt as f64) as f32]);
+        } else {
+            tile_centers.push([pl.origin_x + 120.0, pl.origin_y + 120.0]);
+        }
+        if !no_props {
+            for (i, p) in area.props.iter().enumerate() {
+                let wp = [p.pos[0] + pl.origin_x, p.pos[1] + pl.origin_y, p.pos[2]];
+                props.push(PropInstance {
+                    app_sno: p.app_sno,
+                    model: from_quat_pos_scale(p.quat_xyzw, wp, p.scale),
+                    pos: wp,
+                    has_shadow: p.has_shadow,
+                    idle_anim_sno: p.idle_anim_sno,
+                    phase_offset: (i as f32) * 0.37,
+                });
+            }
+        }
+    }
+
+    let ent_hint = tile_centers
+        .get(layout.entrance_idx)
+        .copied()
+        .unwrap_or([120.0, 120.0]);
+    let exit_hint = tile_centers
+        .get(layout.exit_idx)
+        .copied()
+        .unwrap_or(ent_hint);
+    let ent_pos = nav
+        .find_spawn(Some([ent_hint[0] - 12.0, ent_hint[1]]))
+        .unwrap_or([ent_hint[0], ent_hint[1], 0.0]);
+    let exit_pos = nav
+        .find_spawn(Some([exit_hint[0] + 12.0, exit_hint[1]]))
+        .unwrap_or([exit_hint[0], exit_hint[1], 0.0]);
+    let title_of = |id: &str| {
+        all_nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| n.title.clone())
+            .unwrap_or_else(|| id.to_string())
+    };
+    let mut portals = Vec::new();
+    let back_id = node.links.first().map(String::as_str).unwrap_or("tristram");
+    portals.push(PackedPortal {
+        from_area: node.id.clone(),
+        to_area: back_id.to_string(),
+        pos: ent_pos,
+        label: format!("返回 {}", title_of(back_id)),
+        kind: portal_kind::STAIRS_UP,
+    });
+    if let Some(next_id) = node.links.get(1) {
+        portals.push(PackedPortal {
+            from_area: node.id.clone(),
+            to_area: next_id.clone(),
+            pos: exit_pos,
+            label: format!("前往 {}", title_of(next_id)),
+            kind: portal_kind::STAIRS_DOWN,
+        });
+    } else {
+        portals.push(PackedPortal {
+            from_area: node.id.clone(),
+            to_area: "tristram".to_string(),
+            pos: exit_pos,
+            label: "传送 新崔斯特姆".to_string(),
+            kind: portal_kind::PORTAL,
+        });
+    }
+
+    Ok(AreaMeta {
+        area_id: node.id.clone(),
+        area_title: format!("{} #{:x}", node.title, seed & 0xFFFF),
+        spawn_hint: Some(ent_hint),
+        default_yaw: 45.0,
+        default_pitch: 48.0,
+        default_dist: 68.0,
+        clear_rgba: [0.03, 0.035, 0.055, 1.0],
+        tile_apps_meta,
+        props,
+        portals,
+        nav,
+    })
 }
 
 fn upload_static_app(
@@ -308,9 +493,29 @@ struct LoadedAreaGpu {
     default_dist: f32,
     spawn: [f32; 3],
     waypoint_pos: Option<[f32; 3]>,
+    portals: Vec<PackedPortal>,
 }
 
 impl LoadedAreaGpu {
+    fn empty() -> Self {
+        Self {
+            tile_apps: Vec::new(),
+            prop_apps: HashMap::new(),
+            props: Vec::new(),
+            npc_skins: HashMap::new(),
+            monster_skins: HashMap::new(),
+            summon_skins: HashMap::new(),
+            area_title: String::new(),
+            clear_rgba: [0.0, 0.0, 0.0, 1.0],
+            default_yaw: 45.0,
+            default_pitch: 46.0,
+            default_dist: 62.0,
+            spawn: [0.0; 3],
+            waypoint_pos: None,
+            portals: Vec::new(),
+        }
+    }
+
     fn destroy(self, renderer: &Renderer, gpu: &mut GfxDevice) {
         for (ga, _) in self.tile_apps {
             renderer.destroy_appearance(gpu, ga);
@@ -342,7 +547,32 @@ fn load_area_state(
     clips: &mut HashMap<(i32, i32), PackedAnimClip>,
     monster_stats: &[MonsterStats],
 ) -> Result<(CombatWorld, LoadedAreaGpu), String> {
-    let meta = prepare_area(source, area_name, opts.no_props)?;
+    let meta = prepare_area_with_seed(source, area_name, opts.no_props, opts.drlg_seed)?;
+    load_area_from_meta(
+        source,
+        renderer,
+        gpu,
+        opts,
+        meta,
+        existing_hero,
+        skin_templates,
+        clips,
+        monster_stats,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_area_from_meta(
+    source: &WorldSource,
+    renderer: &mut Renderer,
+    gpu: &mut GfxDevice,
+    opts: &Opts,
+    meta: AreaMeta,
+    existing_hero: Option<HeroSim>,
+    skin_templates: &mut HashMap<i32, SkinTemplate>,
+    clips: &mut HashMap<(i32, i32), PackedAnimClip>,
+    monster_stats: &[MonsterStats],
+) -> Result<(CombatWorld, LoadedAreaGpu), String> {
     let spawn = meta
         .nav
         .find_spawn(meta.spawn_hint)
@@ -404,6 +634,7 @@ fn load_area_state(
         default_dist: meta.default_dist,
         spawn,
         waypoint_pos,
+        portals: meta.portals,
     };
 
     if let WorldSource::Pack(_) = source {
@@ -481,7 +712,12 @@ fn pick_clip<'a>(
 }
 
 pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
-    let initial_meta = prepare_area(&source, &opts.area, opts.no_props)?;
+    let initial_meta = prepare_area_with_seed(
+        &source,
+        &canonical_area(&opts.area),
+        opts.no_props,
+        opts.drlg_seed,
+    )?;
     let monster_stats: Vec<MonsterStats> = match &source {
         WorldSource::Pack(pack) => pack
             .world
@@ -571,6 +807,100 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         };
         let n = verify_audio_pack(aud)?;
         println!("PASS --test-audio | verified {n} SFX/BGM clips");
+        return Ok(());
+    }
+
+    if opts.test_drlg {
+        let WorldSource::Pack(pack) = &source else {
+            return Err("--test-drlg requires a packed `.opend3/` dataset".into());
+        };
+        let raw_pool = pack.catalog.drlg_pools();
+        let mut total_runs = 0usize;
+        for pool_id in ["cath", "crypt"] {
+            let defs = build_drlg_defs(&raw_pool, pool_id);
+            if defs.is_empty() {
+                return Err(format!("DRLG pool `{pool_id}` is empty"));
+            }
+            let mut sigs = HashSet::new();
+            let mut nav_ok = 0usize;
+            for seed in 1u64..=10 {
+                let layout = generate_dungeon(&defs, seed * 7919 + 13, 4)?;
+                if layout.placements.is_empty() {
+                    return Err(format!("pool `{pool_id}` seed {seed} produced 0 tiles"));
+                }
+                sigs.insert(layout.signature());
+                let mut nav = NavWorld::default();
+                for pl in &layout.placements {
+                    if let Some(a) = pack.world.area(&pl.area_key) {
+                        if let Some(t) = a.tiles.first() {
+                            nav.push_tile(NavTile {
+                                origin_x: pl.origin_x,
+                                origin_y: pl.origin_y,
+                                squares_x: t.squares_x as usize,
+                                squares_y: t.squares_y as usize,
+                                squares: t.squares.clone(),
+                            });
+                        }
+                    }
+                }
+                if nav.walkable_count() == 0 {
+                    return Err(format!("pool `{pool_id}` seed {seed} has 0 walkable cells"));
+                }
+                let ep = &layout.placements[layout.entrance_idx];
+                let xp = &layout.placements[layout.exit_idx];
+                let s = nav
+                    .find_spawn(Some([ep.origin_x + 120.0, ep.origin_y + 120.0]))
+                    .ok_or_else(|| "missing entrance spawn".to_string())?;
+                let g = nav
+                    .find_spawn(Some([xp.origin_x + 120.0, xp.origin_y + 120.0]))
+                    .ok_or_else(|| "missing exit spawn".to_string())?;
+                if verify_nav_connected(&nav, [s[0], s[1]], [g[0], g[1]]) {
+                    nav_ok += 1;
+                }
+                total_runs += 1;
+            }
+            println!(
+                "  drlg `{pool_id}`: pool={} seeds=10 unique_layouts={} nav_connected={nav_ok}/10",
+                defs.len(),
+                sigs.len()
+            );
+        }
+        println!("PASS --test-drlg | total_runs={total_runs}");
+        return Ok(());
+    }
+
+    if opts.test_world_graph {
+        let WorldSource::Pack(pack) = &source else {
+            return Err("--test-world-graph requires a packed `.opend3/` dataset".into());
+        };
+        let nodes = pack.catalog.world_nodes();
+        if nodes.is_empty() {
+            return Err("pack has 0 world graph nodes".into());
+        }
+        let mut total_portals = 0usize;
+        for n in &nodes {
+            let meta = prepare_area_with_seed(&source, &n.id, true, opts.drlg_seed)?;
+            let sp = meta
+                .nav
+                .find_spawn(meta.spawn_hint)
+                .ok_or_else(|| format!("area `{}` has no walkable spawn", n.id))?;
+            total_portals += meta.portals.len();
+            println!(
+                "  node `{}` ({}) | drlg={} tiles={} walkable={} portals={} spawn=({:.1},{:.1})",
+                n.id,
+                meta.area_title,
+                n.is_drlg,
+                meta.nav.tiles.len(),
+                meta.nav.walkable_count(),
+                meta.portals.len(),
+                sp[0],
+                sp[1]
+            );
+        }
+        println!(
+            "PASS --test-world-graph | nodes={} portals={total_portals}",
+            nodes.len()
+        );
         return Ok(());
     }
 
@@ -778,29 +1108,24 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 weapon_apps.insert(hero_weapon_sno, ga);
             }
         }
-        for arch in pack.world.monsters() {
-            if load_skin_template(
+        let start_is_town = matches!(
+            canonical_area(&opts.area).as_str(),
+            "tristram" | "cain" | "inn"
+        );
+        if !start_is_town || opts.spawn_boss {
+            ensure_combat_skins_loaded(
                 pack,
+                &source,
                 &mut renderer,
                 &mut gpu,
+                pack.world.monsters(),
+                boss_def.as_ref(),
+                opts.spawn_boss,
                 &mut skin_templates,
-                arch.app_sno,
-            ) {
-                for a in arch.anims {
-                    load_clip(pack, &mut clips, arch.app_sno, a);
-                }
-            }
-            if arch.weapon_app_sno > 0 && !weapon_apps.contains_key(&arch.weapon_app_sno) {
-                if let Ok(ga) = upload_static_app(
-                    &source,
-                    &mut renderer,
-                    &mut gpu,
-                    arch.weapon_app_sno,
-                    view_max_tex.min(256),
-                ) {
-                    weapon_apps.insert(arch.weapon_app_sno, ga);
-                }
-            }
+                &mut clips,
+                &mut weapon_apps,
+                view_max_tex,
+            );
         }
     }
     if hero_skin.is_none() {
@@ -879,16 +1204,20 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         qlog.restore_completed(&sv.completed_quests);
     }
     if let (WorldSource::Pack(pack), Some(ref bd)) = (&source, &boss_def) {
-        if load_skin_template(
-            pack,
-            &mut renderer,
-            &mut gpu,
-            &mut skin_templates,
-            bd.app_sno,
-        ) {
-            for a in bd.anims {
-                load_clip(pack, &mut clips, bd.app_sno, a);
-            }
+        if opts.spawn_boss || qlog.wants_boss_in_area(&world.area_id).is_some() {
+            ensure_combat_skins_loaded(
+                pack,
+                &source,
+                &mut renderer,
+                &mut gpu,
+                &[],
+                Some(bd),
+                true,
+                &mut skin_templates,
+                &mut clips,
+                &mut weapon_apps,
+                view_max_tex,
+            );
         }
     }
     if opts.spawn_boss {
@@ -991,6 +1320,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     let is_packed = matches!(source, WorldSource::Pack(_));
     let mut ui = UiState::new();
     ui.has_save = loaded_save.is_some();
+    if let WorldSource::Pack(pack) = &source {
+        ui.world_nodes = pack.catalog.world_nodes();
+    }
+    let mut area_seeds: HashMap<String, u64> = HashMap::new();
     let mut particles = ParticleSystem::new(if rw <= 480 {
         MAX_PARTICLES_HANDHELD
     } else {
@@ -1103,10 +1436,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 ui.cursor = world.hero.class as usize;
             }
             if p == UiPanel::WorldMap {
-                ui.cursor = AREA_CYCLE
-                    .iter()
-                    .position(|&a| a == canonical_area(&world.area_id))
-                    .unwrap_or(0);
+                ui.cursor = world_map_cursor(&ui, &world.area_id);
             }
             if p == UiPanel::Dialogue {
                 let cid = if opts.spawn_boss {
@@ -1284,7 +1614,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         let mut ui_move = (0i32, 0i32);
         let mut quick_save = false;
         let mut silent_save = false;
-        let mut switch_area: Option<&str> = None;
+        let mut switch_area: Option<String> = None;
+        let mut force_reload_area = false;
 
         while let Some(ev) = win.poll_event() {
             match ev {
@@ -1366,10 +1697,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                                     );
                                 }
                                 SCANCODE_F5 => quick_save = true,
-                                SCANCODE_1 => switch_area = Some("tristram"),
-                                SCANCODE_2 => switch_area = Some("cathedral"),
-                                SCANCODE_3 => switch_area = Some("cain"),
-                                SCANCODE_4 => switch_area = Some("inn"),
+                                SCANCODE_1 => switch_area = Some("tristram".into()),
+                                SCANCODE_2 => switch_area = Some("cathedral".into()),
+                                SCANCODE_3 => switch_area = Some("cain".into()),
+                                SCANCODE_4 => switch_area = Some("inn".into()),
                                 _ => {}
                             }
                         }
@@ -1502,7 +1833,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             if btn_a && !prev_a {
                 let near_npc = find_nearby_npc(&town_npcs, &world.area_id, world.hero.pos, 18.0)
                     .is_some()
-                    || find_nearby_gizmo(&gizmos, &world.area_id, world.hero.pos, 18.0).is_some();
+                    || find_nearby_gizmo(&gizmos, &world.area_id, world.hero.pos, 18.0).is_some()
+                    || find_nearby_portal(&area_gpu.portals, world.hero.pos, 17.5).is_some();
                 let near_drop = world.nearest_item_drop(world.hero.pos, 14.0).is_some();
                 let near_enemy = world
                     .nearest_alive_monster(world.hero.pos, HERO_CLEAVE_RANGE + 2.0)
@@ -1559,10 +1891,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 ui.close();
             } else {
                 ui.open(UiPanel::WorldMap, &mut world);
-                ui.cursor = AREA_CYCLE
-                    .iter()
-                    .position(|&a| a == canonical_area(&world.area_id))
-                    .unwrap_or(0);
+                ui.cursor = world_map_cursor(&ui, &world.area_id);
             }
         }
         if ui_cycle_panel {
@@ -1576,10 +1905,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             if let Some(np) = next {
                 ui.open(np, &mut world);
                 if np == UiPanel::WorldMap {
-                    ui.cursor = AREA_CYCLE
-                        .iter()
-                        .position(|&a| a == canonical_area(&world.area_id))
-                        .unwrap_or(0);
+                    ui.cursor = world_map_cursor(&ui, &world.area_id);
                 }
             }
         }
@@ -1647,7 +1973,27 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 }
             }
             if ui_salvage_bulk {
-                ui.salvage_bulk(&mut world);
+                if ui.panel == UiPanel::WorldMap {
+                    if let Some(node) = ui.world_nodes.get(ui.cursor) {
+                        if node.is_drlg {
+                            let cur = area_seeds.get(&node.id).copied().unwrap_or(node.seed);
+                            let next_seed = cur
+                                .wrapping_mul(6364136223846793005)
+                                .wrapping_add(1442695040888963407)
+                                ^ (u64::from(frame_idx) + 1);
+                            area_seeds.insert(node.id.clone(), next_seed);
+                            switch_area = Some(node.id.clone());
+                            force_reload_area = true;
+                            ui.close();
+                            world.push_toast(
+                                format!("刷新地城种子: #{:x}", next_seed & 0xFFFF),
+                                [0.76, 0.58, 0.98, 1.0],
+                            );
+                        }
+                    }
+                } else {
+                    ui.salvage_bulk(&mut world);
+                }
             }
         }
         if let Some(next_cls) = ui.pending_class_switch.take() {
@@ -1719,6 +2065,9 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                         silent_save = true;
                     }
                 }
+            } else if let Some(pt) = find_nearby_portal(&area_gpu.portals, world.hero.pos, 17.5) {
+                switch_area = Some(pt.to_area.clone());
+                world.sound_events.push(SoundEvent::UiClick);
             }
         }
         if quick_save {
@@ -1744,51 +2093,98 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             switch_area = Some(tp);
         }
         if let Some(next_area) = switch_area {
-            if canonical_area(next_area) != canonical_area(&world.area_id) {
-                let keep_hero = world.hero.clone();
-                match load_area_state(
-                    &source,
-                    &mut renderer,
-                    &mut gpu,
-                    opts,
-                    next_area,
-                    Some(keep_hero),
-                    &mut skin_templates,
-                    &mut clips,
-                    &monster_stats,
-                ) {
-                    Ok((new_world, new_gpu)) => {
-                        area_gpu.destroy(&renderer, &mut gpu);
-                        world = new_world;
-                        world.item_templates = item_templates.clone();
-                        world.exp_table = exp_table.clone();
-                        world.hero.recompute_stats(&world.exp_table);
-                        area_gpu = new_gpu;
-                        yaw = opts.yaw.unwrap_or(area_gpu.default_yaw);
-                        pitch = opts.pitch.unwrap_or(area_gpu.default_pitch);
-                        dist = if opts.dist > 0.0 {
-                            opts.dist
-                        } else {
-                            area_gpu.default_dist
-                        };
-                        last_mm_tick = u32::MAX;
-                        if let WorldSource::Pack(pack) = &source {
-                            audio.set_area_bgm(&world.area_id, pack.audio.as_ref());
-                        }
-                        if let Some(ref sp) = save_path {
-                            let _ = write_hero_save(sp, &world, &qlog, audio.is_muted());
-                        }
-                        if qlog.wants_boss_in_area(&world.area_id).is_some() {
-                            spawn_configured_boss(&mut world, boss_def.as_ref());
-                        }
-                        particles.clear();
-                        prewarm_particles(
-                            &mut particles,
-                            &world,
-                            &area_weather,
-                            &area_lights,
-                            false,
+            let next_canon = canonical_area(&next_area);
+            if force_reload_area || next_canon != canonical_area(&world.area_id) {
+                let seed_ov = area_seeds.get(&next_canon).copied().or(opts.drlg_seed);
+                match prepare_area_with_seed(&source, &next_canon, opts.no_props, seed_ov) {
+                    Ok(meta) => {
+                        let keep_hero = world.hero.clone();
+                        // Destroy old GPU buffers & evict unused skins/clips/textures BEFORE loading
+                        // the next area to avoid 2× peak RAM on unified-memory handhelds (RK3326).
+                        let old_gpu = std::mem::replace(&mut area_gpu, LoadedAreaGpu::empty());
+                        old_gpu.destroy(&renderer, &mut gpu);
+                        let (ev_tex, freed_b) = evict_inactive_resources(
+                            &mut renderer,
+                            &mut gpu,
+                            hero_app_sno,
+                            hero_weapon_sno,
+                            hero_static.as_ref(),
+                            &mut skin_templates,
+                            &mut clips,
+                            &mut weapon_apps,
                         );
+                        let next_is_town =
+                            matches!(next_canon.as_str(), "tristram" | "cain" | "inn");
+                        let need_boss = qlog.wants_boss_in_area(&next_canon).is_some();
+                        if let WorldSource::Pack(pack) = &source {
+                            if !next_is_town || need_boss {
+                                ensure_combat_skins_loaded(
+                                    pack,
+                                    &source,
+                                    &mut renderer,
+                                    &mut gpu,
+                                    pack.world.monsters(),
+                                    boss_def.as_ref(),
+                                    need_boss,
+                                    &mut skin_templates,
+                                    &mut clips,
+                                    &mut weapon_apps,
+                                    view_max_tex,
+                                );
+                            }
+                        }
+                        match load_area_from_meta(
+                            &source,
+                            &mut renderer,
+                            &mut gpu,
+                            opts,
+                            meta,
+                            Some(keep_hero),
+                            &mut skin_templates,
+                            &mut clips,
+                            &monster_stats,
+                        ) {
+                            Ok((new_world, new_gpu)) => {
+                                world = new_world;
+                                world.item_templates = item_templates.clone();
+                                world.exp_table = exp_table.clone();
+                                world.hero.recompute_stats(&world.exp_table);
+                                area_gpu = new_gpu;
+                                yaw = opts.yaw.unwrap_or(area_gpu.default_yaw);
+                                pitch = opts.pitch.unwrap_or(area_gpu.default_pitch);
+                                dist = if opts.dist > 0.0 {
+                                    opts.dist
+                                } else {
+                                    area_gpu.default_dist
+                                };
+                                last_mm_tick = u32::MAX;
+                                if let WorldSource::Pack(pack) = &source {
+                                    audio.set_area_bgm(&world.area_id, pack.audio.as_ref());
+                                }
+                                if let Some(ref sp) = save_path {
+                                    let _ = write_hero_save(sp, &world, &qlog, audio.is_muted());
+                                }
+                                if need_boss {
+                                    spawn_configured_boss(&mut world, boss_def.as_ref());
+                                }
+                                particles.clear();
+                                prewarm_particles(
+                                    &mut particles,
+                                    &world,
+                                    &area_weather,
+                                    &area_lights,
+                                    false,
+                                );
+                                eprintln!(
+                                    "Area -> `{}` ({} tiles, {} portals) | evicted_tex={ev_tex} freed={:.1} MiB",
+                                    world.area_id,
+                                    world.nav.tiles.len(),
+                                    area_gpu.portals.len(),
+                                    freed_b as f64 / 1_048_576.0
+                                );
+                            }
+                            Err(e) => eprintln!("Area switch load failed: {e}"),
+                        }
                     }
                     Err(e) => eprintln!("Area switch failed: {e}"),
                 }
@@ -1915,6 +2311,42 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         );
 
         if is_packed {
+            if !world.summons.is_empty() && skin_templates.len() <= 1 {
+                if let WorldSource::Pack(pack) = &source {
+                    ensure_combat_skins_loaded(
+                        pack,
+                        &source,
+                        &mut renderer,
+                        &mut gpu,
+                        pack.world.monsters(),
+                        boss_def.as_ref(),
+                        false,
+                        &mut skin_templates,
+                        &mut clips,
+                        &mut weapon_apps,
+                        view_max_tex,
+                    );
+                }
+            }
+            if world.monsters.iter().any(|m| m.is_boss) {
+                if let (WorldSource::Pack(pack), Some(ref bd)) = (&source, &boss_def) {
+                    if !skin_templates.contains_key(&bd.app_sno) {
+                        ensure_combat_skins_loaded(
+                            pack,
+                            &source,
+                            &mut renderer,
+                            &mut gpu,
+                            &[],
+                            Some(bd),
+                            true,
+                            &mut skin_templates,
+                            &mut clips,
+                            &mut weapon_apps,
+                            view_max_tex,
+                        );
+                    }
+                }
+            }
             sync_monster_skins(
                 &mut gpu,
                 &world,
@@ -2567,6 +2999,21 @@ fn render_frame(
             });
         }
     }
+    for pt in &area_gpu.portals {
+        let col = match pt.kind {
+            portal_kind::DOOR => [0.95, 0.78, 0.38, 0.62],
+            portal_kind::STAIRS_DOWN => [0.76, 0.42, 0.98, 0.68],
+            portal_kind::STAIRS_UP => [0.42, 0.92, 0.76, 0.64],
+            _ => [0.34, 0.78, 1.0, 0.72],
+        };
+        fx_rings.push((pt.pos, 4.2 + pulse * 0.45, col));
+        fx_beams.push(FxBeam {
+            pos: pt.pos,
+            radius: 1.8 + pulse * 0.25,
+            height: 16.0,
+            color: [col[0], col[1], col[2], col[3] * 0.65],
+        });
+    }
     for d in &world.drops {
         match &d.kind {
             DropKind::Gold(_) => {
@@ -2669,6 +3116,7 @@ fn render_frame(
         qlog,
         town_npcs,
         gizmos,
+        &area_gpu.portals,
         &frame.view_proj,
         sw as f32,
         sh as f32,
@@ -3794,6 +4242,124 @@ fn handle_quest_event(
             true
         }
     }
+}
+
+fn world_map_cursor(ui: &UiState, area_id: &str) -> usize {
+    let cur = canonical_area(area_id);
+    if !ui.world_nodes.is_empty() {
+        ui.world_nodes.iter().position(|n| n.id == cur).unwrap_or(0)
+    } else {
+        AREA_CYCLE.iter().position(|&a| a == cur).unwrap_or(0)
+    }
+}
+
+fn find_nearby_portal(
+    portals: &[PackedPortal],
+    pos: [f32; 3],
+    max_dist: f32,
+) -> Option<&PackedPortal> {
+    let mut best: Option<&PackedPortal> = None;
+    let mut best_d2 = max_dist * max_dist;
+    for pt in portals {
+        let d2 = (pt.pos[0] - pos[0]).powi(2) + (pt.pos[1] - pos[1]).powi(2);
+        if d2 <= best_d2 {
+            best_d2 = d2;
+            best = Some(pt);
+        }
+    }
+    best
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_combat_skins_loaded(
+    pack: &PackRuntime,
+    source: &WorldSource,
+    renderer: &mut Renderer,
+    gpu: &mut GfxDevice,
+    archetypes: &[PackedMonsterArchetype],
+    boss_def: Option<&PackedBossDef>,
+    need_boss: bool,
+    skin_templates: &mut HashMap<i32, SkinTemplate>,
+    clips: &mut HashMap<(i32, i32), PackedAnimClip>,
+    weapon_apps: &mut HashMap<i32, GpuAppearance>,
+    view_max_tex: u32,
+) {
+    for arch in archetypes {
+        if !skin_templates.contains_key(&arch.app_sno)
+            && load_skin_template(pack, renderer, gpu, skin_templates, arch.app_sno)
+        {
+            for a in arch.anims {
+                load_clip(pack, clips, arch.app_sno, a);
+            }
+        }
+        if arch.weapon_app_sno > 0 && !weapon_apps.contains_key(&arch.weapon_app_sno) {
+            if let Ok(ga) = upload_static_app(
+                source,
+                renderer,
+                gpu,
+                arch.weapon_app_sno,
+                view_max_tex.min(256),
+            ) {
+                weapon_apps.insert(arch.weapon_app_sno, ga);
+            }
+        }
+    }
+    if need_boss {
+        if let Some(bd) = boss_def {
+            if !skin_templates.contains_key(&bd.app_sno)
+                && load_skin_template(pack, renderer, gpu, skin_templates, bd.app_sno)
+            {
+                for a in bd.anims {
+                    load_clip(pack, clips, bd.app_sno, a);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evict_inactive_resources(
+    renderer: &mut Renderer,
+    gpu: &mut GfxDevice,
+    hero_app_sno: i32,
+    hero_weapon_sno: i32,
+    hero_static: Option<&GpuAppearance>,
+    skin_templates: &mut HashMap<i32, SkinTemplate>,
+    clips: &mut HashMap<(i32, i32), PackedAnimClip>,
+    weapon_apps: &mut HashMap<i32, GpuAppearance>,
+) -> (usize, usize) {
+    let drop_skins: Vec<i32> = skin_templates
+        .keys()
+        .copied()
+        .filter(|&k| k != hero_app_sno)
+        .collect();
+    for k in drop_skins {
+        if let Some(t) = skin_templates.remove(&k) {
+            t.destroy(gpu);
+        }
+    }
+    clips.retain(|&(app_sno, _), _| app_sno == hero_app_sno);
+    let drop_weps: Vec<i32> = weapon_apps
+        .keys()
+        .copied()
+        .filter(|&k| k != hero_weapon_sno)
+        .collect();
+    for k in drop_weps {
+        if let Some(ga) = weapon_apps.remove(&k) {
+            renderer.destroy_appearance(gpu, ga);
+        }
+    }
+    let mut keep: HashSet<TextureId> = HashSet::new();
+    if let Some(t) = skin_templates.get(&hero_app_sno) {
+        t.collect_textures(&mut keep);
+    }
+    if let Some(ga) = hero_static {
+        Renderer::collect_appearance_textures(ga, &mut keep);
+    }
+    if let Some(ga) = weapon_apps.get(&hero_weapon_sno) {
+        Renderer::collect_appearance_textures(ga, &mut keep);
+    }
+    renderer.evict_unused_textures(gpu, &keep)
 }
 
 fn write_hero_save(

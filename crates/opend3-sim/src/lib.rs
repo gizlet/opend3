@@ -1,6 +1,7 @@
 //! Headless, graphics-free authoritative simulation shared by offline solo play and `opend3-server`.
 
 pub mod combat;
+pub mod drlg;
 pub mod items;
 pub mod quest;
 pub mod save;
