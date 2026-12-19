@@ -3190,8 +3190,12 @@ fn render_frame(
             ));
         }
     }
-    frame.set_point_lights(&pt_lights);
-    let cull_r = dist * 1.45 + 20.0;
+    frame.set_point_lights(&pt_lights[..pt_lights.len().min(4)]);
+    let cull_r = if ui.panel == UiPanel::Title {
+        dist * 1.25 + 14.0
+    } else {
+        dist * 1.32 + 16.0
+    };
     let cull = CullSphere {
         center: target,
         radius: cull_r,

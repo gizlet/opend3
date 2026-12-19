@@ -127,11 +127,11 @@ impl PackOptions {
                 max_tex_dim: 1024,
                 lightmap_max_dim: 1024,
                 floor_bake_size: 2048,
-                chunk_size: 120.0,
-                scene_qem_ratio: 0.96,
-                scene_qem_err: 0.04,
-                prop_qem_ratio: 0.96,
-                prop_qem_err: 0.03,
+                chunk_size: 80.0,
+                scene_qem_ratio: 0.56,
+                scene_qem_err: 0.16,
+                prop_qem_ratio: 0.72,
+                prop_qem_err: 0.10,
                 locale: None,
                 limit_scenes: None,
                 split_gzla: false,
@@ -635,14 +635,14 @@ pub fn build_pack<P: AsRef<Path>>(
             keep_armor_tiers: is_hero_rig,
             chunk_size: opts.chunk_size,
             qem_ratio: if is_hero_rig {
-                0.98
+                0.90
             } else if is_scene {
                 opts.scene_qem_ratio
             } else {
                 opts.prop_qem_ratio
             },
             qem_max_err: if is_hero_rig {
-                0.02
+                0.04
             } else if is_scene {
                 opts.scene_qem_err
             } else {
