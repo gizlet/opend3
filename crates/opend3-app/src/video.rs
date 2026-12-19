@@ -279,7 +279,11 @@ pub fn play_cutscene_interactive(
             || inp.mapped.down(Button::Start)
             || inp.mapped.down(Button::A)
             || inp.mapped.down(Button::Select);
-        if skip_down && !prev_skip_btns && elapsed > 0.25 {
+        let skip_press = inp.presses[Button::B as usize]
+            || inp.presses[Button::Start as usize]
+            || inp.presses[Button::A as usize]
+            || inp.presses[Button::Select as usize];
+        if ((skip_down && !prev_skip_btns) || skip_press) && elapsed > 0.25 {
             break 'vid;
         }
         prev_skip_btns = skip_down;
