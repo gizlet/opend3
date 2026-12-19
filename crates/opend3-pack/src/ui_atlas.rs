@@ -16,6 +16,7 @@ use opend3_formats::texture::{decode_texture_sno, TexFrame, TextureHeader};
 use crate::catalog::{PackedSkillEntry, PackedUiSprite};
 
 pub const UI_ATLAS_KEY: &str = "ui/atlas";
+pub const UI_MENU_ATLAS_KEY: &str = "ui/menu_atlas";
 pub const UI_ATLAS_DIM: u32 = 1024;
 const PAD: u32 = 2;
 
@@ -553,6 +554,302 @@ pub fn build_ui_atlas(
         sprites,
         unique_frames,
         matched_skills,
+    })
+}
+
+pub struct BuiltMenuAtlas {
+    pub texture: DecodedTexture,
+    pub sprites: Vec<PackedUiSprite>,
+}
+
+/// Find the tight UV bounding box of non-transparent pixels (`alpha > threshold`) inside `[u0,v0]..[u1,v1]`.
+fn alpha_bbox_uv(
+    src: &DecodedTexture,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    threshold: u8,
+) -> [f32; 4] {
+    let w = src.width.max(1);
+    let h = src.height.max(1);
+    let x0 = ((u0.clamp(0.0, 1.0) * w as f32).floor() as u32).min(w - 1);
+    let y0 = ((v0.clamp(0.0, 1.0) * h as f32).floor() as u32).min(h - 1);
+    let x1 = ((u1.clamp(0.0, 1.0) * w as f32).ceil() as u32).clamp(x0 + 1, w);
+    let y1 = ((v1.clamp(0.0, 1.0) * h as f32).ceil() as u32).clamp(y0 + 1, h);
+    let mut min_x = x1;
+    let mut min_y = y1;
+    let mut max_x = x0;
+    let mut max_y = y0;
+    for y in y0..y1 {
+        let row = (y * w) as usize;
+        for x in x0..x1 {
+            let a = src.rgba[(row + x as usize) * 4 + 3];
+            if a > threshold {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x + 1);
+                max_y = max_y.max(y + 1);
+            }
+        }
+    }
+    if min_x >= max_x || min_y >= max_y {
+        return [u0, v0, u1, v1];
+    }
+    [
+        min_x as f32 / w as f32,
+        min_y as f32 / h as f32,
+        max_x as f32 / w as f32,
+        max_y as f32 / h as f32,
+    ]
+}
+
+fn find_frame<'a>(frames: &'a [TexFrame], name: &str) -> Option<&'a TexFrame> {
+    frames
+        .iter()
+        .find(|f| f.name.eq_ignore_ascii_case(name))
+        .or_else(|| {
+            let needle = name.to_ascii_lowercase();
+            frames
+                .iter()
+                .find(|f| f.name.to_ascii_lowercase().contains(&needle))
+        })
+}
+
+/// Build the dedicated `1024×1024` gothic menu & character-select UI atlas (`ui/menu_atlas`)
+/// from official Blizzard CASC sheets: zhCN Diablo III logo, 7 sculpted class crests + energy
+/// glows, embossed crimson gothic buttons, hero-select list bars, carved stone window corners,
+/// console dividers/frames, and gothic tab badges.
+pub fn build_menu_atlas(arc: &CascArchive) -> Option<BuiltMenuAtlas> {
+    let mut packer = ShelfPacker::new(UI_ATLAS_DIM, UI_ATLAS_DIM);
+    let mut sprites: Vec<PackedUiSprite> = Vec::new();
+    let mut push_sp = |key: &str, uv: [f32; 4]| {
+        sprites.push(PackedUiSprite {
+            key: key.to_string(),
+            u0: uv[0],
+            v0: uv[1],
+            u1: uv[2],
+            v1: uv[3],
+        });
+    };
+
+    // 1. Official Simplified Chinese Diablo III Reaper of Souls Logo (alpha-tight cropped)
+    // Fallback to Eternal Collection / base zhCN logo if Reaper of Souls SNO is absent.
+    for logo_sno in [329838, 480399, 229312] {
+        if let Some((dec, frames)) = load_ui_tex(arc, logo_sno) {
+            let (fu0, fv0, fu1, fv1) = frames
+                .first()
+                .map(|f| (f.u0, f.v0, f.u1, f.v1))
+                .unwrap_or((0.0, 0.0, 1.0, 1.0));
+            let tight = alpha_bbox_uv(&dec, fu0, fv0, fu1, fv1, 22);
+            let aspect = ((tight[2] - tight[0]) * dec.width as f32)
+                / (((tight[3] - tight[1]) * dec.height as f32).max(1.0));
+            let dst_w = 380u32;
+            let dst_h = ((dst_w as f32 / aspect.clamp(0.8, 3.0)).round() as u32).clamp(110, 240);
+            if let Some(uv) = packer.blit_crop(
+                &dec, tight[0], tight[1], tight[2], tight[3], dst_w, dst_h, false,
+            ) {
+                push_sp("menu:logo", uv);
+                break;
+            }
+        }
+    }
+
+    // 2. All 7 official sculpted 3D class crests + class-colored horizontal energy glow
+    //    (top 24% of each BattleNetHeroCreate_Details* card) + bottom gold flourish (bottom 6%).
+    let mut packed_flourish = false;
+    for (sno, entries) in [
+        (
+            220375,
+            &[
+                (
+                    "menu:crest_barbarian",
+                    "BattleNetHeroCreate_DetailsBarbarian",
+                ),
+                (
+                    "menu:crest_demonhunter",
+                    "BattleNetHeroCreate_DetailsDemonHunter",
+                ),
+                ("menu:crest_monk", "BattleNetHeroCreate_DetailsMonk"),
+            ][..],
+        ),
+        (
+            220376,
+            &[
+                (
+                    "menu:crest_witchdoctor",
+                    "BattleNetHeroCreate_DetailsWitchDoctor",
+                ),
+                ("menu:crest_wizard", "BattleNetHeroCreate_DetailsWizard"),
+                ("menu:crest_crusader", "BattleNetHeroCreate_DetailsCrusader"),
+            ][..],
+        ),
+        (
+            472581,
+            &[(
+                "menu:crest_necromancer",
+                "BattleNetHeroCreate_DetailsNecromancer",
+            )][..],
+        ),
+    ] {
+        if let Some((dec, frames)) = load_ui_tex(arc, sno) {
+            for &(key, fname) in entries {
+                if let Some(fr) = find_frame(&frames, fname) {
+                    let v_span = fr.v1 - fr.v0;
+                    let crest_v1 = fr.v0 + v_span * 0.235;
+                    let tight = alpha_bbox_uv(&dec, fr.u0, fr.v0, fr.u1, crest_v1, 12);
+                    if let Some(uv) = packer.blit_crop(
+                        &dec, tight[0], tight[1], tight[2], tight[3], 212, 108, false,
+                    ) {
+                        push_sp(key, uv);
+                    }
+                    if !packed_flourish {
+                        let fl_v0 = fr.v0 + v_span * 0.945;
+                        let ft = alpha_bbox_uv(&dec, fr.u0, fl_v0, fr.u1, fr.v1, 10);
+                        if let Some(uv) =
+                            packer.blit_crop(&dec, ft[0], ft[1], ft[2], ft[3], 220, 24, false)
+                        {
+                            push_sp("menu:flourish", uv);
+                            packed_flourish = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Official embossed Diablo III gothic buttons & directional chevrons (2DUIButtons = 37024)
+    if let Some((dec, frames)) = load_ui_tex(arc, 37024) {
+        for (key, fname, dw, dh) in [
+            ("menu:btn_red_norm", "D3_Btn_Basic_Normal", 256u32, 44u32),
+            ("menu:btn_red_over", "D3_Btn_Basic_Mouseover", 256, 44),
+            ("menu:btn_dark", "D3_Btn_Basic_Inactive", 256, 44),
+            ("menu:btn_small", "MenuSmallFrame", 140, 30),
+            ("menu:close_btn", "D3_CloseBtn_Framed_Normal", 36, 36),
+            ("menu:arrow_l", "D3_Btn_ArrowLeft_Mouseover", 32, 58),
+            ("menu:arrow_r", "D3_Btn_ArrowRight_Mouseover", 32, 58),
+        ] {
+            if let Some(fr) = find_frame(&frames, fname) {
+                if let Some(uv) = packer.blit_crop(&dec, fr.u0, fr.v0, fr.u1, fr.v1, dw, dh, false)
+                {
+                    push_sp(key, uv);
+                }
+            }
+        }
+    }
+
+    // 4. Hero select gothic list slots & crimson glow highlight (2DUI_Bnet_HeroSelect = 165606)
+    if let Some((dec, frames)) = load_ui_tex(arc, 165606) {
+        for (key, fname, dw, dh) in [
+            (
+                "menu:slot_base",
+                "BattleNetHeroSelect_BaseSlot",
+                244u32,
+                58u32,
+            ),
+            ("menu:slot_glow", "BattleNetHeroSelect_BaseGlow", 244, 58),
+            ("menu:act1_banner", "BattleNetHeroSelect_ActI", 210, 148),
+        ] {
+            if let Some(fr) = find_frame(&frames, fname) {
+                if let Some(uv) = packer.blit_crop(&dec, fr.u0, fr.v0, fr.u1, fr.v1, dw, dh, false)
+                {
+                    push_sp(key, uv);
+                }
+            }
+        }
+    }
+
+    // 5. Console Hero FrontEnd divider, bevelled slate frame & Diablo D badge (2DUIConsoleHeroFrontEnd = 272499)
+    if let Some((dec, frames)) = load_ui_tex(arc, 272499) {
+        for (key, fname, dw, dh) in [
+            ("menu:divider", "Console_HeroCreate_Divider", 240u32, 22u32),
+            (
+                "menu:video_frame",
+                "Console_HeroCreate_VideoFrame",
+                224,
+                126,
+            ),
+            (
+                "menu:diablo_badge",
+                "Console_HeroType_StandardSelected",
+                56,
+                56,
+            ),
+        ] {
+            if let Some(fr) = find_frame(&frames, fname) {
+                if let Some(uv) = packer.blit_crop(&dec, fr.u0, fr.v0, fr.u1, fr.v1, dw, dh, false)
+                {
+                    push_sp(key, uv);
+                }
+            }
+        }
+    }
+
+    // 6. Hero Create ornate header glow & carved demon-head frame (2DUI_Bnet_HeroCreate = 142476)
+    if let Some((dec, frames)) = load_ui_tex(arc, 142476) {
+        for (key, fname, dw, dh) in [
+            (
+                "menu:header_glow",
+                "BattleNetHeroCreate_Header",
+                220u32,
+                60u32,
+            ),
+            ("menu:demon_frame", "BnetHeroCreation_ErrorDialog", 260, 118),
+        ] {
+            if let Some(fr) = find_frame(&frames, fname) {
+                if let Some(uv) = packer.blit_crop(&dec, fr.u0, fr.v0, fr.u1, fr.v1, dw, dh, false)
+                {
+                    push_sp(key, uv);
+                }
+            }
+        }
+    }
+
+    // 7. Carved stone-iron Diablo III window corners with inner crimson filigree (2DUIWindowCorners = 37080)
+    if let Some((dec, frames)) = load_ui_tex(arc, 37080) {
+        for (key, fname) in [
+            ("menu:corner_tl", "FrameCornerUpperLeft"),
+            ("menu:corner_tr", "FrameCornerUpperRight"),
+            ("menu:corner_bl", "FrameCornerLowerLeft"),
+            ("menu:corner_br", "FrameCornerLowerRight"),
+        ] {
+            if let Some(fr) = find_frame(&frames, fname) {
+                if let Some(uv) = packer.blit_crop(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 48, 48, false)
+                {
+                    push_sp(key, uv);
+                }
+            }
+        }
+    }
+
+    // 8. Official gothic crimson/gold menu tabs (2DUITabs = 167895)
+    if let Some((dec, frames)) = load_ui_tex(arc, 167895) {
+        for (key, fname) in [
+            ("menu:tab_char_on", "Tab_Character_Selected"),
+            ("menu:tab_char_off", "Tab_Character_Unselected"),
+            ("menu:tab_quest_on", "Tab_Quest_Selected"),
+            ("menu:tab_quest_off", "Tab_Quest_Unselected"),
+            ("menu:tab_craft_on", "Tab_Craft_Selected"),
+            ("menu:tab_craft_off", "Tab_Craft_Unselected"),
+            ("menu:tab_journal_on", "Tab_Journal_Selected"),
+            ("menu:tab_journal_off", "Tab_Journal_Unselected"),
+        ] {
+            if let Some(fr) = find_frame(&frames, fname) {
+                if let Some(uv) = packer.blit_crop(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 42, 62, false)
+                {
+                    push_sp(key, uv);
+                }
+            }
+        }
+    }
+
+    if sprites.is_empty() {
+        return None;
+    }
+
+    Some(BuiltMenuAtlas {
+        texture: packer.finish(),
+        sprites,
     })
 }
 

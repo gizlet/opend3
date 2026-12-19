@@ -219,15 +219,16 @@ impl GameAudio {
         let _ = std::thread::Builder::new()
             .name("opend3-bgm-decode".into())
             .spawn(move || {
-                if let Ok(clip) = decode_packed_audio_clip(codec, &raw) {
-                    // Downmix looping BGM to mono i16 (halves PCM RAM for long ambient tracks).
+                if let Ok(mut clip) = decode_packed_audio_clip(codec, &raw) {
+                    // In-place mono downmix (halves PCM RAM without double-allocating).
                     let frames = clip.samples.len() / 2;
-                    let mut mono = Vec::with_capacity(frames);
                     for f in 0..frames {
                         let m = (clip.samples[f * 2] as i32 + clip.samples[f * 2 + 1] as i32) / 2;
-                        mono.push(m as i16);
+                        clip.samples[f] = m as i16;
                     }
-                    let _ = tx.send((label, AudioClip { samples: mono }));
+                    clip.samples.truncate(frames);
+                    clip.samples.shrink_to_fit();
+                    let _ = tx.send((label, clip));
                 }
             });
     }
@@ -250,18 +251,19 @@ impl GameAudio {
         if ogg_bytes.is_empty() || !self.mixer.is_active() || self.mixer.is_muted() {
             return;
         }
-        if let Ok(clip) = decode_ogg_vorbis(ogg_bytes) {
+        if let Ok(mut clip) = decode_ogg_vorbis(ogg_bytes) {
             let frames = clip.samples.len() / 2;
-            let mut mono = Vec::with_capacity(frames);
             for f in 0..frames {
                 let m = (clip.samples[f * 2] as i32 + clip.samples[f * 2 + 1] as i32) / 2;
-                mono.push(m as i16);
+                clip.samples[f] = m as i16;
             }
+            clip.samples.truncate(frames);
+            clip.samples.shrink_to_fit();
             self.current_bgm.clear();
             self.pending_bgm = None;
             self.mixer.play_music_source(
                 Box::new(LoopingClipSource {
-                    samples: mono,
+                    samples: clip.samples,
                     cursor: 0,
                     label: "cutscene".to_string(),
                     looping: false,

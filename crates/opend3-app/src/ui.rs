@@ -124,7 +124,11 @@ impl UiState {
             (UiPanel::WorldMap, _) if self.world_nodes.len() > 4 => 2,
             _ => 1,
         };
-        let next = (self.cursor as i32 + dx + dy * cols).clamp(0, (len as i32) - 1);
+        let next = if self.panel == UiPanel::Title {
+            (self.cursor as i32 + dx + dy * cols).rem_euclid(len as i32)
+        } else {
+            (self.cursor as i32 + dx + dy * cols).clamp(0, (len as i32) - 1)
+        };
         self.cursor = next as usize;
         self.confirm_new_game = false;
         if self.panel == UiPanel::Title {
@@ -679,7 +683,7 @@ pub fn draw_modal_panel(
         return;
     }
     if ui.panel == UiPanel::WorldMap {
-        draw_world_map(hud, ui, world, qlog, sw, sh, scale);
+        draw_world_map(hud, ui_sprites, ui, world, qlog, sw, sh, scale);
         return;
     }
     if ui.panel == UiPanel::Dialogue {
@@ -688,31 +692,20 @@ pub fn draw_modal_panel(
             let bh = (118.0 * scale).min(sh * 0.30);
             let bx = (sw - bw) * 0.5;
             let by = sh - bh - 92.0 * scale;
-            hud.rect(bx, by, bw, bh, [14, 12, 16, 236]);
-            hud.rect_outline(bx, by, bw, bh, 2.0, [224, 186, 92, 245]);
-            let badge_w = hud.measure_text(&line.speaker, scale * 0.92) + 20.0;
-            let badge_h = 24.0 * scale;
-            hud.rect(
+            draw_gothic_panel(hud, ui_sprites, bx, by, bw, bh, "", scale);
+            let badge_w = (hud.measure_text(&line.speaker, scale * 0.92) + 28.0).max(120.0 * scale);
+            let badge_h = 26.0 * scale;
+            draw_gothic_button(
+                hud,
+                ui_sprites,
                 bx + 14.0,
                 by - badge_h * 0.55,
                 badge_w,
                 badge_h,
-                [36, 22, 16, 248],
-            );
-            hud.rect_outline(
-                bx + 14.0,
-                by - badge_h * 0.55,
-                badge_w,
-                badge_h,
-                1.2,
-                [242, 206, 102, 255],
-            );
-            hud.text(
-                bx + 24.0,
-                by - badge_h * 0.55 + 4.0 * scale,
-                scale * 0.92,
                 &line.speaker,
-                [255, 228, 128, 255],
+                scale * 0.88,
+                true,
+                true,
             );
             draw_wrapped_text(
                 hud,
@@ -744,7 +737,7 @@ pub fn draw_modal_panel(
         }
         return;
     }
-    hud.rect(0.0, 0.0, sw, sh, [4, 3, 3, 140]);
+    hud.rect(0.0, 0.0, sw, sh, [4, 3, 3, 150]);
     let pw = (sw * 0.84).min(680.0);
     let ph = (sh * 0.76).min(460.0);
     let px = (sw - pw) * 0.5;
@@ -757,7 +750,7 @@ pub fn draw_modal_panel(
         UiPanel::Quests => "任务日志与典籍",
         UiPanel::Dialogue | UiPanel::Title | UiPanel::WorldMap | UiPanel::None => "",
     };
-    hud.panel(px, py, pw, ph, title, scale);
+    draw_gothic_panel(hud, ui_sprites, px, py, pw, ph, title, scale);
 
     let sc = scale * 0.72;
     let body_y = py + 32.0 * scale;
@@ -794,26 +787,28 @@ pub fn draw_modal_panel(
     };
     let tab_y = body_y + 18.0 * scale;
     let tab_w = if ui.panel == UiPanel::Skills {
-        66.0 * scale
+        72.0 * scale
     } else {
-        78.0 * scale
+        84.0 * scale
     };
     draw_tab(
         hud,
+        ui_sprites,
         px + 12.0 * scale,
         tab_y,
         tab_w,
-        20.0 * scale,
+        21.0 * scale,
         t0,
         ui.tab == 0,
         sc,
     );
     draw_tab(
         hud,
+        ui_sprites,
         px + 18.0 * scale + tab_w,
         tab_y,
         tab_w,
-        20.0 * scale,
+        21.0 * scale,
         t1,
         ui.tab == 1,
         sc,
@@ -821,10 +816,11 @@ pub fn draw_modal_panel(
     if ui.panel == UiPanel::Skills {
         draw_tab(
             hud,
+            ui_sprites,
             px + 24.0 * scale + tab_w * 2.0,
             tab_y,
             tab_w,
-            20.0 * scale,
+            21.0 * scale,
             "职业(7)",
             ui.tab == 2,
             sc,
@@ -1400,6 +1396,7 @@ pub fn draw_modal_panel(
 #[allow(clippy::too_many_arguments)]
 fn draw_tab(
     hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
     x: f32,
     y: f32,
     w: f32,
@@ -1408,26 +1405,56 @@ fn draw_tab(
     active: bool,
     sc: f32,
 ) {
-    let bg = if active {
-        [72, 42, 22, 240]
+    let sp_key = if active {
+        "menu:btn_red_norm"
     } else {
-        [24, 20, 18, 210]
+        "menu:btn_dark"
     };
-    let rim = if active {
-        [230, 184, 88, 255]
-    } else {
-        [92, 74, 46, 200]
-    };
+    let drew = draw_menu_sprite(
+        hud,
+        ui_sprites,
+        sp_key,
+        x,
+        y,
+        w,
+        h,
+        if active {
+            [255, 245, 232, 255]
+        } else {
+            [185, 180, 175, 225]
+        },
+    );
+    if !drew {
+        let bg = if active {
+            [82, 24, 20, 240]
+        } else {
+            [24, 20, 18, 210]
+        };
+        let rim = if active {
+            [230, 184, 88, 255]
+        } else {
+            [92, 74, 46, 200]
+        };
+        hud.rect(x, y, w, h, bg);
+        hud.rect_outline(x, y, w, h, if active { 1.5 } else { 1.0 }, rim);
+    } else if active {
+        hud.rect(x + 4.0, y + h - 2.0, w - 8.0, 2.0, [242, 194, 86, 235]);
+    }
     let tc = if active {
-        [252, 232, 176, 255]
+        [255, 238, 190, 255]
     } else {
-        [176, 166, 150, 255]
+        [182, 174, 158, 245]
     };
-    hud.rect(x, y, w, h, bg);
-    hud.rect_outline(x, y, w, h, if active { 1.5 } else { 1.0 }, rim);
-    let tw = hud.measure_text(label, sc * 0.9);
-    let th = hud.text_height(sc * 0.9);
-    hud.text(x + (w - tw) * 0.5, y + (h - th) * 0.5, sc * 0.9, label, tc);
+    let tw = hud.measure_text(label, sc * 0.88);
+    let th = hud.text_height(sc * 0.88);
+    hud.text(
+        x + (w - tw) * 0.5 + 1.0,
+        y + (h - th) * 0.5 + 1.0,
+        sc * 0.88,
+        label,
+        [8, 4, 4, 220],
+    );
+    hud.text(x + (w - tw) * 0.5, y + (h - th) * 0.5, sc * 0.88, label, tc);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1663,6 +1690,180 @@ fn draw_vendor_list(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_menu_sprite(
+    hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
+    key: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: [u8; 4],
+) -> bool {
+    if !hud.has_menu_atlas() {
+        return false;
+    }
+    let Some(&uv) = ui_sprites.get(key) else {
+        return false;
+    };
+    hud.menu_sprite(x, y, w, h, uv, color)
+}
+
+/// Official Diablo III gothic modal window framed with Blizzard `2DUIWindowCorners`, carved
+/// iron-stone bevels, inner crimson filigree line, and Console gold divider flourish.
+#[allow(clippy::too_many_arguments)]
+fn draw_gothic_panel(
+    hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    title: &str,
+    scale: f32,
+) {
+    // Soft outer drop shadow + obsidian stone body
+    hud.rect(x - 4.0, y - 3.0, w + 8.0, h + 9.0, [4, 2, 2, 145]);
+    hud.rect(x, y, w, h, [12, 9, 10, 238]);
+    // Forged dark-stone outer rim & inner crimson filigree pinstripe (signature D3 look)
+    hud.rect_outline(x, y, w, h, 3.0, [74, 62, 48, 245]);
+    hud.rect_outline(x + 3.0, y + 3.0, w - 6.0, h - 6.0, 1.2, [132, 28, 20, 232]);
+    hud.rect_outline(x + 5.0, y + 5.0, w - 10.0, h - 10.0, 1.0, [48, 36, 26, 195]);
+
+    // Stamp Blizzard 2DUIWindowCorners cleanly on all 4 corners
+    let csz = (24.0 * scale).min(w * 0.25).min(h * 0.25);
+    let tint = [235, 224, 208, 255];
+    draw_menu_sprite(
+        hud,
+        ui_sprites,
+        "menu:corner_tl",
+        x - 1.0,
+        y - 1.0,
+        csz,
+        csz,
+        tint,
+    );
+    draw_menu_sprite(
+        hud,
+        ui_sprites,
+        "menu:corner_tr",
+        x + w - csz + 1.0,
+        y - 1.0,
+        csz,
+        csz,
+        tint,
+    );
+    draw_menu_sprite(
+        hud,
+        ui_sprites,
+        "menu:corner_bl",
+        x - 1.0,
+        y + h - csz + 1.0,
+        csz,
+        csz,
+        tint,
+    );
+    draw_menu_sprite(
+        hud,
+        ui_sprites,
+        "menu:corner_br",
+        x + w - csz + 1.0,
+        y + h - csz + 1.0,
+        csz,
+        csz,
+        tint,
+    );
+
+    if !title.is_empty() {
+        let hdr_h = 26.0 * scale;
+        hud.rect(x + 5.0, y + 5.0, w - 10.0, hdr_h, [36, 14, 12, 232]);
+        let div_w = (w * 0.72).min(280.0 * scale);
+        if !draw_menu_sprite(
+            hud,
+            ui_sprites,
+            "menu:divider",
+            x + (w - div_w) * 0.5,
+            y + hdr_h - 1.0,
+            div_w,
+            12.0 * scale,
+            [245, 226, 185, 240],
+        ) {
+            hud.rect(x + 6.0, y + hdr_h + 4.0, w - 12.0, 1.2, [168, 124, 58, 230]);
+        }
+        let tw = hud.measure_text(title, scale * 0.96);
+        hud.text(
+            x + (w - tw) * 0.5 + 1.2,
+            y + 7.0 * scale + 1.2,
+            scale * 0.96,
+            title,
+            [8, 3, 3, 240],
+        );
+        hud.text(
+            x + (w - tw) * 0.5,
+            y + 7.0 * scale,
+            scale * 0.96,
+            title,
+            [248, 214, 134, 255],
+        );
+    }
+}
+
+/// Official Blizzard embossed gothic button (`2DUIButtons` `D3_Btn_Basic_*`).
+#[allow(clippy::too_many_arguments)]
+fn draw_gothic_button(
+    hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: &str,
+    sc: f32,
+    active: bool,
+    primary: bool,
+) {
+    let sp_key = if primary && active {
+        "menu:btn_red_over"
+    } else if primary {
+        "menu:btn_red_norm"
+    } else {
+        "menu:btn_dark"
+    };
+    let drew = draw_menu_sprite(hud, ui_sprites, sp_key, x, y, w, h, [255, 252, 245, 255]);
+    if !drew {
+        let (bg, rim) = if primary {
+            ([92, 22, 18, 242], [242, 194, 92, 255])
+        } else {
+            ([30, 28, 32, 238], [148, 138, 124, 225])
+        };
+        hud.rect(x, y, w, h, bg);
+        hud.rect_outline(x, y, w, h, 1.6, rim);
+    }
+    let tw = hud.measure_text(label, sc);
+    let th = hud.text_height(sc);
+    let tx = x + (w - tw) * 0.5;
+    let ty = y + (h - th) * 0.5 - 1.0;
+    hud.text(tx + 1.2, ty + 1.2, sc, label, [10, 4, 4, 245]);
+    hud.text(
+        tx,
+        ty,
+        sc,
+        label,
+        if primary {
+            [255, 242, 210, 255]
+        } else {
+            [232, 224, 206, 250]
+        },
+    );
+}
+
+/// Authentic Switch / Diablo III Eternal Collection Title & Character Select overlay:
+/// - Top-left official zhCN Diablo III metallic logo
+/// - Sleek left vertical hero list using Blizzard `BattleNetHeroSelect_BaseSlot`/`BaseGlow` + portraits
+/// - Unobstructed close-up front-facing 3D hero flanked by gothic `◀ / ▶` chevrons
+/// - Right gothic hero card crowned by the class's sculpted 3D Blizzard crest + energy glow
+/// - Bottom embossed crimson Diablo III primary CTA button + Switch console legend bar
 fn draw_title_overlay(
     hud: &mut HudRenderer,
     ui_sprites: &HashMap<String, [f32; 4]>,
@@ -1672,220 +1873,446 @@ fn draw_title_overlay(
     sh: f32,
     scale: f32,
 ) {
-    // Subtle dark vignette leaving the rotating 3D hero bright in the center
-    hud.rect(0.0, 0.0, sw, 56.0 * scale, [8, 6, 8, 195]);
-    hud.rect(0.0, sh - 52.0 * scale, sw, 52.0 * scale, [8, 6, 8, 205]);
+    // Soft atmospheric top/bottom cinema shade + subtle side readability gradients (no hard boxes)
+    hud.rect(0.0, 0.0, sw, 26.0 * scale, [6, 5, 7, 135]);
+    hud.rect(0.0, 26.0 * scale, sw, 22.0 * scale, [6, 5, 7, 62]);
+    hud.rect(0.0, sh - 76.0 * scale, sw, 24.0 * scale, [6, 5, 7, 72]);
+    hud.rect(0.0, sh - 52.0 * scale, sw, 52.0 * scale, [6, 5, 7, 185]);
 
-    let title = "OPEND3 · 庇护之地";
-    let tsc = scale * 1.65;
-    let tw = hud.measure_text(title, tsc);
-    hud.text(
-        (sw - tw) * 0.5 + 2.0,
-        12.0 * scale + 2.0,
-        tsc,
-        title,
-        [12, 4, 4, 240],
+    // 1. Official Simplified Chinese Diablo III Reaper of Souls Logo (top-left) with soft dark halo
+    let logo_w = (196.0 * scale).min(sw * 0.30);
+    let logo_h = logo_w * 0.54;
+    let lx = 14.0 * scale;
+    let logo_y = 6.0 * scale;
+    // Soft multi-layer smoky backdrop behind the metallic logo so it pops against any 3D background
+    hud.rect(
+        lx - 10.0,
+        logo_y - 4.0,
+        logo_w + 20.0,
+        logo_h + 8.0,
+        [5, 4, 7, 138],
     );
-    hud.text(
-        (sw - tw) * 0.5,
-        12.0 * scale,
-        tsc,
-        title,
-        [248, 206, 112, 255],
+    hud.rect(
+        lx + 4.0,
+        logo_y + 6.0,
+        logo_w - 8.0,
+        logo_h - 12.0,
+        [6, 5, 9, 118],
     );
-    let sub = "纯 Rust 净室等距 ARPG 引擎 · 第一幕 8 区域 · 7 职业 · Switch 掌机 UI";
-    let sw_t = hud.measure_text(sub, scale * 0.68);
-    hud.text(
-        (sw - sw_t) * 0.5,
-        38.0 * scale,
-        scale * 0.68,
-        sub,
-        [202, 192, 168, 230],
+    let drew_logo = draw_menu_sprite(
+        hud,
+        ui_sprites,
+        "menu:logo",
+        lx,
+        logo_y,
+        logo_w,
+        logo_h,
+        [255, 255, 255, 255],
     );
+    if !drew_logo {
+        hud.text(
+            lx + 6.0,
+            logo_y + 12.0 * scale,
+            scale * 1.45,
+            "暗黑破坏神 III",
+            [248, 206, 112, 255],
+        );
+    }
 
-    // Left panel: 7-class selector with real Blizzard portraits
-    let lx = 18.0 * scale;
-    let ly = 72.0 * scale;
-    let lw = (194.0 * scale).min(sw * 0.32);
-    let lh = 258.0 * scale;
-    hud.panel(lx, ly, lw, lh, "选择英雄职业", scale * 0.92);
+    // 2. Left sleek vertical Hero Class List (official BattleNetHeroSelect slots + circular portraits)
+    let list_w = (182.0 * scale).min(sw * 0.285);
+    let list_y = logo_y + logo_h + 6.0 * scale;
+    let row_h =
+        ((sh - list_y - 76.0 * scale) / 7.0 - 3.5 * scale).clamp(28.0 * scale, 40.0 * scale);
+    let row_gap = 3.5 * scale;
     let sc = scale * 0.72;
-    draw_class_list(
-        hud,
-        ui_sprites,
-        lx + 8.0 * scale,
-        ly + 30.0 * scale,
-        lw - 16.0 * scale,
-        world.hero.class,
-        ui.cursor,
-        sc,
+    // Soft atmospheric backing behind left hero list so text stays crisp over bright cobblestones
+    hud.rect(
+        lx - 6.0,
+        list_y - 4.0,
+        list_w + 12.0,
+        7.0 * (row_h + row_gap) + 6.0,
+        [8, 6, 8, 125],
     );
-
-    // Right panel: selected class portrait + details + 6-skill preview with real round icons
-    let cls = HeroClass::from_index(ui.cursor);
-    let rw = (206.0 * scale).min(sw * 0.34);
-    let rx = sw - rw - 18.0 * scale;
-    let ry = ly;
-    hud.panel(rx, ry, rw, lh, cls.name_zh(), scale * 0.92);
-    let mut iy = ry + 32.0 * scale;
-    let ac = rgba_u8(cls.accent_rgba());
-    let pr = 18.0 * scale;
-    let has_p = draw_class_portrait(
-        hud,
-        ui_sprites,
-        cls,
-        rx + 12.0 * scale + pr,
-        iy + pr,
-        pr,
-        ac,
-    );
-    let tx = if has_p {
-        rx + 18.0 * scale + pr * 2.0
-    } else {
-        rx + 10.0 * scale
-    };
-    hud.text(
-        tx,
-        iy + 2.0 * scale,
-        sc * 0.84,
-        &format!("主属性: {}", cls.primary_attr_zh()),
-        ac,
-    );
-    hud.text(
-        tx,
-        iy + 17.0 * scale,
-        sc * 0.80,
-        &format!("资源: {}", cls.resource_name_zh()),
-        [224, 214, 186, 255],
-    );
-    iy += if has_p { 41.0 * scale } else { 34.0 * scale };
-    let (pname, pdesc) = cls.passive_zh();
-    hud.text(
-        rx + 10.0 * scale,
-        iy,
-        sc * 0.80,
-        &format!("被动 · {pname}"),
-        [142, 224, 168, 255],
-    );
-    iy += 14.0 * scale;
-    draw_wrapped_text(
-        hud,
-        rx + 10.0 * scale,
-        iy,
-        rw - 20.0 * scale,
-        sc * 0.72,
-        pdesc,
-        [212, 206, 192, 255],
-    );
-    iy += 32.0 * scale;
-    hud.text(
-        rx + 10.0 * scale,
-        iy,
-        sc * 0.80,
-        "技能配置 (6键):",
-        [242, 210, 118, 255],
-    );
-    iy += 15.0 * scale;
-    for sk in &world.hero.skills {
-        let ir = 7.5 * scale;
-        let drew = draw_round_skill_icon(
+    for (i, &cls) in HeroClass::ALL.iter().enumerate() {
+        let ry = list_y + i as f32 * (row_h + row_gap);
+        let sel = i == ui.cursor;
+        let ac = rgba_u8(cls.accent_rgba());
+        let slot_key = if sel {
+            "menu:slot_glow"
+        } else {
+            "menu:slot_base"
+        };
+        let drew_slot = draw_menu_sprite(
             hud,
             ui_sprites,
-            sk.power_sno,
-            rx + 12.0 * scale + ir,
-            iy + ir - 1.0,
-            ir,
-            rgba_u8(sk.color),
-        );
-        hud.text(
-            if drew {
-                rx + 16.0 * scale + ir * 2.0
+            slot_key,
+            lx,
+            ry,
+            list_w,
+            row_h,
+            if sel {
+                [255, 245, 235, 255]
             } else {
-                rx + 12.0 * scale
+                [215, 210, 205, 232]
             },
-            iy,
-            sc * 0.74,
-            &format!(
-                "{} ({})",
-                truncate_chars(&sk.name, 7),
-                sk.effect.kind_label_zh()
-            ),
-            rgba_u8(sk.color),
         );
-        iy += 16.5 * scale;
+        if !drew_slot {
+            hud.rect(
+                lx,
+                ry,
+                list_w,
+                row_h,
+                if sel {
+                    [74, 22, 18, 235]
+                } else {
+                    [16, 13, 14, 210]
+                },
+            );
+            hud.rect_outline(
+                lx,
+                ry,
+                list_w,
+                row_h,
+                if sel { 1.6 } else { 0.9 },
+                if sel {
+                    [248, 204, 108, 255]
+                } else {
+                    [82, 68, 52, 180]
+                },
+            );
+        }
+        let pr = (row_h * 0.40).clamp(10.0, 16.0 * scale);
+        let px_c = lx + 8.0 * scale + pr;
+        let py_c = ry + row_h * 0.5;
+        let has_p = draw_class_portrait(
+            hud,
+            ui_sprites,
+            cls,
+            px_c,
+            py_c,
+            pr,
+            if sel { [255, 224, 136, 255] } else { ac },
+        );
+        let tx = if has_p {
+            px_c + pr + 7.0 * scale
+        } else {
+            lx + 10.0 * scale
+        };
+        let name_col = if sel {
+            [255, 244, 212, 255]
+        } else {
+            [218, 208, 190, 245]
+        };
+        hud.text(
+            tx + 1.0,
+            ry + row_h * 0.16 + 1.0,
+            sc * 0.90,
+            cls.name_zh(),
+            [8, 4, 4, 235],
+        );
+        hud.text(tx, ry + row_h * 0.16, sc * 0.90, cls.name_zh(), name_col);
+        let sub_tag = format!("{} · {}", cls.primary_attr_zh(), cls.resource_name_zh());
+        hud.text(
+            tx,
+            ry + row_h * 0.56,
+            sc * 0.68,
+            &sub_tag,
+            if sel { ac } else { [158, 150, 138, 220] },
+        );
     }
 
+    // 3. Center hero showcase flanking arrows (`◀` / `▶`) — leaves center 3D hero completely clear
+    let ar_w = 15.0 * scale;
+    let ar_h = 28.0 * scale;
+    let ar_y = sh * 0.45 - ar_h * 0.5;
+    let left_edge = lx + list_w + 10.0 * scale;
+    let rw = (198.0 * scale).min(sw * 0.305);
+    let rx = sw - rw - 14.0 * scale;
+    let right_edge = rx - 10.0 * scale;
+    if right_edge - left_edge > 80.0 * scale {
+        draw_menu_sprite(
+            hud,
+            ui_sprites,
+            "menu:arrow_l",
+            left_edge,
+            ar_y,
+            ar_w,
+            ar_h,
+            [240, 218, 185, 185],
+        );
+        draw_menu_sprite(
+            hud,
+            ui_sprites,
+            "menu:arrow_r",
+            right_edge - ar_w,
+            ar_y,
+            ar_w,
+            ar_h,
+            [240, 218, 185, 185],
+        );
+    }
+
+    // 4. Right Gothic Hero Card crowned by Blizzard's sculpted 3D Class Crest + colored energy glow
+    let cls = HeroClass::from_index(ui.cursor);
+    let ac = rgba_u8(cls.accent_rgba());
+    let crest_key = format!("menu:crest_{}", cls.id().to_ascii_lowercase());
+    let crest_h = 92.0 * scale;
+    let crest_y = 10.0 * scale;
+    let card_y = crest_y + crest_h * 0.66;
+    let card_h = (sh - card_y - 78.0 * scale).max(200.0 * scale);
+
+    // Dark gothic slate body (Blizzard Console frame + subtle stone trim)
+    hud.rect(rx, card_y, rw, card_h, [11, 8, 10, 222]);
+    let drew_vf = draw_menu_sprite(
+        hud,
+        ui_sprites,
+        "menu:video_frame",
+        rx - 2.0,
+        card_y - 2.0,
+        rw + 4.0,
+        card_h + 4.0,
+        [235, 225, 212, 235],
+    );
+    if !drew_vf {
+        hud.rect_outline(rx, card_y, rw, card_h, 1.8, [132, 102, 58, 225]);
+        hud.rect_outline(
+            rx + 3.0,
+            card_y + 3.0,
+            rw - 6.0,
+            card_h - 6.0,
+            1.0,
+            [116, 26, 20, 210],
+        );
+    }
+    // Sculpted 3D Class Crest floats dramatically across the top edge of the card
+    let drew_crest = draw_menu_sprite(
+        hud,
+        ui_sprites,
+        &crest_key,
+        rx - 4.0,
+        crest_y,
+        rw + 8.0,
+        crest_h,
+        [255, 255, 255, 255],
+    );
+
+    let mut iy = if drew_crest {
+        crest_y + crest_h + 2.0 * scale
+    } else {
+        card_y + 12.0 * scale
+    };
+    let cls_title = cls.name_zh();
+    let ctw = hud.measure_text(cls_title, scale * 1.12);
+    hud.text(
+        rx + (rw - ctw) * 0.5 + 1.2,
+        iy + 1.2,
+        scale * 1.12,
+        cls_title,
+        [8, 4, 4, 240],
+    );
+    hud.text(
+        rx + (rw - ctw) * 0.5,
+        iy,
+        scale * 1.12,
+        cls_title,
+        [252, 222, 146, 255],
+    );
+    iy += 20.0 * scale;
+
+    let meta_line = format!(
+        "主属性 {}  ·  资源 {}",
+        cls.primary_attr_zh(),
+        cls.resource_name_zh()
+    );
+    let mw = hud.measure_text(&meta_line, sc * 0.78);
+    hud.text(rx + (rw - mw) * 0.5, iy, sc * 0.78, &meta_line, ac);
+    iy += 15.0 * scale;
+
+    let div_w = rw - 20.0 * scale;
+    if !draw_menu_sprite(
+        hud,
+        ui_sprites,
+        "menu:divider",
+        rx + 10.0 * scale,
+        iy,
+        div_w,
+        12.0 * scale,
+        [240, 222, 182, 230],
+    ) {
+        hud.rect(
+            rx + 12.0 * scale,
+            iy + 4.0,
+            div_w - 4.0,
+            1.0,
+            [140, 108, 56, 200],
+        );
+    }
+    iy += 14.0 * scale;
+
+    let (pname, pdesc) = cls.passive_zh();
+    hud.text(
+        rx + 12.0 * scale,
+        iy,
+        sc * 0.80,
+        &format!("职业被动 · {pname}"),
+        [152, 230, 174, 255],
+    );
+    iy += 15.0 * scale;
+    draw_wrapped_text(
+        hud,
+        rx + 12.0 * scale,
+        iy,
+        rw - 24.0 * scale,
+        sc * 0.72,
+        pdesc,
+        [214, 206, 192, 245],
+    );
+    iy += 34.0 * scale;
+
+    // Compact horizontal Switch 6-button round skill strip
+    hud.text(
+        rx + 12.0 * scale,
+        iy,
+        sc * 0.78,
+        "初始六键技能配置",
+        [240, 208, 126, 248],
+    );
+    iy += 15.0 * scale;
+    let binds = ["A", "X", "B", "R1", "L2", "R2"];
+    let n_sk = world.hero.skills.len().min(6);
+    if n_sk > 0 {
+        let strip_w = rw - 20.0 * scale;
+        let pitch = strip_w / 6.0;
+        let ir = (pitch * 0.42).clamp(8.5 * scale, 12.0 * scale);
+        for (si, sk) in world.hero.skills.iter().take(6).enumerate() {
+            let sx = rx + 10.0 * scale + (si as f32 + 0.5) * pitch;
+            let sy = iy + ir + 1.0;
+            draw_round_skill_icon(hud, ui_sprites, sk.power_sno, sx, sy, ir, rgba_u8(sk.color));
+            let bw = hud.measure_text(binds[si], sc * 0.56);
+            hud.text(
+                sx - bw * 0.5,
+                sy + ir + 2.0 * scale,
+                sc * 0.56,
+                binds[si],
+                [214, 204, 182, 235],
+            );
+        }
+        iy += ir * 2.0 + 16.0 * scale;
+        // 2-column compact skill name legend (3 rows)
+        let col_w = (rw - 24.0 * scale) * 0.5;
+        for (si, sk) in world.hero.skills.iter().take(6).enumerate() {
+            let c = si % 2;
+            let r = si / 2;
+            let tx = rx + 12.0 * scale + c as f32 * col_w;
+            let ty = iy + r as f32 * 14.0 * scale;
+            if ty + 12.0 * scale < card_y + card_h - 32.0 * scale {
+                hud.text(
+                    tx,
+                    ty,
+                    sc * 0.68,
+                    &format!("{} {}", binds[si], truncate_chars(&sk.name, 5)),
+                    rgba_u8(sk.color),
+                );
+            }
+        }
+    }
+
+    // Save badge strip inside bottom of right card (when save exists)
     if ui.has_save {
-        iy += 4.0 * scale;
-        hud.text(
+        let sy = card_y + card_h - 34.0 * scale;
+        let bsz = 18.0 * scale;
+        let drew_b = draw_menu_sprite(
+            hud,
+            ui_sprites,
+            "menu:diablo_badge",
             rx + 10.0 * scale,
-            iy,
-            sc * 0.70,
+            sy - 2.0,
+            bsz,
+            bsz,
+            [255, 255, 255, 255],
+        );
+        hud.text(
+            rx + if drew_b { 32.0 * scale } else { 12.0 * scale },
+            sy + 1.0 * scale,
+            sc * 0.72,
             &format!(
-                "存档: Lv.{} · {}G · 击杀 {}",
+                "Lv.{} · {}G · {}杀",
                 world.hero.level, world.hero.inventory.gold, world.hero.kills
             ),
-            [184, 212, 168, 235],
+            [248, 218, 128, 250],
         );
     }
 
-    // Bottom CTA button(s)
-    let bsc = scale * if sw <= 660.0 { 0.86 } else { 0.92 };
-    let ch = 30.0 * scale;
-    let cy = sh - 42.0 * scale;
+    // Ornate gold bottom flourish along bottom edge of right card
+    draw_menu_sprite(
+        hud,
+        ui_sprites,
+        "menu:flourish",
+        rx + 6.0 * scale,
+        card_y + card_h - 14.0 * scale,
+        rw - 12.0 * scale,
+        14.0 * scale,
+        [242, 224, 184, 235],
+    );
+
+    // 5. Bottom Center: Authentic Embossed Crimson Diablo III CTA Button(s)
+    let bsc = scale * if sw <= 660.0 { 0.88 } else { 0.94 };
+    let ch = 36.0 * scale;
+    let cy = sh - 62.0 * scale;
     if ui.has_save {
-        let cont = format!("▶ 继续冒险 · {} (A/Enter)", cls.name_zh());
+        let cont = format!("继续冒险 · {}", cls.name_zh());
         let new_lbl = if ui.confirm_new_game {
-            "⚠ 再按 X/N 确认清档重开"
+            "再按 X 确认清档"
         } else {
-            "新游戏 (X/N)"
+            "新游戏 (X)"
         };
-        let cw1 = hud.measure_text(&cont, bsc) + 26.0 * scale;
-        let cw2 = hud.measure_text(new_lbl, bsc) + 24.0 * scale;
+        let cw1 = (hud.measure_text(&cont, bsc) + 46.0 * scale).max(190.0 * scale);
+        let cw2 = (hud.measure_text(new_lbl, bsc) + 34.0 * scale).max(120.0 * scale);
         let gap = 14.0 * scale;
         let x1 = (sw - (cw1 + gap + cw2)) * 0.5;
         let x2 = x1 + cw1 + gap;
-        hud.rect(x1, cy, cw1, ch, [88, 24, 20, 240]);
-        hud.rect_outline(x1, cy, cw1, ch, 1.8, [242, 198, 92, 255]);
-        hud.text(
-            x1 + 13.0 * scale,
-            cy + 7.0 * scale,
-            bsc,
-            &cont,
-            [255, 244, 216, 255],
-        );
-        let (nbg, nrim) = if ui.confirm_new_game {
-            ([142, 22, 22, 245], [255, 112, 92, 255])
-        } else {
-            ([34, 34, 40, 235], [156, 148, 134, 225])
-        };
-        hud.rect(x2, cy, cw2, ch, nbg);
-        hud.rect_outline(x2, cy, cw2, ch, 1.4, nrim);
-        hud.text(
-            x2 + 12.0 * scale,
-            cy + 7.0 * scale,
-            bsc,
+        draw_gothic_button(hud, ui_sprites, x1, cy, cw1, ch, &cont, bsc, true, true);
+        draw_gothic_button(
+            hud,
+            ui_sprites,
+            x2,
+            cy,
+            cw2,
+            ch,
             new_lbl,
-            [244, 236, 220, 255],
+            bsc * 0.92,
+            ui.confirm_new_game,
+            ui.confirm_new_game,
         );
     } else {
-        let cta = format!("▶  以{}开始新游戏  (A / Enter)", cls.name_zh());
-        let cw = hud.measure_text(&cta, bsc) + 32.0 * scale;
+        let cta = format!("以 {} 开始冒险", cls.name_zh());
+        let cw = (hud.measure_text(&cta, bsc) + 56.0 * scale).max(226.0 * scale);
         let cx = (sw - cw) * 0.5;
-        hud.rect(cx, cy, cw, ch, [88, 24, 20, 240]);
-        hud.rect_outline(cx, cy, cw, ch, 1.8, [242, 198, 92, 255]);
-        hud.text(
-            cx + 16.0 * scale,
-            cy + 7.0 * scale,
-            bsc,
-            &cta,
-            [255, 244, 216, 255],
-        );
+        draw_gothic_button(hud, ui_sprites, cx, cy, cw, ch, &cta, bsc, true, true);
     }
+
+    // 6. Bottom Switch / Console Button Prompt Strip
+    let legend = if ui.has_save {
+        "[A] 继续冒险    [↑↓] 切换职业    [X] 重新开始    [B] 退出"
+    } else {
+        "[A] 开始冒险    [↑↓] 选择英雄职业    [B] 退出"
+    };
+    let lsc = scale * 0.70;
+    let ltw = hud.measure_text(legend, lsc);
+    hud.text(
+        (sw - ltw) * 0.5,
+        sh - 20.0 * scale,
+        lsc,
+        legend,
+        [206, 194, 170, 235],
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_world_map(
     hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
     ui: &UiState,
     world: &CombatWorld,
     qlog: &QuestLog,
@@ -1898,7 +2325,16 @@ fn draw_world_map(
     let ph = (sh * 0.78).min(470.0);
     let px = (sw - pw) * 0.5;
     let py = (sh - ph) * 0.5;
-    hud.panel(px, py, pw, ph, "庇护之地 · 世界地图与小站传送", scale);
+    draw_gothic_panel(
+        hud,
+        ui_sprites,
+        px,
+        py,
+        pw,
+        ph,
+        "庇护之地 · 世界地图与小站传送",
+        scale,
+    );
 
     // Parchment-toned dark map canvas
     let mx = px + 14.0 * scale;

@@ -20,6 +20,7 @@ pub const MINIMAP_SIZE: usize = 48;
 enum HudTexKind {
     Font,
     UiAtlas,
+    MenuAtlas,
     Minimap,
     Custom,
 }
@@ -51,6 +52,7 @@ pub struct HudRenderer {
     atlas: FontAtlas,
     font_tex: TextureId,
     ui_atlas_tex: Option<TextureId>,
+    menu_atlas_tex: Option<TextureId>,
     custom_tex: Option<TextureId>,
     minimap_tex: TextureId,
     sh_hud: ShaderId,
@@ -156,6 +158,7 @@ impl HudRenderer {
             atlas,
             font_tex,
             ui_atlas_tex: None,
+            menu_atlas_tex: None,
             custom_tex: None,
             minimap_tex,
             sh_hud,
@@ -176,6 +179,47 @@ impl HudRenderer {
 
     pub fn ui_atlas_id(&self) -> Option<TextureId> {
         self.ui_atlas_tex
+    }
+
+    /// Bind (or clear) the packed gothic menu/character-select 2DUI atlas (`ui/menu_atlas`).
+    pub fn set_menu_atlas(&mut self, tex: Option<TextureId>) {
+        self.menu_atlas_tex = tex;
+    }
+
+    pub fn menu_atlas_id(&self) -> Option<TextureId> {
+        self.menu_atlas_tex
+    }
+
+    pub fn has_menu_atlas(&self) -> bool {
+        self.menu_atlas_tex.is_some()
+    }
+
+    /// Draw a sprite from the packed gothic menu atlas (`ui/menu_atlas`).
+    pub fn menu_sprite(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        uv: [f32; 4],
+        color: [u8; 4],
+    ) -> bool {
+        if self.menu_atlas_tex.is_none() {
+            return false;
+        }
+        self.push_quad_tex(
+            HudTexKind::MenuAtlas,
+            x,
+            y,
+            x + w,
+            y + h,
+            uv[0],
+            uv[1],
+            uv[2],
+            uv[3],
+            color,
+        );
+        true
     }
 
     /// Bind (or clear) a temporary full-color RGBA texture (e.g. cutscene video frame).
@@ -638,6 +682,7 @@ impl HudRenderer {
             let tex = match b.tex {
                 HudTexKind::Font => self.font_tex,
                 HudTexKind::UiAtlas => self.ui_atlas_tex.unwrap_or(self.font_tex),
+                HudTexKind::MenuAtlas => self.menu_atlas_tex.unwrap_or(self.font_tex),
                 HudTexKind::Minimap => self.minimap_tex,
                 HudTexKind::Custom => self.custom_tex.unwrap_or(self.font_tex),
             };

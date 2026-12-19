@@ -39,7 +39,7 @@ use crate::preset::{
     resolve_area_title, resolve_hero_anims, resolve_hero_appearance_sno, resolve_monster_names,
     ALL_SUBSET_AREAS, HERO_WEAPON_APP_SNO, MONSTER_DEFS,
 };
-use crate::ui_atlas::{build_ui_atlas, UI_ATLAS_KEY};
+use crate::ui_atlas::{build_menu_atlas, build_ui_atlas, UI_ATLAS_KEY, UI_MENU_ATLAS_KEY};
 use crate::video::{build_video_pack_from_casc, VideoPack, PACK_VIDEO_FILE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,14 +122,14 @@ impl PackOptions {
             PackProfile::Rk3326 => Self {
                 mode: PackMode::Subset,
                 profile,
-                max_tex_dim: 256,
-                lightmap_max_dim: 256,
-                floor_bake_size: 512,
+                max_tex_dim: 512,
+                lightmap_max_dim: 512,
+                floor_bake_size: 1024,
                 chunk_size: 120.0,
-                scene_qem_ratio: 0.55,
-                scene_qem_err: 0.45,
-                prop_qem_ratio: 0.65,
-                prop_qem_err: 0.18,
+                scene_qem_ratio: 0.72,
+                scene_qem_err: 0.18,
+                prop_qem_ratio: 0.80,
+                prop_qem_err: 0.10,
                 locale: None,
                 limit_scenes: None,
                 split_gzla: false,
@@ -138,14 +138,14 @@ impl PackOptions {
             PackProfile::H700 => Self {
                 mode: PackMode::Subset,
                 profile,
-                max_tex_dim: 256,
+                max_tex_dim: 512,
                 lightmap_max_dim: 512,
                 floor_bake_size: 1024,
                 chunk_size: 120.0,
-                scene_qem_ratio: 0.65,
-                scene_qem_err: 0.22,
-                prop_qem_ratio: 0.75,
-                prop_qem_err: 0.12,
+                scene_qem_ratio: 0.78,
+                scene_qem_err: 0.14,
+                prop_qem_ratio: 0.85,
+                prop_qem_err: 0.08,
                 locale: None,
                 limit_scenes: None,
                 split_gzla: false,
@@ -735,6 +735,7 @@ pub fn build_pack<P: AsRef<Path>>(
         t_dec.elapsed().as_secs_f32()
     );
 
+    let mut all_ui_sprites = Vec::new();
     if let Some(ui) = build_ui_atlas(&arc, &cat_summary.catalog.skill_catalog()) {
         eprintln!(
             "Pack: built Console/Switch 2DUI atlas ({}x{}, {} unique frames, {} sprites, {} exact skill icons)",
@@ -744,8 +745,21 @@ pub fn build_pack<P: AsRef<Path>>(
             ui.sprites.len(),
             ui.matched_skills
         );
-        cat_summary.catalog.set_ui_sprites(&ui.sprites);
+        all_ui_sprites.extend(ui.sprites);
         decoded.push((UI_ATLAS_KEY.to_string(), ui.texture, true));
+    }
+    if let Some(menu) = build_menu_atlas(&arc) {
+        eprintln!(
+            "Pack: built Gothic menu/character-select 2DUI atlas ({}x{}, {} sprites)",
+            menu.texture.width,
+            menu.texture.height,
+            menu.sprites.len()
+        );
+        all_ui_sprites.extend(menu.sprites);
+        decoded.push((UI_MENU_ATLAS_KEY.to_string(), menu.texture, true));
+    }
+    if !all_ui_sprites.is_empty() {
+        cat_summary.catalog.set_ui_sprites(&all_ui_sprites);
     }
 
     // Parallel ETC2 mipchain encoding using std::thread::scope (zero external threading crate).
