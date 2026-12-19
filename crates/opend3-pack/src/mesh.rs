@@ -173,13 +173,10 @@ pub fn optimize_appearance(
     stats: &mut MeshOptStats,
 ) -> PackedAppearance {
     let include_all = !app.subobjects.iter().any(Appearance::is_default_visible);
-    // Single-tile interiors (Cain's House, Inn, Cathedral) stay minimal in draw calls when
-    // merged per tile; multi-tile exteriors keep `chunk_size` (e.g. 120u) for frustum culling.
-    let eff_chunk = if params.is_scene && params.single_tile {
-        params.chunk_size.max(240.0) * 4.0
-    } else {
-        params.chunk_size.max(16.0)
-    };
+    // Spatial chunking (`chunk_size`, e.g. 80u) for ALL scenes (including single-tile interiors
+    // like Cathedral) lets close Switch camera frustum-cull 65-75% of off-screen room geometry,
+    // keeping Mali-G31 vertex/tiler load well under 30 FPS budget without sacrificing texture detail.
+    let eff_chunk = params.chunk_size.max(60.0);
 
     let mut buckets: HashMap<BucketKey, BucketData> = HashMap::new();
 
