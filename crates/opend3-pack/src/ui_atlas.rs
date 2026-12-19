@@ -17,7 +17,9 @@ use crate::catalog::{PackedSkillEntry, PackedUiSprite};
 
 pub const UI_ATLAS_KEY: &str = "ui/atlas";
 pub const UI_MENU_ATLAS_KEY: &str = "ui/menu_atlas";
+pub const FX_ATLAS_KEY: &str = "fx/atlas";
 pub const UI_ATLAS_DIM: u32 = 1024;
+pub const FX_ATLAS_DIM: u32 = 512;
 const PAD: u32 = 2;
 
 struct ShelfPacker {
@@ -843,6 +845,75 @@ pub fn build_menu_atlas(arc: &CascArchive) -> Option<BuiltMenuAtlas> {
         }
     }
 
+    // 9. Official horned demon-skull Boss & Enemy Health Bars (2DUIBossBar = 37021)
+    if let Some((dec, frames)) = load_ui_tex(arc, 37021) {
+        for (key, fname, dw, dh, tight_crop) in [
+            ("menu:boss_frame", "RareHealthbar", 256u32, 62u32, true),
+            (
+                "menu:boss_fill",
+                "ObjectiveMeter_Fill_Full_red",
+                210,
+                20,
+                true,
+            ),
+            (
+                "menu:enemy_bar_base",
+                "EnemyHealthbar_Static_Base",
+                168,
+                26,
+                true,
+            ),
+            (
+                "menu:enemy_bar_fill",
+                "EnemyHealthbar_Static_Full",
+                154,
+                14,
+                true,
+            ),
+        ] {
+            if let Some(fr) = find_frame(&frames, fname) {
+                let b = if tight_crop {
+                    alpha_bbox_uv(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 14)
+                } else {
+                    [fr.u0, fr.v0, fr.u1, fr.v1]
+                };
+                if let Some(uv) = packer.blit_crop(&dec, b[0], b[1], b[2], b[3], dw, dh, false) {
+                    push_sp(key, uv);
+                }
+            }
+        }
+    }
+
+    // 10. Official Story NPC Portraits for non-blocking Voice Bar (2DUIPortraits = 37056)
+    if let Some((dec, frames)) = load_ui_tex(arc, 37056) {
+        for (key, fname) in [
+            ("menu:npc_leah", "Portrait_Leah"),
+            ("menu:npc_cain", "Portrait_Cain"),
+            ("menu:npc_sking", "Portrait_Skeletonking"),
+            ("menu:npc_blacksmith", "Portrait_Blacksmith_Jornham"),
+        ] {
+            if let Some(fr) = find_frame(&frames, fname) {
+                if let Some(uv) = packer.blit_crop(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 56, 56, true) {
+                    push_sp(key, uv);
+                }
+            }
+        }
+    }
+
+    // 11. Official Golden Quest Alert Exclamation Diamond (2DUIQuestAlert = 37057)
+    if let Some((dec, frames)) = load_ui_tex(arc, 37057) {
+        let (fu0, fv0, fu1, fv1) = frames
+            .first()
+            .map(|f| (f.u0, f.v0, f.u1, f.v1))
+            .unwrap_or((0.0, 0.0, 1.0, 1.0));
+        let tight = alpha_bbox_uv(&dec, fu0, fv0, fu1, fv1, 14);
+        if let Some(uv) =
+            packer.blit_crop(&dec, tight[0], tight[1], tight[2], tight[3], 40, 40, false)
+        {
+            push_sp("menu:quest_alert", uv);
+        }
+    }
+
     if sprites.is_empty() {
         return None;
     }
@@ -850,6 +921,133 @@ pub fn build_menu_atlas(arc: &CascArchive) -> Option<BuiltMenuAtlas> {
     Some(BuiltMenuAtlas {
         texture: packer.finish(),
         sprites,
+    })
+}
+
+/// Build the `512×512` (`4×4` grid of `128×128` tiles) hardware-ETC2 VFX flipbook/sprite atlas
+/// (`fx/atlas`, ~341 KiB VRAM) from real Blizzard CASC VFX textures: fire/plasma rings, smoke,
+/// sparks, curved weapon slash ribbons, arcane trails, lightning, blood spray, ground blood &
+/// scorch decals, and bouncing bone-shatter shards.
+pub fn build_fx_atlas(arc: &CascArchive) -> Option<DecodedTexture> {
+    const TILE: u32 = 128;
+    const DIM: u32 = FX_ATLAS_DIM;
+    let mut rgba = vec![0u8; (DIM as usize) * (DIM as usize) * 4];
+    let mut loaded = 0usize;
+
+    // `(tile_idx, sno_id, tintable_luma, edge_feather, full_color_decal)`
+    // `tintable_luma = true` normalizes chromatic CASC effects toward bright neutral RGB so
+    // any class/elemental vertex tint lights up vividly without muddying complementary colors.
+    let specs: &[(u32, i32, bool, bool, bool)] = &[
+        (0, 90157, true, true, false), // Glow: a1dun_Leor_Fire_Gutter_Light_Glow
+        (1, 472094, true, true, false), // Ring: flash_firePlasmaRing_blend
+        (2, 366500, true, true, false), // FireCloud: DH_clusterArrow_teal_fireCloud4_alpha
+        (3, 357429, true, true, false), // Smoke: X1_Monk_Epiphany_Fire_LookSmoke
+        (4, 355132, true, true, false), // Sparks: X1_Crusader_SteedCharge_Sparks_Fire
+        (5, 441612, true, true, false), // HitSpark: P4_CannibalBarbarian_WeaponThrow_HitFX_Sparks01
+        (6, 216151, true, false, false), // SlashTrail: Barbarian_callOfTheAncients_glow_trailDiff_crimson
+        (7, 162015, true, false, false), // Whirlwind: Barbarian_Whirlwind_swirlyRune_break_trail
+        (8, 170490, true, false, false), // ArcaneTrail: arcane_galaxyTrails_Alpha_indigo
+        (9, 179384, true, true, false),  // Lightning: a2dun_zolt_teslatower_FX_1_lightning
+        (10, 349554, false, true, false), // BloodSpray: x1_adria_bloodSpray_04_reverse
+        (11, 37993, false, true, true),  // BloodDecal: BloodSplatter_ground
+        (12, 410346, false, true, true), // ScorchDecal: p1_DH_elementalArrow_fire_groundBurn
+        (13, 291653, true, true, false), // Dust: x1_Westm_Fire_TileSmoke
+        (14, 37991, true, true, false),  // BoneShard: high-contrast shatter splinters
+    ];
+
+    for &(tile_idx, sno_id, tintable, feather, is_decal) in specs {
+        let Ok(raw) = arc.read_sno(sno_id) else {
+            continue;
+        };
+        let Ok(dec) = decode_texture_sno(&raw, 256) else {
+            continue;
+        };
+        loaded += 1;
+        let ox = (tile_idx % 4) * TILE;
+        let oy = (tile_idx / 4) * TILE;
+        let sw = dec.width.max(1) as f32;
+        let sh = dec.height.max(1) as f32;
+        for dy in 0..TILE {
+            let fy = (dy as f32 + 0.5) / TILE as f32;
+            let sy = fy * sh - 0.5;
+            for dx in 0..TILE {
+                let fx = (dx as f32 + 0.5) / TILE as f32;
+                let sx = fx * sw - 0.5;
+                let px = sample_bilinear(&dec, sx, sy);
+                let mut r = px[0] as f32 / 255.0;
+                let mut g = px[1] as f32 / 255.0;
+                let mut b = px[2] as f32 / 255.0;
+                let src_a = px[3] as f32 / 255.0;
+                let peak = r.max(g).max(b);
+                let mut a = if is_decal {
+                    if dec.has_alpha {
+                        src_a
+                    } else {
+                        peak
+                    }
+                } else if dec.has_alpha && src_a < 0.99 {
+                    (src_a * 0.65 + peak * 0.35).clamp(0.0, 1.0)
+                } else {
+                    peak
+                };
+                if tintable {
+                    // Blend toward high-value neutral luminance so vertex color controls hue cleanly.
+                    r = (peak * 0.86 + r * 0.14).clamp(0.0, 1.0);
+                    g = (peak * 0.86 + g * 0.14).clamp(0.0, 1.0);
+                    b = (peak * 0.86 + b * 0.14).clamp(0.0, 1.0);
+                }
+                if feather {
+                    let rx = fx * 2.0 - 1.0;
+                    let ry = fy * 2.0 - 1.0;
+                    let rad = (rx * rx + ry * ry).sqrt();
+                    let edge = ((1.0 - rad) / 0.16).clamp(0.0, 1.0);
+                    a *= edge;
+                    if !is_decal {
+                        r *= edge;
+                        g *= edge;
+                        b *= edge;
+                    }
+                } else {
+                    // Ribbon trails fade gently on top/bottom edges (y) while staying continuous along x.
+                    let edge_y = (1.0 - (fy * 2.0 - 1.0).abs()) / 0.16;
+                    let edge_x = (1.0 - (fx * 2.0 - 1.0).abs()) / 0.10;
+                    let edge = edge_y.clamp(0.0, 1.0) * edge_x.clamp(0.0, 1.0);
+                    a *= edge;
+                    r *= edge;
+                    g *= edge;
+                    b *= edge;
+                }
+                let di = (((oy + dy) * DIM + (ox + dx)) as usize) * 4;
+                rgba[di] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+                rgba[di + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+                rgba[di + 2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+                rgba[di + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    // Tile 15: crisp procedural radial glow for rain streaks & ambient dust motes.
+    let ox = 3 * TILE;
+    let oy = 3 * TILE;
+    for dy in 0..TILE {
+        let gy = (dy as f32 + 0.5) / TILE as f32 * 2.0 - 1.0;
+        for dx in 0..TILE {
+            let gx = (dx as f32 + 0.5) / TILE as f32 * 2.0 - 1.0;
+            let r = (gx * gx + gy * gy).sqrt().min(1.0);
+            let v = ((1.0 - r).powf(2.1) * 255.0).round() as u8;
+            let di = (((oy + dy) * DIM + (ox + dx)) as usize) * 4;
+            rgba[di..di + 4].copy_from_slice(&[v, v, v, v]);
+        }
+    }
+
+    if loaded == 0 {
+        return None;
+    }
+    Some(DecodedTexture {
+        width: DIM,
+        height: DIM,
+        rgba,
+        has_alpha: true,
     })
 }
 

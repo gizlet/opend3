@@ -23,10 +23,11 @@ use opend3_pack::{
 };
 use opend3_render::hud::MINIMAP_SIZE;
 use opend3_render::math::{
-    from_quat_pos_scale, mul_mat4, project_to_screen, rotation_z, translation, Mat4,
+    from_quat_pos_scale, mul_mat4, project_to_screen, rotation_z, shadow_projection_matrix,
+    translation, Mat4,
 };
 use opend3_render::particles::{
-    ParticleQuad, ParticleSystem, MAX_PARTICLES_DESKTOP, MAX_PARTICLES_HANDHELD,
+    fx_tile, ParticleQuad, ParticleSystem, MAX_PARTICLES_DESKTOP, MAX_PARTICLES_HANDHELD,
 };
 use opend3_render::skin::{SkinInstance, SkinTemplate};
 use opend3_render::{CullSphere, DrawCall, FrameStats, FxBeam, FxOrb, GpuAppearance, Renderer};
@@ -1243,12 +1244,14 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     let mut ui_sprites: HashMap<String, [f32; 4]> = HashMap::new();
     let mut has_ui_atlas = false;
     let mut has_menu_atlas = false;
+    let mut has_fx_atlas = false;
     if let WorldSource::Pack(pack) = &source {
         for sp in pack.catalog.ui_sprites() {
             ui_sprites.insert(sp.key, [sp.u0, sp.v0, sp.u1, sp.v1]);
         }
         has_ui_atlas = renderer.load_ui_atlas(&mut gpu, &pack.textures);
         has_menu_atlas = renderer.load_menu_atlas(&mut gpu, &pack.textures);
+        has_fx_atlas = renderer.load_fx_atlas(&mut gpu, &pack.textures);
     }
 
     let view_max_tex = opts.max_tex.unwrap_or(512);
@@ -1428,7 +1431,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         );
     }
     eprintln!(
-        "World `{}`: {} tiles, {} walkable squares, {} props ({} animated), {} monsters, clips={}, ui_sprites={} (atlas={}, menu={}), font=`{}`, etc2_hw={}",
+        "World `{}`: {} tiles, {} walkable squares, {} props ({} animated), {} monsters, clips={}, ui_sprites={} (atlas={}, menu={}, fx={}), font=`{}`, etc2_hw={}",
         area_gpu.area_title,
         world.nav.tiles.len(),
         world.nav.walkable_count(),
@@ -1439,6 +1442,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         ui_sprites.len(),
         has_ui_atlas,
         has_menu_atlas,
+        has_fx_atlas,
         renderer.hud.font_name(),
         gpu.caps().supports_etc2
     );
@@ -1592,6 +1596,45 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         world.hero.skill_runes[0] = 1;
         world.hero.skill_runes[3] = 2;
         world.not_ready_msg = Some(("该技能尚未就绪。".to_string(), 1.3));
+        if world.active_boss().is_some() {
+            world.show_voice_banner(
+                "骷髅王李奥瑞克",
+                "menu:npc_sking",
+                "愚蠢的凡人！你们竟敢踏入我的王座殿堂？",
+                8.0,
+            );
+            if let Some(b) = world.active_boss() {
+                let bp = b.pos;
+                world.popups.push(opend3_sim::combat::DamagePopup {
+                    pos: [bp[0] + 1.8, bp[1] - 1.2, bp[2] + 9.5],
+                    vel: [2.0, -1.0, 12.0],
+                    value: 486,
+                    kind: PopupKind::Crit,
+                    color: None,
+                    age: 0.08,
+                    max_age: 0.9,
+                });
+                world.popups.push(opend3_sim::combat::DamagePopup {
+                    pos: [bp[0] - 2.2, bp[1] + 1.5, bp[2] + 8.2],
+                    vel: [-2.0, 1.5, 9.5],
+                    value: 172,
+                    kind: PopupKind::Normal,
+                    color: Some([255, 196, 122, 255]),
+                    age: 0.16,
+                    max_age: 0.8,
+                });
+            }
+        } else {
+            world.show_voice_banner(
+                "莉亚",
+                "menu:npc_leah",
+                "坠星击中了大教堂！凯恩叔叔一定还在下面，快随我前去。",
+                8.0,
+            );
+        }
+        if let Some(vb) = world.voice_banner.as_mut() {
+            vb.age = 0.6;
+        }
     }
     if opts.start_title && opts.ui_panel.is_none() {
         ui.open(UiPanel::Title, &mut world);
@@ -2495,6 +2538,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                                 if need_boss {
                                     spawn_configured_boss(&mut world, boss_def.as_ref());
                                 }
+                                trigger_area_voice_banner(&mut world);
                                 particles.clear();
                                 prewarm_particles(
                                     &mut particles,
@@ -2604,14 +2648,23 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         }
         if world.pending_boss_phase_event.take() == Some(1) {
             let lines = build_dialogue_lines(&dialogues, "sk_taunt", world.hero.class);
-            if let Some(vk) = qlog.start_dialogue(lines, None).map(str::to_string) {
+            let taunt_text = lines
+                .first()
+                .map(|l| l.text.clone())
+                .unwrap_or_else(|| "愚蠢的凡人！你们竟敢踏入李奥瑞克王的领地？".to_string());
+            if let Some(vk) = lines
+                .first()
+                .map(|l| l.voice_key.clone())
+                .filter(|k| !k.is_empty())
+            {
                 let aud_pack = match &source {
                     WorldSource::Pack(pack) => pack.audio.as_ref(),
                     WorldSource::Casc(_) => None,
                 };
                 audio.play_voice_key(&vk, aud_pack);
             }
-            ui.open(UiPanel::Dialogue, &mut world);
+            // Non-blocking Switch-style NPC voice banner so boss combat stays uninterrupted!
+            world.show_voice_banner("骷髅王李奥瑞克", "menu:npc_sking", taunt_text, 6.2);
         }
 
         reveal_minimap(&mut area_gpu.explored, world.hero.pos, 60.0);
@@ -3179,6 +3232,25 @@ fn render_frame(
         }
     }
 
+    let shadow_sun = [frame.sun_dir[0], frame.sun_dir[1], frame.sun_dir[2]];
+    let mut nearest_shadow_monsters: Vec<(f32, u32)> = world
+        .monsters
+        .iter()
+        .filter(|m| m.is_alive() && !m.is_boss)
+        .filter_map(|m| {
+            let dx = m.pos[0] - world.hero.pos[0];
+            let dy = m.pos[1] - world.hero.pos[1];
+            let d2 = dx * dx + dy * dy;
+            (d2 <= 46.0 * 46.0).then_some((d2, m.id))
+        })
+        .collect();
+    nearest_shadow_monsters.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut shadow_monster_ids = [0u32; 4];
+    let shadow_monster_count = nearest_shadow_monsters.len().min(4);
+    for (idx, &(_, id)) in nearest_shadow_monsters.iter().take(4).enumerate() {
+        shadow_monster_ids[idx] = id;
+    }
+
     for m in &world.monsters {
         let weapon_sno = if m.is_boss {
             boss_def.map_or(-1, |b| b.weapon_app_sno)
@@ -3209,21 +3281,53 @@ fn render_frame(
                 use_lightmap: false,
                 lm_gain: 1.0,
             });
+            let cast_proj_shadow = m.is_alive()
+                && (m.is_boss || shadow_monster_ids[..shadow_monster_count].contains(&m.id));
+            let sproj = if cast_proj_shadow {
+                Some(shadow_projection_matrix(shadow_sun, m.pos[2]))
+            } else {
+                None
+            };
+            if let Some(sp) = sproj {
+                draws.push(DrawCall {
+                    appearance: &inst.appearance,
+                    model: mul_mat4(sp, model),
+                    tint: if m.is_boss {
+                        [0.015, 0.012, 0.024, 0.14]
+                    } else {
+                        [0.015, 0.012, 0.024, 0.16]
+                    },
+                    use_lightmap: false,
+                    lm_gain: -2.0,
+                });
+            }
             if weapon_sno > 0 {
                 if let (Some(wlocal), Some(wgpu)) =
                     (inst.right_weapon_local, weapon_apps.get(&weapon_sno))
                 {
+                    let wmodel = mul_mat4(model, wlocal);
                     draws.push(DrawCall {
                         appearance: wgpu,
-                        model: mul_mat4(model, wlocal),
+                        model: wmodel,
                         tint,
                         use_lightmap: false,
                         lm_gain: 1.0,
                     });
+                    if let Some(sp) = sproj {
+                        if m.is_boss {
+                            draws.push(DrawCall {
+                                appearance: wgpu,
+                                model: mul_mat4(sp, wmodel),
+                                tint: [0.015, 0.012, 0.024, 0.14],
+                                use_lightmap: false,
+                                lm_gain: -2.0,
+                            });
+                        }
+                    }
                 }
             }
             if m.is_alive() {
-                shadows.push((m.pos, 2.1 * m.scale()));
+                shadows.push((m.pos, if cast_proj_shadow { 1.55 } else { 2.1 } * m.scale()));
                 if m.is_boss {
                     let pulse = (now_sec as f32 * 3.4).sin() * 0.5 + 0.5;
                     let col = if m.boss_phase >= 3 {
@@ -3307,6 +3411,8 @@ fn render_frame(
     } else {
         [1.0, 1.0, 1.0, 1.0]
     };
+    let hero_sproj = shadow_projection_matrix(shadow_sun, world.hero.pos[2]);
+    let hero_shadow_tint = [0.015, 0.012, 0.025, 0.16];
     if let Some(hs) = hero_skin.as_deref() {
         let dye_flag = if hs.submesh_colors.is_empty() {
             1.0
@@ -3320,16 +3426,31 @@ fn render_frame(
             use_lightmap: false,
             lm_gain: dye_flag,
         });
+        draws.push(DrawCall {
+            appearance: &hs.appearance,
+            model: mul_mat4(hero_sproj, hero_model),
+            tint: hero_shadow_tint,
+            use_lightmap: false,
+            lm_gain: -2.0,
+        });
         if hero_weapon_sno > 0 {
             if let (Some(wlocal), Some(wgpu)) =
                 (hs.right_weapon_local, weapon_apps.get(&hero_weapon_sno))
             {
+                let wmodel = mul_mat4(hero_model, wlocal);
                 draws.push(DrawCall {
                     appearance: wgpu,
-                    model: mul_mat4(hero_model, wlocal),
+                    model: wmodel,
                     tint: hero_tint,
                     use_lightmap: false,
                     lm_gain: 1.0,
+                });
+                draws.push(DrawCall {
+                    appearance: wgpu,
+                    model: mul_mat4(hero_sproj, wmodel),
+                    tint: [0.015, 0.012, 0.025, 0.22],
+                    use_lightmap: false,
+                    lm_gain: -2.0,
                 });
             }
         }
@@ -3337,12 +3458,20 @@ fn render_frame(
             if let (Some(olocal), Some(ogpu)) =
                 (hs.left_weapon_local, weapon_apps.get(&hero_offhand_sno))
             {
+                let omodel = mul_mat4(hero_model, olocal);
                 draws.push(DrawCall {
                     appearance: ogpu,
-                    model: mul_mat4(hero_model, olocal),
+                    model: omodel,
                     tint: hero_tint,
                     use_lightmap: false,
                     lm_gain: 1.0,
+                });
+                draws.push(DrawCall {
+                    appearance: ogpu,
+                    model: mul_mat4(hero_sproj, omodel),
+                    tint: [0.015, 0.012, 0.025, 0.20],
+                    use_lightmap: false,
+                    lm_gain: -2.0,
                 });
             }
         }
@@ -3354,8 +3483,15 @@ fn render_frame(
             use_lightmap: false,
             lm_gain: 1.0,
         });
+        draws.push(DrawCall {
+            appearance: hstat,
+            model: mul_mat4(hero_sproj, hero_model),
+            tint: hero_shadow_tint,
+            use_lightmap: false,
+            lm_gain: -2.0,
+        });
     }
-    shadows.push((world.hero.pos, 2.4));
+    shadows.push((world.hero.pos, 1.85));
 
     for r in &world.rings {
         let t = (r.age / r.max_age.max(1e-4)).clamp(0.0, 1.0);
@@ -3367,6 +3503,35 @@ fn render_frame(
     let mut fx_beams = Vec::new();
     let mut fx_orbs = Vec::new();
     let pulse = (now_sec as f32 * 3.6).sin() * 0.5 + 0.5;
+    // 3D additive torch flame cores + warm atmospheric halos at each area light source.
+    for (li, al) in area_lights
+        .iter()
+        .filter(|l| l.area_id == world.area_id)
+        .enumerate()
+    {
+        if al.flicker < 0.08 && al.intensity < 0.7 {
+            continue;
+        }
+        let wave = (t_f * (6.2 + li as f32 * 1.9) + li as f32 * 2.3).sin();
+        let f = 1.0 + wave * al.flicker.max(0.08);
+        // Outer warm halo
+        fx_orbs.push(FxOrb {
+            pos: al.pos,
+            radius: (3.2 * f).clamp(2.2, 4.6),
+            color: [al.color[0], al.color[1] * 0.78, al.color[2] * 0.45, 0.36],
+        });
+        // Bright flickering flame core
+        fx_orbs.push(FxOrb {
+            pos: [al.pos[0], al.pos[1], al.pos[2] + 0.35 + wave * 0.14],
+            radius: (1.35 * f).clamp(0.95, 1.95),
+            color: [
+                (al.color[0] * 1.25).min(1.0),
+                (al.color[1] * 1.15).min(1.0),
+                (al.color[2] * 0.90 + 0.15).min(1.0),
+                0.78,
+            ],
+        });
+    }
     if world.hero.buff_timer > 0.0 || world.hero.shield_hp > 0.0 {
         let ac = world.hero.class.accent_rgba();
         fx_rings.push((
@@ -3613,6 +3778,7 @@ fn render_frame(
     let ui_scale: f32 = if sh <= 480 { 0.95 } else { 1.25 };
     draw_world_overlays(
         &mut renderer.hud,
+        ui_sprites,
         world,
         qlog,
         town_npcs,
@@ -3622,6 +3788,7 @@ fn render_frame(
         sw as f32,
         sh as f32,
         ui_scale,
+        now_sec,
         modal_blocks_hud,
     );
     if modal_blocks_hud {
@@ -3808,16 +3975,37 @@ fn build_hud(
         }
     }
 
-    // 2. Floating damage / heal / level-up numbers
+    // 2. Dynamic ballistic floating damage / crit / elemental / heal / level-up numbers
     for p in &world.popups {
         if let Some([sx, sy]) = project_to_screen(vp, p.pos, sw, sh) {
             let t = (p.age / p.max_age.max(1e-4)).clamp(0.0, 1.0);
             let alpha = ((1.0 - t * t) * 255.0).clamp(0.0, 255.0) as u8;
+            let punch = if p.age < 0.14 {
+                1.0 + (1.0 - p.age / 0.14) * 0.42
+            } else {
+                1.0
+            };
             let (text, pscale, col) = match p.kind {
-                PopupKind::Normal => (format!("{}", p.value), scale * 1.0, [248, 242, 224, alpha]),
-                PopupKind::Crit => (format!("{}!", p.value), scale * 1.32, [255, 208, 48, alpha]),
-                PopupKind::HeroHit => (format!("-{}", p.value), scale * 1.05, [255, 72, 68, alpha]),
-                PopupKind::Heal => (format!("+{}", p.value), scale * 1.15, [86, 238, 118, alpha]),
+                PopupKind::Normal => {
+                    let mut c = p.color.unwrap_or([248, 242, 224, alpha]);
+                    c[3] = alpha;
+                    (
+                        format!("{}", p.value),
+                        scale * (0.94 + (punch - 1.0) * 0.45),
+                        c,
+                    )
+                }
+                PopupKind::Crit => (
+                    format!("{}!", p.value),
+                    scale * 1.24 * punch,
+                    [255, 214, 52, alpha],
+                ),
+                PopupKind::HeroHit => (
+                    format!("-{}", p.value),
+                    scale * 1.04 * (0.92 + punch * 0.18),
+                    [255, 70, 66, alpha],
+                ),
+                PopupKind::Heal => (format!("+{}", p.value), scale * 1.12, [86, 238, 118, alpha]),
                 PopupKind::LevelUp => (
                     format!("升级 Lv.{}!", p.value),
                     scale * 1.45,
@@ -3825,19 +4013,19 @@ fn build_hud(
                 ),
                 PopupKind::Gold => (
                     format!("+{}G", p.value),
-                    scale * 0.95,
+                    scale * 0.94,
                     [255, 218, 72, alpha],
                 ),
             };
             let tw = hud.measure_text(&text, pscale);
-            hud.text(
-                sx - tw * 0.5 + 1.0,
-                sy + 1.0,
-                pscale,
-                &text,
-                [8, 8, 10, alpha],
-            );
-            hud.text(sx - tw * 0.5, sy, pscale, &text, col);
+            let tx = sx - tw * 0.5;
+            let out_col = [8, 6, 8, alpha];
+            let off = if p.kind == PopupKind::Crit { 1.4 } else { 1.0 };
+            hud.text(tx - off, sy, pscale, &text, out_col);
+            hud.text(tx + off, sy, pscale, &text, out_col);
+            hud.text(tx, sy - off, pscale, &text, out_col);
+            hud.text(tx, sy + off, pscale, &text, out_col);
+            hud.text(tx, sy, pscale, &text, col);
         }
     }
 
@@ -3929,59 +4117,81 @@ fn build_hud(
         );
     } else if let Some(b) = active_boss {
         let bname = b.boss_name.as_deref().unwrap_or("骷髅王");
-        let title = format!("◆ {bname} [P{}/3] ◆", b.boss_phase);
-        let bw = if sw <= 660 {
-            (204.0 * scale).min(swf * 0.36)
+        let title = format!("{bname} · 阶段 {}/3", b.boss_phase);
+        let frac = (b.hp / b.max_hp.max(1.0)).clamp(0.0, 1.0);
+        let fw = if sw <= 660 {
+            (238.0 * scale).min(swf * 0.44)
         } else {
-            (272.0 * scale).min(swf * 0.42)
+            (304.0 * scale).min(swf * 0.48)
         };
-        let bh = (13.0 * scale).round();
-        let bx = (swf - bw) * 0.5;
-        let by = top_sub_y + lh * 0.95 + 3.0;
-        let tw = hud.measure_text(&title, scale * 0.94);
-        hud.rect(
-            bx - 8.0,
-            top_sub_y,
-            bw + 16.0,
-            lh * 0.95 + bh + 10.0,
-            [14, 9, 11, 205],
-        );
-        hud.rect_outline(
-            bx - 8.0,
-            top_sub_y,
-            bw + 16.0,
-            lh * 0.95 + bh + 10.0,
-            1.6,
-            [232, 174, 70, 235],
+        let fh = (fw * 62.0 / 256.0).round();
+        let fx = (swf - fw) * 0.5;
+        let fy = top_sub_y + lh * 0.72;
+        let tw = hud.measure_text(&title, scale * 0.88);
+        hud.text(
+            (swf - tw) * 0.5 + 1.2,
+            top_sub_y + 1.2,
+            scale * 0.88,
+            &title,
+            [6, 4, 6, 235],
         );
         hud.text(
             (swf - tw) * 0.5,
-            top_sub_y + 2.0,
-            scale * 0.94,
+            top_sub_y,
+            scale * 0.88,
             &title,
-            [255, 198, 122, 255],
+            [255, 206, 118, 255],
         );
-        hud.rect(bx, by, bw, bh, [36, 11, 14, 235]);
-        let frac = (b.hp / b.max_hp.max(1.0)).clamp(0.0, 1.0);
-        let bar_col = if b.boss_phase >= 3 {
-            [232, 34, 28, 250]
+        let bar_tint = if b.boss_phase >= 3 {
+            [255, 90, 72, 255]
         } else if b.boss_phase == 2 {
-            [196, 48, 112, 250]
+            [240, 116, 210, 255]
         } else {
-            [198, 28, 36, 250]
+            [255, 255, 255, 255]
         };
-        hud.rect(bx, by, bw * frac, bh, bar_col);
-        hud.rect(bx + bw * 0.30, by, 1.5, bh, [255, 224, 140, 210]);
-        hud.rect(bx + bw * 0.65, by, 1.5, bh, [255, 224, 140, 210]);
-        let hp_txt = format!("{:.0} / {:.0}", b.hp, b.max_hp);
-        let hw = hud.measure_text(&hp_txt, scale * 0.74);
-        hud.text(
-            (swf - hw) * 0.5,
-            by + 0.5,
-            scale * 0.74,
-            &hp_txt,
-            [255, 248, 242, 250],
-        );
+        if let Some(&frame_uv) = ui_sprites.get("menu:boss_frame") {
+            let bx = fx + fw * 0.095;
+            let bw = fw * 0.81;
+            let by = fy + fh * 0.21;
+            let bh = fh * 0.24;
+            hud.menu_sprite(fx, fy, fw, fh, frame_uv, [255, 255, 255, 255]);
+            hud.rect(bx, by, bw, bh, [22, 7, 9, 220]);
+            if let Some(&fill_uv) = ui_sprites.get("menu:boss_fill") {
+                hud.menu_sprite_clipped_left(bx, by, bw, bh, fill_uv, frac, bar_tint);
+            } else {
+                hud.rect(bx, by, bw * frac, bh, [206, 28, 34, 250]);
+            }
+            hud.rect(bx + bw * 0.30, by, 1.5, bh, [255, 224, 140, 210]);
+            hud.rect(bx + bw * 0.65, by, 1.5, bh, [255, 224, 140, 210]);
+            let hp_txt = format!("{:.0} / {:.0}", b.hp, b.max_hp);
+            let hsc = scale * 0.62;
+            let hw = hud.measure_text(&hp_txt, hsc);
+            let hh = hud.text_height(hsc);
+            let hty = by + (bh - hh) * 0.5 - 0.5;
+            hud.text(
+                (swf - hw) * 0.5 + 1.0,
+                hty + 1.0,
+                hsc,
+                &hp_txt,
+                [8, 4, 6, 240],
+            );
+            hud.text((swf - hw) * 0.5, hty, hsc, &hp_txt, [255, 248, 242, 252]);
+        } else {
+            let bw = fw * 0.84;
+            let bh = (13.0 * scale).round();
+            let bx = (swf - bw) * 0.5;
+            let by = top_sub_y + lh * 0.95 + 3.0;
+            hud.rect(bx - 4.0, by - 3.0, bw + 8.0, bh + 6.0, [14, 9, 11, 215]);
+            hud.rect_outline(
+                bx - 4.0,
+                by - 3.0,
+                bw + 8.0,
+                bh + 6.0,
+                1.5,
+                [232, 174, 70, 235],
+            );
+            hud.rect(bx, by, bw * frac, bh, [206, 28, 34, 250]);
+        }
     } else if let Some(m) = target_m {
         let base_name = archetypes
             .get(m.kind_idx)
@@ -3992,11 +4202,8 @@ fn build_hud(
         } else {
             base_name.to_string()
         };
-        let bw = (176.0 * scale).min(swf * 0.34);
-        let bh = (9.5 * scale).round();
-        let bx = (swf - bw) * 0.5;
-        let by = top_sub_y + lh * 0.88 + 2.0;
-        let tw = hud.measure_text(&title, scale * 0.84);
+        let frac = (m.hp / m.max_hp.max(1.0)).clamp(0.0, 1.0);
+        let tw = hud.measure_text(&title, scale * 0.82);
         let affix_line = if m.is_elite && !m.affixes.is_empty() {
             m.affixes
                 .iter()
@@ -4009,14 +4216,14 @@ fn build_hud(
         hud.text(
             (swf - tw) * 0.5 + 1.0,
             top_sub_y + 1.0,
-            scale * 0.84,
+            scale * 0.82,
             &title,
-            [6, 6, 8, 220],
+            [6, 6, 8, 225],
         );
         hud.text(
             (swf - tw) * 0.5,
             top_sub_y,
-            scale * 0.84,
+            scale * 0.82,
             &title,
             if m.is_elite {
                 [255, 218, 96, 255]
@@ -4024,27 +4231,81 @@ fn build_hud(
                 [242, 228, 210, 255]
             },
         );
-        hud.rect(bx - 1.0, by - 1.0, bw + 2.0, bh + 2.0, [14, 10, 12, 225]);
-        let frac = (m.hp / m.max_hp.max(1.0)).clamp(0.0, 1.0);
-        hud.rect(
-            bx,
-            by,
-            bw * frac,
-            bh,
-            if m.is_elite {
-                [224, 148, 28, 245]
+        let after_y = if m.is_elite {
+            if let Some(&frame_uv) = ui_sprites.get("menu:boss_frame") {
+                let fw = (204.0 * scale).min(swf * 0.38);
+                let fh = (fw * 62.0 / 256.0).round();
+                let fx = (swf - fw) * 0.5;
+                let fy = top_sub_y + lh * 0.65;
+                let bx = fx + fw * 0.095;
+                let bw = fw * 0.81;
+                let by = fy + fh * 0.21;
+                let bh = fh * 0.24;
+                hud.menu_sprite(fx, fy, fw, fh, frame_uv, [255, 238, 196, 255]);
+                hud.rect(bx, by, bw, bh, [24, 12, 8, 220]);
+                if let Some(&fill_uv) = ui_sprites.get("menu:boss_fill") {
+                    hud.menu_sprite_clipped_left(
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        fill_uv,
+                        frac,
+                        [255, 206, 88, 255],
+                    );
+                } else {
+                    hud.rect(bx, by, bw * frac, bh, [224, 148, 28, 245]);
+                }
+                fy + fh - 3.0 * scale
             } else {
-                [196, 32, 34, 245]
-            },
-        );
+                let bw = (176.0 * scale).min(swf * 0.34);
+                let bh = (9.5 * scale).round();
+                let bx = (swf - bw) * 0.5;
+                let by = top_sub_y + lh * 0.88 + 2.0;
+                hud.rect(bx - 1.0, by - 1.0, bw + 2.0, bh + 2.0, [14, 10, 12, 225]);
+                hud.rect(bx, by, bw * frac, bh, [224, 148, 28, 245]);
+                by + bh + 2.0
+            }
+        } else if let Some(&base_uv) = ui_sprites.get("menu:enemy_bar_base") {
+            let fw = (168.0 * scale).min(swf * 0.32);
+            let fh = (fw * 26.0 / 168.0).round().max(12.0);
+            let fx = (swf - fw) * 0.5;
+            let fy = top_sub_y + lh * 0.85 + 1.0;
+            hud.menu_sprite(fx, fy, fw, fh, base_uv, [255, 255, 255, 245]);
+            let bx = fx + fw * 0.06;
+            let bw = fw * 0.88;
+            let by = fy + fh * 0.24;
+            let bh = fh * 0.52;
+            if let Some(&fill_uv) = ui_sprites.get("menu:enemy_bar_fill") {
+                hud.menu_sprite_clipped_left(bx, by, bw, bh, fill_uv, frac, [255, 255, 255, 255]);
+            } else {
+                hud.rect(bx, by, bw * frac, bh, [196, 32, 34, 245]);
+            }
+            fy + fh + 2.0
+        } else {
+            let bw = (176.0 * scale).min(swf * 0.34);
+            let bh = (9.5 * scale).round();
+            let bx = (swf - bw) * 0.5;
+            let by = top_sub_y + lh * 0.88 + 2.0;
+            hud.rect(bx - 1.0, by - 1.0, bw + 2.0, bh + 2.0, [14, 10, 12, 225]);
+            hud.rect(bx, by, bw * frac, bh, [196, 32, 34, 245]);
+            by + bh + 2.0
+        };
         if !affix_line.is_empty() {
             let aw = hud.measure_text(&affix_line, scale * 0.66);
             hud.text(
-                (swf - aw) * 0.5,
-                by + bh + 2.0,
+                (swf - aw) * 0.5 + 1.0,
+                after_y + 1.0,
                 scale * 0.66,
                 &affix_line,
-                [168, 224, 255, 240],
+                [6, 6, 8, 225],
+            );
+            hud.text(
+                (swf - aw) * 0.5,
+                after_y,
+                scale * 0.66,
+                &affix_line,
+                [168, 224, 255, 245],
             );
         }
     } else if !world.is_town && world.alive_monsters() == 0 && !archetypes.is_empty() {
@@ -4858,31 +5119,36 @@ fn prewarm_particles(
     }
     if combat_burst {
         let ac = world.hero.class.accent_rgba();
-        ps.emit_burst(
+        ps.emit_slash_arc(world.hero.pos, world.hero.yaw, 2.35, 9.6, ac);
+        ps.emit_burst_tile(
             [
                 world.hero.pos[0],
                 world.hero.pos[1],
                 world.hero.pos[2] + 4.5,
             ],
-            28,
+            20,
             14.0,
-            1.1,
+            1.3,
             0.55,
             [ac[0], ac[1], ac[2], 0.92],
             6.0,
+            fx_tile::HIT_SPARK,
+            None,
         );
         for hz in &world.hazards {
-            ps.emit_burst(
+            ps.emit_burst_tile(
                 [hz.pos[0], hz.pos[1], hz.pos[2] + 2.5],
-                20,
+                16,
                 10.0,
-                1.2,
+                1.5,
                 0.6,
                 hz.color,
                 -2.0,
+                fx_tile::FIRE_CLOUD,
+                None,
             );
         }
-        ps.step(0.12);
+        ps.step(0.08);
     }
 }
 
@@ -4908,22 +5174,30 @@ fn drain_combat_vfx(ps: &mut ParticleSystem, world: &mut CombatWorld) {
         ps.emit_death_burst(db.pos, db.is_skeleton, db.is_boss);
     }
     for pr in &world.projectiles {
-        ps.emit_trail(
+        ps.emit_trail_tile(
             [pr.pos[0], pr.pos[1], pr.pos[2] + 3.0],
-            0.85,
-            0.22,
+            1.05,
+            0.24,
             pr.color,
+            fx_tile::ARCANE_TRAIL,
         );
     }
     for pr in &world.enemy_projectiles {
-        ps.emit_trail([pr.pos[0], pr.pos[1], pr.pos[2]], 0.70, 0.18, pr.color);
+        ps.emit_trail_tile(
+            [pr.pos[0], pr.pos[1], pr.pos[2]],
+            0.85,
+            0.20,
+            pr.color,
+            fx_tile::FIRE_CLOUD,
+        );
     }
     for hz in world.hazards.iter().take(4) {
-        ps.emit_trail(
+        ps.emit_trail_tile(
             [hz.pos[0], hz.pos[1], hz.pos[2] + 1.2],
-            hz.radius * 0.16,
-            0.40,
+            hz.radius * 0.20,
+            0.44,
             hz.color,
+            fx_tile::FIRE_CLOUD,
         );
     }
 }
@@ -4946,22 +5220,31 @@ fn emit_combat_particles(
     let hpos = world.hero.pos;
     let ac = world.hero.class.accent_rgba();
     if matches!(world.hero.state, AnimState::Dash | AnimState::Whirlwind) {
-        ps.emit_trail([hpos[0], hpos[1], hpos[2] + 2.8], 1.15, 0.35, ac);
+        let tile = if world.hero.state == AnimState::Whirlwind {
+            fx_tile::WHIRLWIND
+        } else {
+            fx_tile::ARCANE_TRAIL
+        };
+        ps.emit_trail_tile([hpos[0], hpos[1], hpos[2] + 2.8], 1.45, 0.35, ac, tile);
     }
     for l in lights.iter().filter(|l| l.area_id == world.area_id).take(4) {
         if l.flicker >= 0.16 {
-            ps.emit_trail(
+            ps.emit_trail_tile(
                 l.pos,
-                0.85,
+                1.05,
                 0.65,
-                [l.color[0], l.color[1], l.color[2], 0.45],
+                [l.color[0], l.color[1], l.color[2], 0.55],
+                fx_tile::FIRE_CLOUD,
             );
         }
     }
     for ev in sfx {
         match ev {
             SoundEvent::Cleave | SoundEvent::SkillCast => {
-                ps.emit_slash_arc(hpos, world.hero.yaw, 2.0, 9.2, ac);
+                ps.emit_slash_arc(hpos, world.hero.yaw, 2.2, 9.6, ac);
+            }
+            SoundEvent::Whirlwind => {
+                ps.emit_slash_arc(hpos, world.hero.yaw, 4.8, 9.8, ac);
             }
             SoundEvent::Charge => {
                 ps.emit_shockwave(hpos, 1.8, 28.0, 0.28, ac);
@@ -5038,6 +5321,35 @@ fn build_dialogue_lines(
     }]
 }
 
+fn trigger_area_voice_banner(world: &mut CombatWorld) {
+    let entry: Option<(&str, &str, &str)> = match world.area_id.as_str() {
+        "cathedral" => Some((
+            "迪卡·凯恩",
+            "menu:npc_cain",
+            "大教堂深处弥漫着亡灵的气息，小心那些复苏的骸骨！",
+        )),
+        "old_ruins" => Some((
+            "莉亚",
+            "menu:npc_leah",
+            "旧崔斯特姆已成废墟……沿着旧路往北就是大教堂废址。",
+        )),
+        "crypt" => Some((
+            "铁匠海德格",
+            "menu:npc_blacksmith",
+            "地窖下藏着被诅咒的亵渎者，务必握紧手中的利刃！",
+        )),
+        "cath2" => Some((
+            "骷髅王李奥瑞克",
+            "menu:npc_sking",
+            "再往前一步，便是你们的葬身之地！",
+        )),
+        _ => None,
+    };
+    if let Some((speaker, portrait, line)) = entry {
+        world.show_voice_banner(speaker, portrait, line, 5.5);
+    }
+}
+
 fn spawn_configured_boss(world: &mut CombatWorld, boss_def: Option<&PackedBossDef>) {
     if let Some(bd) = boss_def {
         world.spawn_boss(
@@ -5064,6 +5376,7 @@ fn handle_quest_event(
                 format!("任务更新：{next_step_title}"),
                 [1.0, 0.88, 0.38, 1.0],
             );
+            world.show_voice_banner("莉亚", "menu:npc_leah", next_step_title, 4.8);
             if should_spawn_boss.is_some() && world.area_id == "cathedral" {
                 spawn_configured_boss(world, boss_def);
             }

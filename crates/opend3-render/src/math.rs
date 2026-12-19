@@ -99,6 +99,23 @@ pub fn rotation_z(yaw: f32) -> [f32; 4] {
     [0.0, 0.0, h.sin(), h.cos()]
 }
 
+/// Planar shadow projection matrix flattening world-space vertices along `-sun_dir` onto the
+/// horizontal ground plane `z = ground_z + 0.09` (clamping `sun_dir.z >= 0.52` so shadows never
+/// stretch excessively, with a tiny `0.0015` height slope to avoid self-Z-fighting).
+pub fn shadow_projection_matrix(sun_dir: [f32; 3], ground_z: f32) -> Mat4 {
+    let lz = sun_dir[2].max(0.52);
+    let kx = -sun_dir[0] / lz;
+    let ky = -sun_dir[1] / lz;
+    let kz = 0.0015_f32;
+    let g = ground_z + 0.09;
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [kx, ky, kz, 0.0],
+        [-kx * g, -ky * g, g * (1.0 - kz), 1.0],
+    ]
+}
+
 pub fn look_at_rh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4 {
     let f = normalize3(sub3(target, eye));
     let s = normalize3(cross3(f, up));
@@ -226,5 +243,21 @@ mod tests {
         assert!(!f.intersects_aabb([20.0, 20.0, 20.0], [22.0, 22.0, 22.0]));
         // Far to the side
         assert!(!f.intersects_aabb([80.0, -80.0, 0.0], [82.0, -78.0, 2.0]));
+    }
+
+    #[test]
+    fn shadow_projection_flattens_along_sun_dir() {
+        let m = shadow_projection_matrix(normalize3([0.55, 0.40, 0.73]), 10.0);
+        // Point 5 units above ground_z = 10.0
+        let p = [4.0_f32, -2.0, 15.0];
+        let ox = m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0];
+        let oy = m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1];
+        let oz = m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2];
+        assert!(ox < p[0] - 2.0, "shadow must project opposite sun.x");
+        assert!(oy < p[1] - 1.5, "shadow must project opposite sun.y");
+        assert!(
+            (oz - 10.09).abs() < 0.05,
+            "shadow must land just above ground_z, got {oz}"
+        );
     }
 }

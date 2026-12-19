@@ -319,9 +319,63 @@ impl UiState {
     }
 }
 
+fn draw_switch_prompt_badge(
+    hud: &mut HudRenderer,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    key: &str,
+    scale: f32,
+) {
+    hud.circle_disc(cx, cy, r + 1.2, 16, [12, 10, 12, 240]);
+    hud.circle_disc(cx, cy, r - 0.5, 16, [28, 22, 16, 245]);
+    hud.circle_ring(cx, cy, r - 1.0, r + 0.9, 16, [232, 192, 96, 250]);
+    let sc = scale * 0.58;
+    let kw = hud.measure_text(key, sc);
+    let kh = hud.text_height(sc);
+    hud.text(cx - kw * 0.5, cy - kh * 0.52, sc, key, [255, 244, 212, 255]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_gothic_nameplate(
+    hud: &mut HudRenderer,
+    cx: f32,
+    by: f32,
+    text: &str,
+    sc: f32,
+    fg: [u8; 4],
+    border: [u8; 4],
+    near_prompt: bool,
+    scale: f32,
+    sw: f32,
+) -> (f32, f32, f32, f32) {
+    let tw = hud.measure_text(text, sc);
+    let th = hud.text_height(sc);
+    let badge_r = (6.8 * scale).round().max(5.5);
+    let left_pad = if near_prompt {
+        badge_r * 2.0 + 8.0
+    } else {
+        7.0
+    };
+    let bw = tw + left_pad + 7.0;
+    let bh = th + 6.0;
+    let bx = (cx - bw * 0.5).clamp(6.0, (sw - bw - 6.0).max(6.0));
+    let bg_a = if near_prompt { 228 } else { 196 };
+    hud.rect(bx, by, bw, bh, [10, 8, 10, bg_a]);
+    hud.rect(bx + 1.0, by + 1.0, bw - 2.0, 1.5, [255, 224, 150, 26]);
+    hud.rect_outline(bx, by, bw, bh, if near_prompt { 1.3 } else { 0.9 }, border);
+    if near_prompt {
+        draw_switch_prompt_badge(hud, bx + badge_r + 3.5, by + bh * 0.5, badge_r, "A", scale);
+    }
+    hud.text(bx + left_pad + 1.0, by + 3.5, sc, text, [6, 5, 6, 225]);
+    hud.text(bx + left_pad, by + 2.5, sc, text, fg);
+    (bx, by, bw, bh)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_world_overlays(
     hud: &mut HudRenderer,
+    ui_sprites: &HashMap<String, [f32; 4]>,
     world: &CombatWorld,
     qlog: &QuestLog,
     town_npcs: &[PackedTownNpc],
@@ -331,11 +385,13 @@ pub fn draw_world_overlays(
     sw: f32,
     sh: f32,
     scale: f32,
+    now_sec: f64,
     hide_labels: bool,
 ) {
     let hpos = world.hero.pos;
+    let bob = (now_sec as f32 * 3.4).sin() * 2.4 * scale;
     if !hide_labels {
-        // Town NPC overhead nameplates
+        // Town NPC overhead nameplates (clean obsidian plates + circular (A) prompt + golden quest `!`)
         for npc in town_npcs {
             if npc.area_id != world.area_id {
                 continue;
@@ -348,37 +404,73 @@ pub fn draw_world_overlays(
             ) {
                 let d2 = (npc.pos[0] - hpos[0]).powi(2) + (npc.pos[1] - hpos[1]).powi(2);
                 let near = d2 <= 18.0 * 18.0;
-                let label = if near {
-                    format!("{} [G/A {}]", npc.name, npc.title)
+                let label = if npc.title.is_empty() {
+                    npc.name.clone()
                 } else {
                     format!("{} · {}", npc.name, npc.title)
                 };
-                let sc = scale * 0.72;
-                let tw = hud.measure_text(&label, sc);
+                let sc = scale * 0.68;
                 let th = hud.text_height(sc);
-                let bx = sx - tw * 0.5 - 5.0;
-                let by = sy - th - 4.0;
-                let col = match npc.role {
-                    npc_role::BLACKSMITH => [255, 198, 92, 255],
-                    npc_role::MERCHANT => [128, 232, 168, 255],
-                    _ => [245, 224, 128, 255],
+                let by = (sy - th - 6.0).clamp(44.0 * scale, sh - 102.0 * scale);
+                let (fg, border) = match npc.role {
+                    npc_role::BLACKSMITH => ([255, 214, 126, 252], [198, 152, 74, 210]),
+                    npc_role::MERCHANT => ([146, 236, 178, 252], [96, 178, 124, 200]),
+                    _ => ([248, 230, 154, 252], [196, 164, 82, 210]),
                 };
-                hud.rect(bx, by, tw + 10.0, th + 6.0, [14, 12, 10, 210]);
-                hud.rect_outline(bx, by, tw + 10.0, th + 6.0, 1.0, col);
-                hud.text(bx + 5.0, by + 3.0, sc, &label, col);
+                let (bx, by, bw, _bh) =
+                    draw_gothic_nameplate(hud, sx, by, &label, sc, fg, border, near, scale, sw);
                 if let Some(mark) = qlog.npc_marker(&npc.id) {
-                    let ms = mark.to_string();
-                    let msc = scale * 1.45;
-                    let mw = hud.measure_text(&ms, msc);
-                    let mh = hud.text_height(msc);
-                    hud.text(
-                        sx - mw * 0.5 + 1.0,
-                        by - mh - 1.0,
-                        msc,
-                        &ms,
-                        [12, 8, 4, 240],
-                    );
-                    hud.text(sx - mw * 0.5, by - mh - 2.0, msc, &ms, [255, 224, 62, 255]);
+                    let qcx = bx + bw * 0.5;
+                    if mark == '!' {
+                        if let Some(&uv) = ui_sprites.get("menu:quest_alert") {
+                            let sz = (22.0 * scale).round();
+                            hud.menu_sprite(
+                                qcx - sz * 0.5,
+                                by - sz - 2.0 + bob,
+                                sz,
+                                sz,
+                                uv,
+                                [255, 255, 255, 255],
+                            );
+                        } else {
+                            let msc = scale * 1.4;
+                            let mw = hud.measure_text("!", msc);
+                            let mh = hud.text_height(msc);
+                            hud.text(
+                                qcx - mw * 0.5 + 1.0,
+                                by - mh - 1.0 + bob,
+                                msc,
+                                "!",
+                                [12, 8, 4, 240],
+                            );
+                            hud.text(
+                                qcx - mw * 0.5,
+                                by - mh - 2.0 + bob,
+                                msc,
+                                "!",
+                                [255, 224, 62, 255],
+                            );
+                        }
+                    } else {
+                        let ms = mark.to_string();
+                        let msc = scale * 1.35;
+                        let mw = hud.measure_text(&ms, msc);
+                        let mh = hud.text_height(msc);
+                        hud.text(
+                            qcx - mw * 0.5 + 1.0,
+                            by - mh - 1.0 + bob,
+                            msc,
+                            &ms,
+                            [12, 8, 4, 240],
+                        );
+                        hud.text(
+                            qcx - mw * 0.5,
+                            by - mh - 2.0 + bob,
+                            msc,
+                            &ms,
+                            [255, 224, 62, 255],
+                        );
+                    }
                 }
             }
         }
@@ -401,24 +493,29 @@ pub fn draw_world_overlays(
             ) {
                 let d2 = (gz.pos[0] - hpos[0]).powi(2) + (gz.pos[1] - hpos[1]).powi(2);
                 let near = d2 <= 18.0 * 18.0;
-                let label = if near {
-                    format!("[G/A 激活] {}", gz.name)
-                } else {
-                    gz.name.clone()
-                };
-                let sc = scale * 0.72;
-                let tw = hud.measure_text(&label, sc);
+                let sc = scale * 0.68;
                 let th = hud.text_height(sc);
-                let bx = sx - tw * 0.5 - 5.0;
-                let by = sy - th - 4.0;
-                let col = if active {
-                    [255, 224, 78, 255]
+                let by = (sy - th - 6.0).clamp(44.0 * scale, sh - 102.0 * scale);
+                let (fg, border) = if active {
+                    ([255, 226, 98, 255], [224, 184, 72, 225])
                 } else {
-                    [118, 212, 255, 255]
+                    ([148, 222, 255, 250], [92, 166, 212, 200])
                 };
-                hud.rect(bx, by, tw + 10.0, th + 6.0, [14, 12, 10, 215]);
-                hud.rect_outline(bx, by, tw + 10.0, th + 6.0, 1.2, col);
-                hud.text(bx + 5.0, by + 3.0, sc, &label, col);
+                let (bx, by, bw, _bh) =
+                    draw_gothic_nameplate(hud, sx, by, &gz.name, sc, fg, border, near, scale, sw);
+                if active {
+                    if let Some(&uv) = ui_sprites.get("menu:quest_alert") {
+                        let sz = (19.0 * scale).round();
+                        hud.menu_sprite(
+                            bx + bw * 0.5 - sz * 0.5,
+                            by - sz - 1.0 + bob,
+                            sz,
+                            sz,
+                            uv,
+                            [255, 255, 255, 255],
+                        );
+                    }
+                }
             }
         }
 
@@ -435,37 +532,29 @@ pub fn draw_world_overlays(
                 sh as u32,
             ) {
                 let near = d2 <= 17.5 * 17.5;
-                let label = if near {
-                    format!("[G/A] {}", pt.label)
-                } else {
-                    pt.label.clone()
-                };
-                let sc = scale * 0.70;
-                let tw = hud.measure_text(&label, sc);
+                let sc = scale * 0.66;
+                let tw = hud.measure_text(&pt.label, sc);
                 let th = hud.text_height(sc);
-                let bw = tw + 10.0;
+                let bw = tw + if near { 26.0 } else { 14.0 };
                 let bh = th + 6.0;
                 let top_safe = 56.0 * scale;
-                let bot_safe = sh - 98.0 * scale;
-                let mut bx = sx - tw * 0.5 - 5.0;
-                let mut by = sy - th - 4.0;
+                let bot_safe = sh - 104.0 * scale;
+                let bx_est = sx - bw * 0.5;
+                let by_raw = sy - th - 5.0;
                 if !near
-                    && (by < top_safe
-                        || by + bh > bot_safe
-                        || (bx + bw > sw - 172.0 * scale && by < 212.0 * scale))
+                    && (by_raw < top_safe
+                        || by_raw + bh > bot_safe
+                        || (bx_est + bw > sw - 172.0 * scale && by_raw < 212.0 * scale))
                 {
                     continue;
                 }
-                bx = bx.clamp(8.0, (sw - bw - 8.0).max(8.0));
-                by = by.clamp(top_safe, (bot_safe - bh).max(top_safe));
-                let col = if near {
-                    [138, 240, 255, 255]
+                let by = by_raw.clamp(top_safe, (bot_safe - bh).max(top_safe));
+                let (fg, border) = if near {
+                    ([156, 242, 255, 255], [116, 214, 244, 232])
                 } else {
-                    [102, 186, 232, 225]
+                    ([122, 198, 238, 235], [76, 138, 178, 175])
                 };
-                hud.rect(bx, by, bw, bh, [10, 16, 22, 215]);
-                hud.rect_outline(bx, by, bw, bh, 1.2, col);
-                hud.text(bx + 5.0, by + 3.0, sc, &label, col);
+                draw_gothic_nameplate(hud, sx, by, &pt.label, sc, fg, border, near, scale, sw);
             }
         }
 
@@ -486,41 +575,34 @@ pub fn draw_world_overlays(
                 sh as u32,
             ) {
                 let is_near = near_prop == Some(pi);
-                let label = if is_near {
-                    format!("[G/A] {}", p.label)
-                } else {
-                    p.label.clone()
-                };
-                let sc = scale * 0.66;
-                let tw = hud.measure_text(&label, sc);
+                let sc = scale * 0.64;
+                let tw = hud.measure_text(&p.label, sc);
                 let th = hud.text_height(sc);
-                let bw = tw + 10.0;
-                let bh = th + 5.0;
+                let bw = tw + if is_near { 26.0 } else { 14.0 };
+                let bh = th + 6.0;
                 let top_safe = 56.0 * scale;
-                let bot_safe = sh - 98.0 * scale;
-                let by = sy - th - 4.0;
-                let bx = (sx - bw * 0.5).clamp(8.0, (sw - bw - 8.0).max(8.0));
+                let bot_safe = sh - 104.0 * scale;
+                let by_raw = sy - th - 5.0;
+                let bx_est = (sx - bw * 0.5).clamp(8.0, (sw - bw - 8.0).max(8.0));
                 if !is_near
-                    && (by < top_safe
-                        || by + bh > bot_safe
-                        || (bx + bw > sw - 178.0 * scale && by < 238.0 * scale))
+                    && (by_raw < top_safe
+                        || by_raw + bh > bot_safe
+                        || (bx_est + bw > sw - 178.0 * scale && by_raw < 238.0 * scale))
                 {
                     continue;
                 }
-                let by = by.clamp(top_safe, (bot_safe - bh).max(top_safe));
+                let by = by_raw.clamp(top_safe, (bot_safe - bh).max(top_safe));
                 let col = match p.kind {
                     WorldPropKind::Chest { rare: true } => [255, 218, 72, 255],
                     WorldPropKind::Chest { rare: false } => [228, 198, 118, 235],
                     WorldPropKind::Shrine(sk) => rgba_u8(sk.color_rgba()),
                     WorldPropKind::Destructible { .. } => [200, 180, 150, 220],
                 };
-                hud.rect(bx, by, bw, bh, [16, 13, 10, 210]);
-                hud.rect_outline(bx, by, bw, bh, if is_near { 1.6 } else { 1.0 }, col);
-                hud.text(bx + 5.0, by + 2.5, sc, &label, col);
+                draw_gothic_nameplate(hud, sx, by, &p.label, sc, col, col, is_near, scale, sw);
             }
         }
 
-        // Ground item labels (highlight closest pickupable drop)
+        // Ground item labels (highlight closest pickupable drop with circular (A) medallion)
         let nearest = world.nearest_item_drop(hpos, 14.0);
         let mut shown = 0usize;
         for (i, drop) in world.drops.iter().enumerate() {
@@ -540,35 +622,97 @@ pub fn draw_world_overlays(
                 sw as u32,
                 sh as u32,
             ) {
-                let sc = scale * 0.68;
+                let sc = scale * 0.65;
                 let is_near = nearest == Some(i);
-                let label = if is_near {
-                    format!("[G] {}", item.display_name())
-                } else {
-                    item.display_name()
-                };
-                let tw = hud.measure_text(&label, sc);
+                let label = item.display_name();
                 let th = hud.text_height(sc);
-                let bx = (sx - tw * 0.5 - 4.0).clamp(6.0, sw - tw - 14.0);
-                let by = (sy - th - 4.0).clamp(38.0 * scale, sh - 88.0 * scale);
+                let by = (sy - th - 5.0).clamp(42.0 * scale, sh - 96.0 * scale);
                 let c = rgba_u8(item.rarity.color_rgba());
-                hud.rect(
-                    bx,
-                    by,
-                    tw + 8.0,
-                    th + 5.0,
-                    [10, 9, 8, if is_near { 235 } else { 195 }],
-                );
-                hud.rect_outline(
-                    bx,
-                    by,
-                    tw + 8.0,
-                    th + 5.0,
-                    if is_near { 1.5 } else { 1.0 },
-                    c,
-                );
-                hud.text(bx + 4.0, by + 2.5, sc, &label, c);
+                draw_gothic_nameplate(hud, sx, by, &label, sc, c, c, is_near, scale, sw);
                 shown += 1;
+            }
+        }
+    }
+
+    // Non-blocking bottom-right NPC portrait voice bar (plays during exploration & boss fights!)
+    if !hide_labels {
+        if let Some(ref vb) = world.voice_banner {
+            let fade_in = (vb.age / 0.25).clamp(0.0, 1.0);
+            let fade_out = ((vb.max_age - vb.age) / 0.45).clamp(0.0, 1.0);
+            let fade = fade_in.min(fade_out);
+            if fade > 0.02 {
+                let bw = (268.0 * scale).min(sw * 0.46);
+                let bh = (56.0 * scale).round();
+                let bx = (sw - bw - 12.0 * scale).max(sw * 0.52);
+                let by = sh - bh - 12.0 * scale;
+                let bg_a = (fade * 214.0) as u8;
+                let rim_a = (fade * 228.0) as u8;
+                let txt_a = (fade * 252.0) as u8;
+
+                // Gothic slate backdrop + bronze horizontal trim
+                hud.rect(bx, by, bw, bh, [11, 9, 12, bg_a]);
+                hud.rect(bx, by, bw, 1.6, [186, 148, 76, rim_a]);
+                hud.rect(bx, by + bh - 1.6, bw, 1.6, [128, 98, 48, rim_a]);
+                hud.rect_outline(bx, by, bw, bh, 1.0, [96, 76, 44, rim_a]);
+
+                // Circular Blizzard NPC Portrait
+                let pr = (21.5 * scale).round();
+                let pcx = bx + 8.0 * scale + pr;
+                let pcy = by + bh * 0.5;
+                hud.circle_disc(pcx, pcy, pr + 2.0, 24, [16, 12, 10, rim_a]);
+                let p_tint = [255, 255, 255, txt_a];
+                if let Some(&uv) = ui_sprites.get(vb.portrait_key.as_str()) {
+                    hud.menu_sprite(pcx - pr, pcy - pr, pr * 2.0, pr * 2.0, uv, p_tint);
+                } else if let Some(&uv) = ui_sprites.get("menu:npc_leah") {
+                    hud.menu_sprite(pcx - pr, pcy - pr, pr * 2.0, pr * 2.0, uv, p_tint);
+                }
+                hud.circle_ring(pcx, pcy, pr - 1.0, pr + 1.8, 24, [212, 174, 96, rim_a]);
+
+                // Speaker name + animated audio bars
+                let tx = pcx + pr + 9.0 * scale;
+                let tw_avail = (bx + bw - tx - 8.0 * scale).max(60.0);
+                let sp_sc = scale * 0.72;
+                hud.text(
+                    tx + 1.0,
+                    by + 6.5 * scale,
+                    sp_sc,
+                    &vb.speaker,
+                    [6, 5, 6, rim_a],
+                );
+                hud.text(
+                    tx,
+                    by + 5.5 * scale,
+                    sp_sc,
+                    &vb.speaker,
+                    [246, 208, 114, txt_a],
+                );
+
+                let eq_x = tx + hud.measure_text(&vb.speaker, sp_sc) + 7.0 * scale;
+                let eq_base_y = by + 16.5 * scale;
+                for bi in 0..3 {
+                    let ph = (now_sec as f32 * (8.5 + bi as f32 * 2.7) + bi as f32 * 1.4).sin()
+                        * 0.5
+                        + 0.5;
+                    let eh = (3.0 + ph * 6.5) * scale;
+                    hud.rect(
+                        eq_x + bi as f32 * 4.2 * scale,
+                        eq_base_y - eh,
+                        2.5 * scale,
+                        eh,
+                        [238, 192, 84, rim_a],
+                    );
+                }
+
+                // Wrapped 2-line Chinese dialogue subtitle
+                draw_wrapped_text(
+                    hud,
+                    tx,
+                    by + 21.0 * scale,
+                    tw_avail,
+                    scale * 0.62,
+                    &vb.text,
+                    [236, 232, 222, txt_a],
+                );
             }
         }
     }
