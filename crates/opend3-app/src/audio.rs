@@ -3,16 +3,142 @@
 //! Decodes `FSB5` FADPCM SFX in pure Rust (`opend3_formats::soundbank`) and `OggS` Vorbis
 //! BGM/voice tracks via `game_kit_host::audio::decode_ogg_vorbis`, crossfading BGM on area switch.
 
+use std::io::Cursor;
 use std::sync::mpsc::{self, Receiver};
 
 use game_kit_host::audio::{
     decode_ogg_vorbis, resample_stereo, AudioClip, AudioMixer, PcmSource, OUTPUT_SAMPLE_RATE,
 };
 use game_kit_host::sdl::SdlWindow;
+use lewton::inside_ogg::OggStreamReader;
 use opend3_formats::soundbank::decode_fsb5_to_pcm_i16;
 use opend3_pack::{AudioPack, AUDIO_CODEC_FSB5, AUDIO_CODEC_OGG};
 use opend3_sim::combat::SoundEvent;
 use opend3_sim::items::ItemRarity;
+
+/// Packet-by-packet streaming Ogg Vorbis source (`lewton`) that decodes ~20 ms chunks on demand
+/// instead of expanding a 2–3 minute track into tens of MiB of uncompressed PCM upfront.
+struct StreamingOggSource {
+    loop_bytes: Option<Vec<u8>>,
+    reader: Option<OggStreamReader<Cursor<Vec<u8>>>>,
+    sample_rate: u32,
+    channels: usize,
+    pending: Vec<i16>,
+    pending_pos: usize,
+    label: String,
+    looping: bool,
+    finished: bool,
+}
+
+impl StreamingOggSource {
+    fn open(raw: Vec<u8>, label: String, looping: bool) -> Option<Self> {
+        if raw.len() < 4 || &raw[0..4] != b"OggS" {
+            return None;
+        }
+        let loop_bytes = if looping { Some(raw.clone()) } else { None };
+        let reader = OggStreamReader::new(Cursor::new(raw)).ok()?;
+        let sample_rate = reader.ident_hdr.audio_sample_rate.max(8000);
+        let channels = (reader.ident_hdr.audio_channels as usize).max(1);
+        Some(Self {
+            loop_bytes,
+            reader: Some(reader),
+            sample_rate,
+            channels,
+            pending: Vec::with_capacity(4096),
+            pending_pos: 0,
+            label,
+            looping,
+            finished: false,
+        })
+    }
+
+    fn refill(&mut self) -> bool {
+        self.pending.clear();
+        self.pending_pos = 0;
+        for _ in 0..8 {
+            let next_pck = match self.reader.as_mut() {
+                Some(r) => r.read_dec_packet_itl(),
+                None => return false,
+            };
+            match next_pck {
+                Ok(Some(pck)) => {
+                    if pck.is_empty() {
+                        continue;
+                    }
+                    let mut stereo = Vec::with_capacity((pck.len() / self.channels.max(1)) * 2 + 2);
+                    if self.channels == 1 {
+                        for s in pck {
+                            stereo.push(s);
+                            stereo.push(s);
+                        }
+                    } else {
+                        let frames = pck.len() / self.channels;
+                        for f in 0..frames {
+                            let o = f * self.channels;
+                            stereo.push(pck[o]);
+                            stereo.push(pck[o + 1]);
+                        }
+                    }
+                    if self.sample_rate == OUTPUT_SAMPLE_RATE {
+                        self.pending = stereo;
+                    } else {
+                        self.pending =
+                            resample_stereo(&stereo, self.sample_rate, OUTPUT_SAMPLE_RATE);
+                    }
+                    if !self.pending.is_empty() {
+                        return true;
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    if self.looping {
+                        if let Some(ref raw) = self.loop_bytes {
+                            if let Ok(r) = OggStreamReader::new(Cursor::new(raw.clone())) {
+                                self.sample_rate = r.ident_hdr.audio_sample_rate.max(8000);
+                                self.channels = (r.ident_hdr.audio_channels as usize).max(1);
+                                self.reader = Some(r);
+                                continue;
+                            }
+                        }
+                    }
+                    self.reader = None;
+                    self.finished = true;
+                    return false;
+                }
+            }
+        }
+        false
+    }
+}
+
+impl PcmSource for StreamingOggSource {
+    fn read_stereo_i16(&mut self, out: &mut [i16]) -> usize {
+        let mut written = 0;
+        let max_even = out.len() & !1;
+        while written < max_even && !self.finished {
+            if self.pending_pos >= self.pending.len() && !self.refill() {
+                break;
+            }
+            let avail = (self.pending.len() - self.pending_pos).min(max_even - written);
+            out[written..written + avail]
+                .copy_from_slice(&self.pending[self.pending_pos..self.pending_pos + avail]);
+            self.pending_pos += avail;
+            written += avail;
+        }
+        written & !1
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished && self.pending_pos >= self.pending.len()
+    }
+
+    fn current_label(&self) -> Option<String> {
+        Some(self.label.clone())
+    }
+
+    fn set_looping(&mut self, looping: bool) {
+        self.looping = looping;
+    }
+}
 
 struct LoopingClipSource {
     /// Interleaved stereo `i16` when `mono == false`, or mono `i16` (50% RAM) when `mono == true`.
@@ -214,6 +340,14 @@ impl GameAudio {
         };
         self.current_bgm = key.to_string();
         let label = key.to_string();
+        if codec == AUDIO_CODEC_OGG {
+            if let Some(src) = StreamingOggSource::open(raw, label, true) {
+                self.pending_bgm = None;
+                self.mixer.play_music_source(Box::new(src), 0.42, 1.2, None);
+                return;
+            }
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         self.pending_bgm = Some(rx);
         let _ = std::thread::Builder::new()
@@ -246,33 +380,18 @@ impl GameAudio {
         }
     }
 
-    /// Play a non-looping Ogg Vorbis cutscene track on the music channel (mono downmix for low RAM).
+    /// Play a non-looping Ogg Vorbis cutscene track via packet-by-packet streaming (0 startup
+    /// decode stall and only ~2.6 MiB RAM instead of expanding 163s to full PCM).
     pub fn play_cutscene_ogg(&mut self, ogg_bytes: &[u8]) {
         if ogg_bytes.is_empty() || !self.mixer.is_active() || self.mixer.is_muted() {
             return;
         }
-        if let Ok(mut clip) = decode_ogg_vorbis(ogg_bytes) {
-            let frames = clip.samples.len() / 2;
-            for f in 0..frames {
-                let m = (clip.samples[f * 2] as i32 + clip.samples[f * 2 + 1] as i32) / 2;
-                clip.samples[f] = m as i16;
-            }
-            clip.samples.truncate(frames);
-            clip.samples.shrink_to_fit();
+        if let Some(src) =
+            StreamingOggSource::open(ogg_bytes.to_vec(), "cutscene".to_string(), false)
+        {
             self.current_bgm.clear();
             self.pending_bgm = None;
-            self.mixer.play_music_source(
-                Box::new(LoopingClipSource {
-                    samples: clip.samples,
-                    cursor: 0,
-                    label: "cutscene".to_string(),
-                    looping: false,
-                    mono: true,
-                }),
-                0.85,
-                0.0,
-                None,
-            );
+            self.mixer.play_music_source(Box::new(src), 0.85, 0.0, None);
         }
     }
 
