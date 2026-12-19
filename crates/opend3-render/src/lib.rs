@@ -24,7 +24,7 @@ use game_kit_pack::Aabb;
 use opend3_formats::appearance::{AlphaMode, Appearance};
 use opend3_formats::casc::CascArchive;
 use opend3_formats::texture::decode_texture_sno;
-use opend3_pack::{PackedAppearance, UI_ATLAS_KEY};
+use opend3_pack::{PackedAppearance, UI_ATLAS_KEY, UI_MENU_ATLAS_KEY};
 
 use crate::hud::HudRenderer;
 use crate::math::{mul_mat4, normalize3, transform_aabb, Frustum, Mat4, MAT4_IDENTITY};
@@ -1066,6 +1066,15 @@ impl Renderer {
         }
     }
 
+    pub fn load_menu_atlas(&mut self, gpu: &mut GfxDevice, tex_pack: &TexturePack) -> bool {
+        if let Some(tid) = self.get_or_load_packed_texture(gpu, tex_pack, UI_MENU_ATLAS_KEY, true) {
+            self.hud.set_menu_atlas(Some(tid));
+            true
+        } else {
+            false
+        }
+    }
+
     /// Evict every cached packed texture whose `TextureId` is not in `keep`, freeing GPU/unified RAM.
     /// Returns `(evicted_count, freed_vram_bytes)`.
     pub fn evict_unused_textures(
@@ -1078,8 +1087,13 @@ impl Renderer {
         let mut freed_etc2 = 0usize;
         let white = self.white_tex;
         let ui_atlas = self.hud.ui_atlas_id();
+        let menu_atlas = self.hud.menu_atlas_id();
         self.packed_tex_cache.retain(|_, entry| {
-            if entry.id == white || ui_atlas == Some(entry.id) || keep.contains(&entry.id) {
+            if entry.id == white
+                || ui_atlas == Some(entry.id)
+                || menu_atlas == Some(entry.id)
+                || keep.contains(&entry.id)
+            {
                 true
             } else {
                 gpu.destroy_texture(entry.id);
@@ -1507,13 +1521,23 @@ impl Renderer {
             None
         };
         let origin_top_left = if gpu.caps().origin_top_left { 1.0 } else { 0.0 };
+        let (src_w, src_h) = self
+            .offscreen
+            .filter(|(id, _, _)| *id == scene_rt)
+            .map(|(_, w, h)| (w, h))
+            .unwrap_or((screen_w, screen_h));
         let rt_tex = gpu.render_target_texture(scene_rt);
         let mut pass = gpu.begin_pass(target, PassAction::clear([0.05, 0.05, 0.07, 1.0]));
         pass.set_pipeline(self.pipe_blit);
         pass.set_uniform(
             0,
             &BlitParams {
-                flags: [origin_top_left, 0.0, 0.0, 0.0],
+                flags: [
+                    origin_top_left,
+                    1.0 / src_w.max(1) as f32,
+                    1.0 / src_h.max(1) as f32,
+                    0.36,
+                ],
             },
         );
         pass.set_bindings(&Bindings {

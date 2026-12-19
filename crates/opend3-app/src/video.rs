@@ -238,8 +238,14 @@ pub fn play_cutscene_interactive(
     let fps = meta.fps();
     let start = Instant::now();
     let mut last_frame_uploaded: usize = 0;
+    let mut needs_redraw = true;
+    let mut frames_drawn: u32 = 0;
     let mut quit_requested = false;
     let mut prev_skip_btns = true; // ignore any held button on entry
+    eprintln!(
+        "[video] playing `{}` ({}x{} @ {:.1}fps, {} frames)",
+        clip_id, vw, vh, fps, meta.frame_count
+    );
 
     'vid: loop {
         while let Some(ev) = win.poll_event() {
@@ -253,6 +259,7 @@ pub fn play_cutscene_interactive(
                         *win_w = w as u32;
                         *win_h = h as u32;
                         gpu.resize(*win_w, *win_h);
+                        needs_redraw = true;
                     }
                 }
                 SdlEvent::KeyDown {
@@ -287,27 +294,38 @@ pub fn play_cutscene_interactive(
                     if dw == vw && dh == vh {
                         gpu.update_texture_region(tex, 0, 0, vw, vh, &rgba);
                         last_frame_uploaded = target_idx;
+                        needs_redraw = true;
                     }
                 }
             }
         }
         audio.pump(win);
-        draw_cutscene_hud(
-            renderer,
-            &meta.title,
-            vw,
-            vh,
-            *win_w,
-            *win_h,
-            last_frame_uploaded,
-            meta.frame_count,
-        );
-        renderer.compose_hud_only(gpu, None, *win_w, *win_h, [0.0, 0.0, 0.0, 1.0]);
-        gpu.commit();
-        win.swap();
-        std::thread::sleep(Duration::from_millis(8));
+        if needs_redraw {
+            draw_cutscene_hud(
+                renderer,
+                &meta.title,
+                vw,
+                vh,
+                *win_w,
+                *win_h,
+                last_frame_uploaded,
+                meta.frame_count,
+            );
+            renderer.compose_hud_only(gpu, None, *win_w, *win_h, [0.0, 0.0, 0.0, 1.0]);
+            gpu.commit();
+            win.swap();
+            needs_redraw = false;
+            frames_drawn += 1;
+        }
+        std::thread::sleep(Duration::from_millis(16));
     }
 
+    eprintln!(
+        "[video] finished `{}` after {:.1}s ({} frames drawn)",
+        clip_id,
+        start.elapsed().as_secs_f32(),
+        frames_drawn
+    );
     audio.stop_cutscene_audio();
     renderer.hud.set_custom_tex(None);
     gpu.destroy_texture(tex);

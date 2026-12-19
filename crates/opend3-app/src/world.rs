@@ -1195,17 +1195,60 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     let title = format!("opend3 — {}", initial_meta.area_title);
     let mut cfg = WindowConfig::new(&title, opts.width as i32, opts.height as i32);
     cfg.hidden = hidden;
-    let (win, mut gpu) = GfxDevice::create_window_and_device(&cfg, opts.backend)?;
+    let (mut win, mut gpu) = GfxDevice::create_window_and_device(&cfg, opts.backend)?;
     let mut renderer = Renderer::new(&mut gpu)?;
     drop(initial_meta);
 
+    let mut win_w = opts.width;
+    let mut win_h = opts.height;
+    let save_path: Option<PathBuf> = opts
+        .save_dir
+        .clone()
+        .or_else(|| std::env::var("GIZLET_SAVE_DIR").ok())
+        .filter(|s| !s.is_empty() && opts.screenshot.is_none())
+        .map(|d| PathBuf::from(d).join(DEFAULT_SAVE_FILE));
+    let loaded_save = save_path.as_ref().and_then(|p| SaveData::read_file(p).ok());
+    let initial_muted = loaded_save.as_ref().is_some_and(|s| s.muted);
+
+    // Open audio and play intro cutscene BEFORE uploading 3D world GPU assets so peak handheld
+    // RAM during the 2m43s CG stays low (~70 MiB instead of overlapping 3D VRAM + PCM).
+    let mut audio = if opts.screenshot.is_some() || opts.no_audio {
+        GameAudio::disabled()
+    } else {
+        GameAudio::open(&win, initial_muted)
+    };
+    if opts.screenshot.is_none() && (opts.play_intro || (opts.start_title && !opts.no_intro)) {
+        if let WorldSource::Pack(pack) = &source {
+            if let Some(vp) = pack.video.as_ref() {
+                let quit = play_cutscene_interactive(
+                    vp,
+                    "intro",
+                    &mut win,
+                    &mut gpu,
+                    &mut renderer,
+                    &mut audio,
+                    &mut win_w,
+                    &mut win_h,
+                )?;
+                if quit {
+                    renderer.destroy(&mut gpu);
+                    drop(gpu);
+                    drop(win);
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     let mut ui_sprites: HashMap<String, [f32; 4]> = HashMap::new();
     let mut has_ui_atlas = false;
+    let mut has_menu_atlas = false;
     if let WorldSource::Pack(pack) = &source {
         for sp in pack.catalog.ui_sprites() {
             ui_sprites.insert(sp.key, [sp.u0, sp.v0, sp.u1, sp.v1]);
         }
         has_ui_atlas = renderer.load_ui_atlas(&mut gpu, &pack.textures);
+        has_menu_atlas = renderer.load_menu_atlas(&mut gpu, &pack.textures);
     }
 
     let view_max_tex = opts.max_tex.unwrap_or(512);
@@ -1279,14 +1322,6 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             view_max_tex,
         )?);
     }
-
-    let save_path: Option<PathBuf> = opts
-        .save_dir
-        .clone()
-        .or_else(|| std::env::var("GIZLET_SAVE_DIR").ok())
-        .filter(|s| !s.is_empty() && opts.screenshot.is_none())
-        .map(|d| PathBuf::from(d).join(DEFAULT_SAVE_FILE));
-    let loaded_save = save_path.as_ref().and_then(|p| SaveData::read_file(p).ok());
 
     let start_allowed = allowed_monsters_for_area(&monster_area_masks, &canonical_area(&opts.area));
     let (mut world, mut area_gpu) = load_area_state(
@@ -1392,10 +1427,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             &mut area_gpu.monster_skins,
         );
     }
-    let initial_muted = loaded_save.as_ref().is_some_and(|s| s.muted);
-
     eprintln!(
-        "World `{}`: {} tiles, {} walkable squares, {} props ({} animated), {} monsters, clips={}, ui_sprites={} (atlas={}), font=`{}`, etc2_hw={}",
+        "World `{}`: {} tiles, {} walkable squares, {} props ({} animated), {} monsters, clips={}, ui_sprites={} (atlas={}, menu={}), font=`{}`, etc2_hw={}",
         area_gpu.area_title,
         world.nav.tiles.len(),
         world.nav.walkable_count(),
@@ -1405,6 +1438,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         clips.len(),
         ui_sprites.len(),
         has_ui_atlas,
+        has_menu_atlas,
         renderer.hud.font_name(),
         gpu.caps().supports_etc2
     );
@@ -1417,8 +1451,6 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         area_gpu.default_dist
     };
     let mut show_telemetry = opts.show_telemetry && !opts.no_hud;
-    let mut win_w = opts.width;
-    let mut win_h = opts.height;
 
     let mut mm_rgba = vec![0u8; MINIMAP_SIZE * MINIMAP_SIZE * 4];
     let mut last_mm_tick: u32 = u32::MAX;
@@ -1721,7 +1753,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         }
         let crt = renderer.ensure_compose_rt(&mut gpu, opts.width, opts.height)?;
         let (eff_yaw, eff_pitch, eff_dist) = if ui.panel == UiPanel::Title {
-            (225.0, 22.0, 28.0)
+            (45.0, 13.0, 15.8)
         } else {
             (yaw, pitch, dist)
         };
@@ -1814,40 +1846,6 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         return Ok(());
     }
 
-    let mut audio = if opts.no_audio {
-        GameAudio::disabled()
-    } else {
-        GameAudio::open(&win, initial_muted)
-    };
-    let mut win = win;
-    if opts.play_intro || (opts.start_title && !opts.no_intro) {
-        if let WorldSource::Pack(pack) = &source {
-            if let Some(vp) = pack.video.as_ref() {
-                let quit = play_cutscene_interactive(
-                    vp,
-                    "intro",
-                    &mut win,
-                    &mut gpu,
-                    &mut renderer,
-                    &mut audio,
-                    &mut win_w,
-                    &mut win_h,
-                )?;
-                if quit {
-                    cleanup_gpu(
-                        renderer,
-                        &mut gpu,
-                        area_gpu,
-                        hero_skin,
-                        hero_static,
-                        skin_templates,
-                        weapon_apps,
-                    );
-                    return Ok(());
-                }
-            }
-        }
-    }
     if let WorldSource::Pack(pack) = &source {
         audio.set_area_bgm(&world.area_id, pack.audio.as_ref());
     }
@@ -1856,6 +1854,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     let start_time = Instant::now();
     let mut last = start_time;
     let mut fps_smooth = 60.0f32;
+    let mut perf_window_start = start_time;
+    let mut perf_window_frames: u32 = 0;
     let mut keys = [false; 256];
     let mut mouse_left = false;
     let mut mouse_right = false;
@@ -2718,7 +2718,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             apply_paperdoll_dye(hs, &world);
         }
         let (eff_yaw, eff_pitch, eff_dist) = if ui.panel == UiPanel::Title {
-            ((210.0 + now_sec as f32 * 18.0) % 360.0, 22.0, 28.0)
+            (45.0 + 13.0 * (now_sec as f32 * 0.45).sin(), 13.0, 15.8)
         } else {
             (yaw, pitch, dist)
         };
@@ -2768,6 +2768,18 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         gpu.commit();
         win.swap();
         frame_idx = frame_idx.wrapping_add(1);
+        perf_window_frames += 1;
+        let perf_dt = perf_window_start.elapsed().as_secs_f32();
+        if perf_dt >= 5.0 {
+            let avg_fps = perf_window_frames as f32 / perf_dt;
+            let avg_ms = (perf_dt * 1000.0) / perf_window_frames.max(1) as f32;
+            eprintln!(
+                "[perf] area={} panel={:?} res={}x{} render={}x{} fps={:.1} avg_ms={:.1}",
+                world.area_id, ui.panel, win_w, win_h, rw, rh, avg_fps, avg_ms
+            );
+            perf_window_start = Instant::now();
+            perf_window_frames = 0;
+        }
         std::thread::sleep(Duration::from_millis(1));
     }
 
@@ -2854,11 +2866,19 @@ fn render_frame(
     compose_target: Option<RenderTargetId>,
 ) -> Result<FrameStats, String> {
     let sh_off = world.shake_offset(now_sec);
-    let target = [
-        world.hero.pos[0] + sh_off[0],
-        world.hero.pos[1] + sh_off[1],
-        world.hero.pos[2] + 3.2,
-    ];
+    let target = if ui.panel == UiPanel::Title {
+        [
+            world.hero.pos[0],
+            world.hero.pos[1],
+            world.hero.pos[2] + 3.5,
+        ]
+    } else {
+        [
+            world.hero.pos[0] + sh_off[0],
+            world.hero.pos[1] + sh_off[1],
+            world.hero.pos[2] + 3.2,
+        ]
+    };
     let mut frame = make_frame(
         target,
         yaw_deg,
@@ -2893,21 +2913,57 @@ fn render_frame(
         frame.fog_params[0] = 1.0 / 145.0;
     }
     let mut pt_lights: Vec<([f32; 3], f32, [f32; 3])> = Vec::with_capacity(8);
-    // Soft hero personal lantern light
     let h_col = world.hero.class.accent_rgba();
-    pt_lights.push((
-        [
-            world.hero.pos[0],
-            world.hero.pos[1],
-            world.hero.pos[2] + 6.0,
-        ],
-        22.0,
-        [
-            0.45 + h_col[0] * 0.35,
-            0.45 + h_col[1] * 0.35,
-            0.45 + h_col[2] * 0.35,
-        ],
-    ));
+    if ui.panel == UiPanel::Title {
+        // Dramatic Diablo III character-select showcase lighting: warm amber front-left torch
+        // key + cool cathedral sapphire backlight rim + subtle class-colored pedestal underglow.
+        frame.sun_color = [0.62, 0.48, 0.40, 0.0];
+        frame.hemi_sky = [0.18, 0.25, 0.42, 0.0];
+        frame.hemi_ground = [0.07, 0.06, 0.06, 0.0];
+        let flick = 1.0 + (now_sec as f32 * 4.8).sin() * 0.07;
+        pt_lights.push((
+            [
+                world.hero.pos[0] + 7.5,
+                world.hero.pos[1] + 5.0,
+                world.hero.pos[2] + 7.2,
+            ],
+            24.0,
+            [1.18 * flick, 0.74 * flick, 0.36 * flick],
+        ));
+        pt_lights.push((
+            [
+                world.hero.pos[0] - 6.5,
+                world.hero.pos[1] - 7.5,
+                world.hero.pos[2] + 8.5,
+            ],
+            22.0,
+            [0.32, 0.56, 1.15],
+        ));
+        pt_lights.push((
+            [
+                world.hero.pos[0] + 1.5,
+                world.hero.pos[1] + 1.5,
+                world.hero.pos[2] + 1.8,
+            ],
+            12.0,
+            [h_col[0] * 0.62, h_col[1] * 0.62, h_col[2] * 0.62],
+        ));
+    } else {
+        // Warm hero personal lantern light with subtle class tint
+        pt_lights.push((
+            [
+                world.hero.pos[0],
+                world.hero.pos[1],
+                world.hero.pos[2] + 6.5,
+            ],
+            25.0,
+            [
+                0.68 + h_col[0] * 0.32,
+                0.54 + h_col[1] * 0.28,
+                0.40 + h_col[2] * 0.24,
+            ],
+        ));
+    }
     let t_f = now_sec as f32;
     for (li, al) in area_lights
         .iter()
@@ -3237,7 +3293,13 @@ fn render_frame(
         }
     }
 
-    let hero_model = from_quat_pos_scale(rotation_z(world.hero.yaw), world.hero.pos, 1.0);
+    let hero_yaw = if ui.panel == UiPanel::Title {
+        // Face directly toward the character-select showcase camera (45°) with a heroic 3/4 turn.
+        (45.0_f32 - 20.0).to_radians()
+    } else {
+        world.hero.yaw
+    };
+    let hero_model = from_quat_pos_scale(rotation_z(hero_yaw), world.hero.pos, 1.0);
     let hero_tint = if world.hero.hit_flash > 0.0 {
         [2.6, 1.1, 1.0, 1.0]
     } else if !world.hero.is_alive() {
