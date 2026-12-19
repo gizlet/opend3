@@ -4,6 +4,7 @@
 //! All SNO serialized offsets (`SerData`) are relative to byte `0x10` (immediately
 //! after the 16-byte `0xDEADBEEF` file header).
 
+pub mod act;
 pub mod actor;
 pub mod anim;
 pub mod animset;

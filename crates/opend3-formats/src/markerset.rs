@@ -17,6 +17,30 @@ pub struct Marker {
     pub sno_group: i32,
     pub sno_id: i32,
     pub scale: f32,
+    /// Raw tag map entries `(value_type, tag_id, raw_u32)`; `value_type` 1 = f32, 2/7 = SNO/int.
+    pub tags: Vec<(i32, i32, u32)>,
+}
+
+/// Destination world SNO of a portal marker.
+pub const TAG_DEST_WORLD: i32 = 0x80A02;
+/// Destination start-location id (matches [`TAG_START_LOCATION_ID`] in the destination world).
+pub const TAG_DEST_START_ID: i32 = 0x80A03;
+/// Start-location id carried by `Start_Location_*` markers.
+pub const TAG_START_LOCATION_ID: i32 = 0x80A04;
+/// Destination level area SNO of a portal marker.
+pub const TAG_DEST_LEVEL_AREA: i32 = 0x80A05;
+/// Quest range gating the marker's spawn.
+pub const TAG_QUEST_RANGE: i32 = 0x80100;
+
+impl Marker {
+    pub fn tag(&self, id: i32) -> Option<u32> {
+        self.tags.iter().find(|t| t.1 == id).map(|t| t.2)
+    }
+
+    /// A tag holding a valid (non-negative, non-`-1`) SNO or integer.
+    pub fn tag_sno(&self, id: i32) -> Option<i32> {
+        self.tag(id).map(|v| v as i32).filter(|&v| v > 0)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -55,6 +79,7 @@ impl MarkerSet {
             let target_sno = read_i32(bytes, p + 0xA4)?;
             let ser_tags = SerData::read(bytes, p + 0xA8)?;
             let mut scale = 1.0f32;
+            let mut tags = Vec::new();
             if let Ok(tbytes) = ser_tags.slice(buf) {
                 if tbytes.len() >= 4 {
                     let tcnt = read_u32(tbytes, 0)? as usize;
@@ -63,6 +88,7 @@ impl MarkerSet {
                         let tp = 4 + j * 12;
                         let tag_type = read_i32(tbytes, tp)?;
                         let tag_id = read_i32(tbytes, tp + 4)?;
+                        tags.push((tag_type, tag_id, read_u32(tbytes, tp + 8)?));
                         if tag_type == 1 && tag_id == TAG_MARKER_SCALE {
                             let s = read_f32(tbytes, tp + 8)?;
                             if s.is_finite() && s > 0.01 && s < 100.0 {
@@ -80,6 +106,7 @@ impl MarkerSet {
                 sno_group,
                 sno_id: target_sno,
                 scale,
+                tags,
             });
         }
         Ok(Self {
