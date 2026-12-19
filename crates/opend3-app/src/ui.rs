@@ -392,15 +392,28 @@ pub fn draw_world_overlays(
                 let sc = scale * 0.70;
                 let tw = hud.measure_text(&label, sc);
                 let th = hud.text_height(sc);
-                let bx = sx - tw * 0.5 - 5.0;
-                let by = sy - th - 4.0;
+                let bw = tw + 10.0;
+                let bh = th + 6.0;
+                let top_safe = 56.0 * scale;
+                let bot_safe = sh - 98.0 * scale;
+                let mut bx = sx - tw * 0.5 - 5.0;
+                let mut by = sy - th - 4.0;
+                if !near
+                    && (by < top_safe
+                        || by + bh > bot_safe
+                        || (bx + bw > sw - 172.0 * scale && by < 212.0 * scale))
+                {
+                    continue;
+                }
+                bx = bx.clamp(8.0, (sw - bw - 8.0).max(8.0));
+                by = by.clamp(top_safe, (bot_safe - bh).max(top_safe));
                 let col = if near {
                     [138, 240, 255, 255]
                 } else {
                     [102, 186, 232, 225]
                 };
-                hud.rect(bx, by, tw + 10.0, th + 6.0, [10, 16, 22, 215]);
-                hud.rect_outline(bx, by, tw + 10.0, th + 6.0, 1.2, col);
+                hud.rect(bx, by, bw, bh, [10, 16, 22, 215]);
+                hud.rect_outline(bx, by, bw, bh, 1.2, col);
                 hud.text(bx + 5.0, by + 3.0, sc, &label, col);
             }
         }

@@ -54,6 +54,7 @@ pub const TAG_PARTICLES: [u8; 4] = *b"PART";
 pub const TAG_PORTALS: [u8; 4] = *b"PORT";
 pub const TAG_WORLD_NODES: [u8; 4] = *b"WNOD";
 pub const TAG_DRLG_POOLS: [u8; 4] = *b"DRLG";
+pub const TAG_SHAKES: [u8; 4] = *b"SHAK";
 
 pub mod portal_kind {
     pub const DOOR: u8 = 0;
@@ -260,6 +261,15 @@ pub struct PackedWorldNode {
     pub map_x: f32,
     pub map_y: f32,
     pub links: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedShake {
+    pub id: String,
+    pub sno_id: i32,
+    pub duration: f32,
+    pub amplitude: f32,
+    pub frequency: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1178,6 +1188,49 @@ impl CatalogPack {
                 map_x,
                 map_y,
                 links,
+            });
+        }
+        out
+    }
+
+    pub fn set_shakes(&mut self, rows: &[PackedShake]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 32 + 4);
+        w.write_u32(rows.len() as u32);
+        for s in rows {
+            w.write_str(&s.id);
+            w.write_i32(s.sno_id);
+            w.write_f32(s.duration);
+            w.write_f32(s.amplitude);
+            w.write_f32(s.frequency);
+        }
+        self.set_section(TAG_SHAKES, w.into_bytes());
+    }
+
+    pub fn shakes(&self) -> Vec<PackedShake> {
+        let Some(buf) = self.section(TAG_SHAKES) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let (Ok(id), Ok(sno_id), Ok(duration), Ok(amplitude), Ok(frequency)) = (
+                r.read_str(),
+                r.read_i32(),
+                r.read_f32(),
+                r.read_f32(),
+                r.read_f32(),
+            ) else {
+                break;
+            };
+            out.push(PackedShake {
+                id,
+                sno_id,
+                duration,
+                amplitude,
+                frequency,
             });
         }
         out

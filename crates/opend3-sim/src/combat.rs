@@ -427,6 +427,31 @@ pub enum SoundEvent {
     BossRoar,
     QuestUpdate,
     QuestComplete,
+    Footstep,
+    Swing,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GroundDecal {
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub color: [f32; 4],
+    pub age: f32,
+    pub max_age: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HitBurst {
+    pub pos: [f32; 3],
+    pub color: [f32; 4],
+    pub is_crit: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DeathBurst {
+    pub pos: [f32; 3],
+    pub is_skeleton: bool,
+    pub is_boss: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -530,8 +555,15 @@ pub struct CombatWorld {
     pub drops: Vec<GroundDrop>,
     pub popups: Vec<DamagePopup>,
     pub rings: Vec<FxRing>,
+    pub decals: Vec<GroundDecal>,
+    pub hit_bursts: Vec<HitBurst>,
+    pub death_bursts: Vec<DeathBurst>,
     pub toasts: Vec<Toast>,
     pub sound_events: Vec<SoundEvent>,
+    pub hitstop_timer: f32,
+    pub shake_timer: f32,
+    pub shake_duration: f32,
+    pub shake_amp: f32,
     pub item_templates: Vec<ItemTemplate>,
     pub exp_table: Vec<u32>,
     pub target_monster_id: Option<u32>,
@@ -573,8 +605,15 @@ impl CombatWorld {
             drops: Vec::new(),
             popups: Vec::new(),
             rings: Vec::new(),
+            decals: Vec::new(),
+            hit_bursts: Vec::new(),
+            death_bursts: Vec::new(),
             toasts: Vec::new(),
             sound_events: Vec::new(),
+            hitstop_timer: 0.0,
+            shake_timer: 0.0,
+            shake_duration: 0.0,
+            shake_amp: 0.0,
             item_templates: Vec::new(),
             exp_table: Vec::new(),
             target_monster_id: None,
@@ -585,6 +624,38 @@ impl CombatWorld {
             next_id: 1,
             rng: 0x9E37_79B9_7F4A_7C15,
         }
+    }
+
+    pub fn trigger_shake(&mut self, amp: f32, duration: f32) {
+        if amp >= self.shake_amp || self.shake_timer <= 0.01 {
+            self.shake_amp = amp.clamp(0.0, 5.0);
+            self.shake_duration = duration.max(0.05);
+            self.shake_timer = self.shake_duration;
+        }
+    }
+
+    /// Deterministic decaying camera-target XY shake offset in world units.
+    pub fn shake_offset(&self, time_sec: f64) -> [f32; 2] {
+        if self.shake_timer <= 0.0 || self.shake_duration <= 0.0 {
+            return [0.0, 0.0];
+        }
+        let env = (self.shake_timer / self.shake_duration).clamp(0.0, 1.0);
+        let mag = self.shake_amp * env * env;
+        let t = time_sec as f32 * 52.0;
+        [t.sin() * mag, (t * 1.37 + 1.1).cos() * mag]
+    }
+
+    pub fn spawn_decal(&mut self, pos: [f32; 3], radius: f32, color: [f32; 4], max_age: f32) {
+        if self.decals.len() >= 36 {
+            self.decals.remove(0);
+        }
+        self.decals.push(GroundDecal {
+            pos,
+            radius,
+            color,
+            age: 0.0,
+            max_age: max_age.max(0.5),
+        });
     }
 
     pub fn push_toast(&mut self, text: impl Into<String>, color: [f32; 4]) {
@@ -1085,6 +1156,18 @@ impl CombatWorld {
 
         for d in &mut self.drops {
             d.age += dt;
+        }
+        for dc in &mut self.decals {
+            dc.age += dt;
+        }
+        self.decals.retain(|dc| dc.age < dc.max_age);
+        self.shake_timer = (self.shake_timer - dt).max(0.0);
+        if self.hitstop_timer > 0.0 {
+            self.hitstop_timer = (self.hitstop_timer - dt).max(0.0);
+            for m in &mut self.monsters {
+                m.hit_flash = (m.hit_flash - dt * 0.35).max(0.0);
+            }
+            return;
         }
 
         // Cooldowns & timers
@@ -1946,7 +2029,35 @@ impl CombatWorld {
         });
 
         let is_skeleton = kind_idx >= 2;
+        let ac = self.hero.class.accent_rgba();
+        self.hit_bursts.push(HitBurst {
+            pos: mpos,
+            color: ac,
+            is_crit,
+        });
+        if is_crit {
+            self.hitstop_timer = self.hitstop_timer.max(0.036);
+            self.trigger_shake(1.15, 0.16);
+        }
         if killed {
+            self.hitstop_timer = self.hitstop_timer.max(if is_boss { 0.09 } else { 0.026 });
+            self.trigger_shake(
+                if is_boss { 3.2 } else { 0.85 },
+                if is_boss { 0.45 } else { 0.14 },
+            );
+            self.death_bursts.push(DeathBurst {
+                pos: mpos,
+                is_skeleton,
+                is_boss,
+            });
+            let decal_col = if is_boss {
+                [0.24, 0.56, 0.72, 0.68]
+            } else if is_skeleton {
+                [0.32, 0.30, 0.24, 0.52]
+            } else {
+                [0.38, 0.04, 0.04, 0.66]
+            };
+            self.spawn_decal(mpos, if is_boss { 7.5 } else { 3.2 }, decal_col, 14.0);
             self.hero.kills += 1;
             self.recent_kills += 1;
             self.hero.fury = (self.hero.fury + 6.0).min(self.hero.max_fury);
@@ -2395,6 +2506,7 @@ impl CombatWorld {
         self.hero.hp = (self.hero.hp - dmg).max(0.0);
         self.hero.hit_flash = 0.14;
         self.hero.invuln_timer = 0.25;
+        self.trigger_shake(0.95, 0.15);
         self.sound_events.push(SoundEvent::HeroHit);
         let p = self.hero.pos;
         self.popups.push(DamagePopup {
@@ -3004,5 +3116,44 @@ mod tests {
         });
         assert!(world.hero.hp > 200.0);
         assert!(world.hero.potion_cd > 7.0);
+    }
+
+    #[test]
+    fn shake_hitstop_and_decal_cap() {
+        let nav = flat_nav(20, 20);
+        let mut world = CombatWorld::new(nav, "cathedral".into(), [25.0, 25.0, 0.0], None);
+
+        // Decal ring buffer caps at 36 entries.
+        for i in 0..50 {
+            world.spawn_decal([i as f32, 0.0, 0.0], 2.5, [0.4, 0.05, 0.05, 0.6], 10.0);
+        }
+        assert_eq!(world.decals.len(), 36);
+        assert!((world.decals[0].pos[0] - 14.0).abs() < 1e-4);
+
+        // Shake triggers non-zero offset and decays cleanly to zero.
+        world.trigger_shake(1.5, 0.12);
+        let s0 = world.shake_offset(0.05);
+        assert!(s0[0].abs() > 1e-4 || s0[1].abs() > 1e-4);
+
+        // Hitstop freezes hero cooldown ticks while still decaying timers.
+        world.hero.potion_cd = 3.0;
+        world.hitstop_timer = 0.06;
+        world.step(CombatInput {
+            dt: 0.03,
+            ..Default::default()
+        });
+        assert!((world.hero.potion_cd - 3.0).abs() < 1e-5);
+        assert!(world.hitstop_timer > 0.0);
+
+        // Step past hitstop & shake duration.
+        for _ in 0..6 {
+            world.step(CombatInput {
+                dt: 0.03,
+                ..Default::default()
+            });
+        }
+        assert_eq!(world.shake_timer, 0.0);
+        assert_eq!(world.shake_offset(0.5), [0.0, 0.0]);
+        assert!(world.hero.potion_cd < 3.0);
     }
 }

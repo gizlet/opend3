@@ -33,11 +33,11 @@ pub use catalog::{
     npc_role, portal_kind, CatalogPack, PackedAreaLight, PackedAreaWeather, PackedBossDef,
     PackedDialogue, PackedDialogueLine, PackedDrlgPoolTile, PackedGizmo, PackedHeroAnims,
     PackedHeroDef, PackedItemTemplate, PackedLore, PackedMonsterAffix, PackedPortal,
-    PackedPowerInfo, PackedQuestSummary, PackedSkillKit, PackedTownNpc, PackedVfxPreset,
-    PackedWorldNode, TAG_BOSSES, TAG_CONVERSATIONS, TAG_DRLG_POOLS, TAG_EXP, TAG_GIZMOS,
-    TAG_HANDICAP, TAG_HEROES, TAG_HERO_ANIMS, TAG_ITEMS, TAG_LIGHTS, TAG_LORE, TAG_MONSTER_AFFIXES,
-    TAG_MONSTER_LEVELS, TAG_PARTICLES, TAG_PORTALS, TAG_POWERS, TAG_QUESTS, TAG_SKILLKITS,
-    TAG_TOWN_NPCS, TAG_WEATHER, TAG_WORLD_NODES,
+    PackedPowerInfo, PackedQuestSummary, PackedShake, PackedSkillKit, PackedTownNpc,
+    PackedVfxPreset, PackedWorldNode, TAG_BOSSES, TAG_CONVERSATIONS, TAG_DRLG_POOLS, TAG_EXP,
+    TAG_GIZMOS, TAG_HANDICAP, TAG_HEROES, TAG_HERO_ANIMS, TAG_ITEMS, TAG_LIGHTS, TAG_LORE,
+    TAG_MONSTER_AFFIXES, TAG_MONSTER_LEVELS, TAG_PARTICLES, TAG_PORTALS, TAG_POWERS, TAG_QUESTS,
+    TAG_SHAKES, TAG_SKILLKITS, TAG_TOWN_NPCS, TAG_WEATHER, TAG_WORLD_NODES,
 };
 pub use manifest::{find_pack_dir, PackManifest};
 pub use mesh::{PackedAppearance, PackedSkin, PackedSubMesh, PackedVertex};
