@@ -161,6 +161,16 @@ pub struct WorldRecord {
     pub flags: i32,
     pub body_len: usize,
     pub section_count: usize,
+    /// `Music` SNO (group 62) or `-1`.
+    pub music_sno: i32,
+    /// `AmbientSound` SNO (group 5) or `-1`.
+    pub ambient_sno: i32,
+    /// `Reverb` SNO (group 60) or `-1`.
+    pub reverb_sno: i32,
+    /// `Weather` SNO (group 47) or `-1`.
+    pub weather_sno: i32,
+    /// World-level `MarkerSet` SNO (group 24) or `-1`.
+    pub marker_set_sno: i32,
 }
 
 impl WorldRecord {
@@ -168,6 +178,13 @@ impl WorldRecord {
         let base = parse_generic(buf, 0x20, "Worlds")?;
         let is_generated =
             (base.flags & 1) != 0 || (buf.len() >= 0x24 && read_i32(buf, 0x20).unwrap_or(0) != 0);
+        let at = |p: usize| -> i32 {
+            if buf.len() >= p + 4 {
+                read_i32(buf, p).unwrap_or(-1)
+            } else {
+                -1
+            }
+        };
         Ok(Self {
             version: base.version,
             sno_id: base.sno_id,
@@ -175,6 +192,11 @@ impl WorldRecord {
             flags: base.flags,
             body_len: base.body_len,
             section_count: base.section_count,
+            music_sno: at(0x98),
+            ambient_sno: at(0xA8),
+            reverb_sno: at(0xAC),
+            weather_sno: at(0xB0),
+            marker_set_sno: at(0xC8),
         })
     }
 }

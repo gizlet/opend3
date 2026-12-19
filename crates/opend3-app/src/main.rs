@@ -1,6 +1,7 @@
 //! `opend3` CLI and interactive client built on `gizlet/game-kit`.
 
 mod audio;
+mod coverage_cmd;
 mod missing_data;
 mod ui;
 mod video;
@@ -45,6 +46,7 @@ fn usage() -> ! {
          Usage:\n\
            opend3 inspect --data <dir> [--locale zhCN] [--search <text>] [--group <name>] [--sno <id>]\n\
            opend3 audit   --data <casc_dir> [--group <name>] [--limit <n>]\n\
+           opend3 coverage --data <casc_dir> [--act <1-5>] [--verbose] [--json]\n\
            opend3 model   --data <dir> (--name <name> | --sno <id>) [view options]\n\
            opend3 scene   --data <dir> (--name <name> | --sno <id>) [view options]\n\
            opend3 world   --data <dir> [--area tristram|cain|inn|old_ruins|cathedral|cath_l1|cath_l2|crypt] [view options]\n\
@@ -111,6 +113,9 @@ fn usage() -> ! {
 
 #[derive(Default)]
 pub(crate) struct Opts {
+    pub(crate) act: Option<u8>,
+    pub(crate) json: bool,
+    pub(crate) verbose: bool,
     pub(crate) data: Option<String>,
     pub(crate) out: Option<String>,
     pub(crate) mode: Option<String>,
@@ -229,6 +234,9 @@ fn parse_opts(args: &[String]) -> Opts {
             "--save-dir" => o.save_dir = Some(next(&mut i).to_string()),
             "--ui-panel" => o.ui_panel = Some(next(&mut i).to_string()),
             "--limit" => o.limit = Some(next(&mut i).parse().unwrap_or_else(|_| usage())),
+            "--act" => o.act = Some(next(&mut i).parse().unwrap_or_else(|_| usage())),
+            "--json" => o.json = true,
+            "--verbose" => o.verbose = true,
             "--sim-ticks" => o.sim_ticks = next(&mut i).parse().unwrap_or_else(|_| usage()),
             "--max-tex" => o.max_tex = Some(next(&mut i).parse().unwrap_or_else(|_| usage())),
             "--lightmap-tex" => {
@@ -304,6 +312,10 @@ fn main() {
         "audit" => {
             let arc = open_casc(data, opts.locale.as_deref());
             run_audit(&arc, &opts)
+        }
+        "coverage" => {
+            let arc = open_casc(data, opts.locale.as_deref());
+            coverage_cmd::run_coverage(&arc, &opts)
         }
         "world" => {
             let is_headless_smoke = opts.test_walk

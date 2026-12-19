@@ -16,6 +16,7 @@ pub mod floor;
 pub mod gzla;
 pub mod manifest;
 pub mod mesh;
+pub mod model;
 pub mod packer;
 pub mod preset;
 pub mod ui_atlas;
