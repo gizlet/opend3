@@ -340,7 +340,7 @@ pub fn optimize_appearance(
                 edge_len_penalty: 0.001,
                 min_normal_dot: 0.45,
                 min_tri_area2: 1e-6,
-                boundary_weight_mul: 24.0,
+                boundary_weight_mul: 8.0,
                 min_tris: 24,
             };
             let groups = build_collapse_groups(&b.verts, &b.skin, b.has_skin);

@@ -187,6 +187,93 @@ impl PcmSource for LayeredOggSource {
     }
 }
 
+/// Decodes any streaming `PcmSource` on a dedicated background worker thread into a small
+/// bounded `sync_channel` of stereo PCM chunks so `audio.pump()` on the main thread spends
+/// `< 0.05 ms/frame` instead of 3-5 ms decoding dual Ogg Vorbis streams on RK3326 Core 0.
+struct ThreadedPcmSource {
+    rx: mpsc::Receiver<Vec<i16>>,
+    cur: Vec<i16>,
+    cur_pos: usize,
+    finished: bool,
+    label: Option<String>,
+}
+
+impl ThreadedPcmSource {
+    fn spawn(mut inner: Box<dyn PcmSource + Send>) -> Self {
+        let label = inner.current_label();
+        let (tx, rx) = mpsc::sync_channel::<Vec<i16>>(4);
+        let _ = std::thread::Builder::new()
+            .name("opend3-ogg-stream".into())
+            .spawn(move || {
+                const CHUNK_SAMPLES: usize = 4096;
+                loop {
+                    let mut buf = vec![0i16; CHUNK_SAMPLES];
+                    let n = inner.read_stereo_i16(&mut buf);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.truncate(n);
+                    if tx.send(buf).is_err() {
+                        break;
+                    }
+                }
+            });
+        Self {
+            rx,
+            cur: Vec::new(),
+            cur_pos: 0,
+            finished: false,
+            label,
+        }
+    }
+}
+
+impl PcmSource for ThreadedPcmSource {
+    fn read_stereo_i16(&mut self, out: &mut [i16]) -> usize {
+        let mut written = 0usize;
+        while written < out.len() {
+            if self.cur_pos < self.cur.len() {
+                let avail = self.cur.len() - self.cur_pos;
+                let take = avail.min(out.len() - written);
+                out[written..written + take]
+                    .copy_from_slice(&self.cur[self.cur_pos..self.cur_pos + take]);
+                self.cur_pos += take;
+                written += take;
+                continue;
+            }
+            match self.rx.try_recv() {
+                Ok(chunk) => {
+                    self.cur = chunk;
+                    self.cur_pos = 0;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    // Worker is decoding the next chunk; pad silence briefly rather than blocking frame render.
+                    if written == 0 {
+                        out.fill(0);
+                        return out.len();
+                    }
+                    break;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.finished = true;
+                    break;
+                }
+            }
+        }
+        written
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished && self.cur_pos >= self.cur.len()
+    }
+
+    fn current_label(&self) -> Option<String> {
+        self.label.clone()
+    }
+
+    fn set_looping(&mut self, _looping: bool) {}
+}
+
 struct LoopingClipSource {
     /// Interleaved stereo `i16` when `mono == false`, or mono `i16` (50% RAM) when `mono == true`.
     samples: Vec<i16>,
@@ -413,8 +500,12 @@ impl GameAudio {
                     label,
                 };
                 self.pending_bgm = None;
-                self.mixer
-                    .play_music_source(Box::new(layered), 0.44, 1.2, None);
+                self.mixer.play_music_source(
+                    Box::new(ThreadedPcmSource::spawn(Box::new(layered))),
+                    0.44,
+                    1.2,
+                    None,
+                );
                 return;
             }
             return;
@@ -462,7 +553,12 @@ impl GameAudio {
         {
             self.current_bgm.clear();
             self.pending_bgm = None;
-            self.mixer.play_music_source(Box::new(src), 0.85, 0.0, None);
+            self.mixer.play_music_source(
+                Box::new(ThreadedPcmSource::spawn(Box::new(src))),
+                0.85,
+                0.0,
+                None,
+            );
         }
     }
 

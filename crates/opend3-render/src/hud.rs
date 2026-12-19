@@ -54,7 +54,8 @@ pub struct HudRenderer {
     ui_atlas_tex: Option<TextureId>,
     menu_atlas_tex: Option<TextureId>,
     custom_tex: Option<TextureId>,
-    minimap_tex: TextureId,
+    minimap_tex: [TextureId; 2],
+    minimap_cur: usize,
     sh_hud: ShaderId,
     pipe_hud: PipelineId,
     vbo: BufferId,
@@ -85,7 +86,7 @@ impl HudRenderer {
         })?;
 
         let mm_init = vec![0u8; MINIMAP_SIZE * MINIMAP_SIZE * 4];
-        let minimap_tex = gpu.create_texture(&TextureDesc {
+        let mm_desc = TextureDesc {
             width: MINIMAP_SIZE as u32,
             height: MINIMAP_SIZE as u32,
             format: TextureFormat::Rgba8,
@@ -97,7 +98,8 @@ impl HudRenderer {
             }],
             generate_mipmaps: false,
             label: "opend3_minimap",
-        })?;
+        };
+        let minimap_tex = [gpu.create_texture(&mm_desc)?, gpu.create_texture(&mm_desc)?];
 
         let sh_hud = gpu.create_shader(&shaders_gen::HUD)?;
         let layout = [VertexBufferLayout {
@@ -161,6 +163,7 @@ impl HudRenderer {
             menu_atlas_tex: None,
             custom_tex: None,
             minimap_tex,
+            minimap_cur: 0,
             sh_hud,
             pipe_hud,
             vbo,
@@ -301,8 +304,11 @@ impl HudRenderer {
 
     pub fn update_minimap(&mut self, gpu: &mut GfxDevice, rgba: &[u8]) {
         if rgba.len() == MINIMAP_SIZE * MINIMAP_SIZE * 4 {
+            // Ping-pong between two textures so glTexSubImage2D never stalls an in-flight
+            // Mali-G31 / Panfrost frame still sampling the previous minimap texture.
+            self.minimap_cur ^= 1;
             gpu.update_texture_region(
-                self.minimap_tex,
+                self.minimap_tex[self.minimap_cur],
                 0,
                 0,
                 MINIMAP_SIZE as u32,
@@ -718,7 +724,7 @@ impl HudRenderer {
                 HudTexKind::Font => self.font_tex,
                 HudTexKind::UiAtlas => self.ui_atlas_tex.unwrap_or(self.font_tex),
                 HudTexKind::MenuAtlas => self.menu_atlas_tex.unwrap_or(self.font_tex),
-                HudTexKind::Minimap => self.minimap_tex,
+                HudTexKind::Minimap => self.minimap_tex[self.minimap_cur],
                 HudTexKind::Custom => self.custom_tex.unwrap_or(self.font_tex),
             };
             pass.set_bindings(&Bindings {
@@ -734,7 +740,7 @@ impl HudRenderer {
                 vertex_buffers: &[self.vbo],
                 vertex_offsets: &[],
                 index_buffer: Some((self.ibo, IndexType::U16, 0)),
-                textures: &[self.minimap_tex],
+                textures: &[self.minimap_tex[self.minimap_cur]],
             });
             pass.draw_indexed(first, 6, 1);
         }
@@ -750,6 +756,7 @@ impl HudRenderer {
         gpu.destroy_pipeline(self.pipe_hud);
         gpu.destroy_shader(self.sh_hud);
         gpu.destroy_texture(self.font_tex);
-        gpu.destroy_texture(self.minimap_tex);
+        gpu.destroy_texture(self.minimap_tex[0]);
+        gpu.destroy_texture(self.minimap_tex[1]);
     }
 }

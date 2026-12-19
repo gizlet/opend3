@@ -169,7 +169,10 @@ struct CachedPackedTex {
 
 pub struct Renderer {
     sh_mesh: ShaderId,
+    sh_opaque: ShaderId,
+    sh_static: ShaderId,
     sh_blit: ShaderId,
+    pipe_static: PipelineId,
     pipe_opaque: PipelineId,
     pipe_alphatest: PipelineId,
     pipe_blend: PipelineId,
@@ -206,6 +209,8 @@ pub struct Renderer {
 impl Renderer {
     pub fn new(gpu: &mut GfxDevice) -> Result<Self, String> {
         let sh_mesh = gpu.create_shader(&shaders_gen::MESH)?;
+        let sh_opaque = gpu.create_shader(&shaders_gen::MESH_OPAQUE)?;
+        let sh_static = gpu.create_shader(&shaders_gen::MESH_STATIC)?;
         let sh_blit = gpu.create_shader(&shaders_gen::BLIT)?;
 
         let mesh_layout = [VertexBufferLayout {
@@ -240,11 +245,23 @@ impl Renderer {
             ],
         }];
 
-        let pipe_opaque = gpu.create_pipeline(&PipelineDesc {
-            shader: sh_mesh,
+        let pipe_static = gpu.create_pipeline(&PipelineDesc {
+            shader: sh_static,
             vertex_buffers: &mesh_layout,
             primitive: Primitive::Triangles,
-            cull: CullMode::None,
+            cull: CullMode::Back,
+            front_face: FrontFace::Ccw,
+            depth: DepthState::LESS_WRITE,
+            blend: None,
+            has_depth_attachment: true,
+            label: "opend3_static",
+            ..Default::default()
+        })?;
+        let pipe_opaque = gpu.create_pipeline(&PipelineDesc {
+            shader: sh_opaque,
+            vertex_buffers: &mesh_layout,
+            primitive: Primitive::Triangles,
+            cull: CullMode::Back,
             front_face: FrontFace::Ccw,
             depth: DepthState::LESS_WRITE,
             blend: None,
@@ -631,7 +648,10 @@ impl Renderer {
 
         Ok(Self {
             sh_mesh,
+            sh_opaque,
+            sh_static,
             sh_blit,
+            pipe_static,
             pipe_opaque,
             pipe_alphatest,
             pipe_blend,
@@ -1211,6 +1231,62 @@ impl Renderer {
         (evicted, freed_vram)
     }
 
+    /// Single-pass direct render (3D + inline ACES/gothic grade + queued HUD) into the swapchain
+    /// (`target = None`) or a full-resolution target when `render_res == screen_res`, eliminating
+    /// an entire offscreen FBO write/read/blit round-trip on Mali-G31's DDR3L bus.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_direct_with_hud(
+        &mut self,
+        gpu: &mut GfxDevice,
+        target: Option<RenderTargetId>,
+        screen_w: u32,
+        screen_h: u32,
+        clear_rgba: [f32; 4],
+        frame: &FrameParams,
+        draws: &[DrawCall<'_>],
+        shadows: &[([f32; 3], f32)],
+        fx_rings: &[([f32; 3], f32, [f32; 4])],
+        fx_beams: &[FxBeam],
+        fx_orbs: &[FxOrb],
+        cull: Option<CullSphere>,
+        draw_hud: bool,
+    ) -> FrameStats {
+        let hud_mm = if draw_hud {
+            Some(self.hud.upload(gpu))
+        } else {
+            None
+        };
+        let mut direct_frame = *frame;
+        direct_frame.light_color[0][3] = 1.0 / screen_w.max(1) as f32;
+        direct_frame.light_color[1][3] = 1.0 / screen_h.max(1) as f32;
+        let mut stats = FrameStats {
+            textures_cached: self.tex_cache.len() + self.packed_tex_cache.len(),
+            vram_tex_bytes: self.vram_tex_bytes,
+            etc2_vram_bytes: self.etc2_vram_bytes,
+            native_etc2: gpu.caps().supports_etc2,
+            particles: self.particle_count,
+            point_lights: frame.sun_dir[3].round().clamp(0.0, MAX_POINT_LIGHTS as f32) as usize,
+            ..Default::default()
+        };
+        let mut pass = gpu.begin_pass(target, PassAction::clear(clear_rgba));
+        self.draw_scene_into_pass(
+            &mut pass,
+            &direct_frame,
+            draws,
+            shadows,
+            fx_rings,
+            fx_beams,
+            fx_orbs,
+            cull,
+            &mut stats,
+        );
+        if let Some(mm_first) = hud_mm {
+            self.hud.draw(&mut pass, screen_w, screen_h, mm_first);
+        }
+        pass.end();
+        stats
+    }
+
     /// Render 3D draw calls, blob shadows, additive ground VFX rings, vertical loot beams,
     /// and crossed additive glow orbs into the offscreen target.
     #[allow(clippy::too_many_arguments)]
@@ -1229,7 +1305,6 @@ impl Renderer {
         cull: Option<CullSphere>,
     ) -> Result<(RenderTargetId, FrameStats), String> {
         let rt = self.ensure_offscreen(gpu, width, height)?;
-        let frustum = Frustum::from_view_proj_z01(&frame.view_proj);
         let mut stats = FrameStats {
             textures_cached: self.tex_cache.len() + self.packed_tex_cache.len(),
             vram_tex_bytes: self.vram_tex_bytes,
@@ -1239,8 +1314,28 @@ impl Renderer {
             point_lights: frame.sun_dir[3].round().clamp(0.0, MAX_POINT_LIGHTS as f32) as usize,
             ..Default::default()
         };
-
         let mut pass = gpu.begin_pass(Some(rt), PassAction::clear(clear_rgba));
+        self.draw_scene_into_pass(
+            &mut pass, frame, draws, shadows, fx_rings, fx_beams, fx_orbs, cull, &mut stats,
+        );
+        pass.end();
+        Ok((rt, stats))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_scene_into_pass(
+        &self,
+        pass: &mut game_kit_gfx::Pass<'_>,
+        frame: &FrameParams,
+        draws: &[DrawCall<'_>],
+        shadows: &[([f32; 3], f32)],
+        fx_rings: &[([f32; 3], f32, [f32; 4])],
+        fx_beams: &[FxBeam],
+        fx_orbs: &[FxOrb],
+        cull: Option<CullSphere>,
+        stats: &mut FrameStats,
+    ) {
+        let frustum = Frustum::from_view_proj_z01(&frame.view_proj);
         let mut frame_bound = false;
         let mut active_pipe: Option<PipelineId> = None;
         for transparent_pass in [false, true] {
@@ -1278,19 +1373,21 @@ impl Renderer {
                         stats.culled += 1;
                         continue;
                     }
+                    let (lm_tex, use_lm) = match (dc.use_lightmap, sm.lightmap) {
+                        (true, Some(t)) => (t, 1.0),
+                        _ => (self.white_tex, 0.0),
+                    };
                     let (pipe, cutoff) = match sm.alpha_mode {
+                        AlphaMode::Opaque if use_lm > 0.5 => (self.pipe_static, 0.0),
                         AlphaMode::Opaque => (self.pipe_opaque, 0.0),
                         AlphaMode::AlphaTest => (self.pipe_alphatest, 0.4),
                         AlphaMode::AlphaBlend => (self.pipe_blend, 0.01),
                         AlphaMode::Additive => (self.pipe_additive, 0.01),
                     };
-                    let (lm_tex, use_lm) = match (dc.use_lightmap, sm.lightmap) {
-                        (true, Some(t)) => (t, 1.0),
-                        _ => (self.white_tex, 0.0),
-                    };
                     if active_pipe != Some(pipe) {
                         pass.set_pipeline(pipe);
                         active_pipe = Some(pipe);
+                        frame_bound = false;
                     }
                     if !frame_bound {
                         pass.set_uniform(0, frame);
@@ -1647,8 +1744,6 @@ impl Renderer {
             stats.draws += 1;
             stats.triangles += self.particle_count * 2;
         }
-        pass.end();
-        Ok((rt, stats))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1806,12 +1901,15 @@ impl Renderer {
         gpu.destroy_buffer(self.beam_ibo);
         gpu.destroy_buffer(self.particle_vbo);
         gpu.destroy_buffer(self.particle_ibo);
+        gpu.destroy_pipeline(self.pipe_static);
         gpu.destroy_pipeline(self.pipe_opaque);
         gpu.destroy_pipeline(self.pipe_alphatest);
         gpu.destroy_pipeline(self.pipe_blend);
         gpu.destroy_pipeline(self.pipe_additive);
         gpu.destroy_pipeline(self.pipe_blit);
         gpu.destroy_shader(self.sh_mesh);
+        gpu.destroy_shader(self.sh_opaque);
+        gpu.destroy_shader(self.sh_static);
         gpu.destroy_shader(self.sh_blit);
     }
 }
