@@ -25,6 +25,54 @@ fn verify_intrinsic(item: &ItemInstance, template: &ItemTemplate) -> Result<(), 
     Ok(())
 }
 
+/// Consume each authored choice in order, including all the modifiers of a
+/// multi-attribute row. Empty source slots cannot claim a random replacement.
+fn verify_slots(
+    item: &ItemInstance,
+    t: &ItemTemplate,
+    affixes: &[AffixDef],
+) -> Result<(usize, usize), String> {
+    let mut used = Vec::new();
+    let mut cursor = t.intrinsic.len();
+    for slot in &t.affix_slots {
+        let mut choices = affixes
+            .iter()
+            .filter(|a| {
+                slot.accepts(
+                    a,
+                    &t.affix_slots,
+                    item.rarity,
+                    t.item_level,
+                    &t.type_hashes,
+                    &t.intrinsic,
+                ) && (matches!(a.group, 0 | -1) || !used.contains(&a.group))
+            })
+            .peekable();
+        if choices.peek().is_none() {
+            continue;
+        }
+        let found = choices
+            .find(|a| {
+                !a.modifiers.is_empty()
+                    && item
+                        .affixes
+                        .get(cursor..cursor + a.modifiers.len())
+                        .is_some_and(|values| {
+                            values.iter().zip(&a.modifiers).all(|(v, m)| {
+                                v.kind == m.kind
+                                    && (m.min..=m.max).contains(&v.value)
+                                    && v.power_sno
+                                        == if m.kind.targets_power() { m.param } else { -1 }
+                            })
+                        })
+            })
+            .ok_or_else(|| format!("{} slot {} missing eligible grouped roll", t.id, slot.index))?;
+        cursor += found.modifiers.len();
+        used.push(found.group);
+    }
+    Ok((cursor, used.len()))
+}
+
 fn verify_roll(
     item: &ItemInstance,
     level: u32,
@@ -48,9 +96,11 @@ fn verify_roll(
         ));
     }
     verify_intrinsic(item, t)?;
-    for af in &item.affixes[t.intrinsic.len()..] {
+    let (start, _) = verify_slots(item, t, affixes)?;
+    for af in &item.affixes[start..] {
         let valid = affixes.iter().any(|d| {
-            (d.ilvl_min..=d.ilvl_max).contains(&item.item_level)
+            !t.affix_slots.iter().any(|s| s.matches(d))
+                && (d.ilvl_min..=d.ilvl_max).contains(&item.item_level)
                 && (!d.legendary_only || item.rarity >= ItemRarity::Set)
                 && (d.item_types.is_empty()
                     || d.item_types.iter().any(|ty| t.type_hashes.contains(ty)))
@@ -192,6 +242,27 @@ pub fn verify(
     let mut intrinsic_rows = 0;
     let mut shield_rows = 0;
     let mut ranged_rows = 0;
+    let mut group_rng = 7331;
+    let mut grouped_items = 0;
+    let mut group_slots = 0;
+    let mut group_rolls = 0;
+    for t in items.iter().filter(|t| !t.affix_slots.is_empty()) {
+        let level = u32::from(t.item_level.max(t.req_level));
+        let it = try_roll_item_for_slot(
+            &mut group_rng,
+            1,
+            level,
+            t.slot,
+            t.rarity_hint,
+            std::slice::from_ref(t),
+            affixes,
+        )
+        .ok_or_else(|| format!("{}: group template did not roll", t.id))?;
+        verify_intrinsic(&it, t)?;
+        group_slots += t.affix_slots.len();
+        group_rolls += verify_slots(&it, t, affixes)?.1;
+        grouped_items += 1;
+    }
     let mut intrinsic_rng = 1619;
     for t in items.iter().filter(|t| !t.intrinsic.is_empty()) {
         let level = u32::from(t.item_level.max(t.req_level));
@@ -452,6 +523,6 @@ pub fn verify(
             bad.iter().take(12).cloned().collect::<Vec<_>>().join(", ")
         ));
     }
-    println!("PASS --test-economy | catalog_items={} affixes={} rolls={rolled} offers={offered} crafted={} upgrades={upgrades} combines={} socket_checks={effects} intrinsic_rows={intrinsic_rows} salvage_tiers={salvage_tiers} shields={shield_rows} set_members={members} set_tiers={tiers} ranged_intrinsics={ranged_rows} special_rolls={special_rolls} unavailable={special_unavailable}",items.len(),affixes.len(),recipes.len(),combines.len());
+    println!("PASS --test-economy | catalog_items={} affixes={} rolls={rolled} offers={offered} crafted={} upgrades={upgrades} combines={} socket_checks={effects} intrinsic_rows={intrinsic_rows} salvage_tiers={salvage_tiers} shields={shield_rows} set_members={members} set_tiers={tiers} ranged_intrinsics={ranged_rows} special_rolls={special_rolls} unavailable={special_unavailable} grouped_items={grouped_items} group_slots={group_slots} group_rolls={group_rolls}",items.len(),affixes.len(),recipes.len(),combines.len());
     Ok(())
 }

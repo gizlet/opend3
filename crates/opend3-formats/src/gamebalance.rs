@@ -93,6 +93,8 @@ pub struct ItemRow {
     /// Populated slots in the first inline attribute block, in source order.
     /// A missing or unsupported expression keeps its slot with a `None` range.
     pub inline_specs: Vec<AffixSpec>,
+    /// Parallel signed group and level columns. -1 is the empty group sentinel.
+    pub affix_slots: [(i32, i32); 6],
     /// Deferred references to a separate GameBalance table, in inline slot order.
     pub curve_rolls: Vec<ItemCurveRoll>,
     pub weapon_dmg_min: f32,
@@ -304,6 +306,8 @@ pub struct AffixRow {
     pub ilvl_max: i32,
     /// Affix group GBID: one affix per group per item.
     pub group: i32,
+    /// A second selector used by item slots spanning several primary groups.
+    pub family: i32,
     /// Item type GBIDs (or pseudo types such as `LegendaryOnly`) the affix applies to.
     pub item_types: Vec<i32>,
     /// Attribute modifiers: `(attribute id, param, value range)`.
@@ -631,6 +635,15 @@ impl GameBalance {
                     }
                     let hash = gbid_hash(&name);
                     let (inline_specs, curve_rolls) = item_specs(buf, chunk, formula_start)?;
+                    let mut affix_slots = [(-1, 0); 6];
+                    if version == EXPECTED_GAMEBALANCE_VERSION {
+                        for (i, slot) in affix_slots.iter_mut().enumerate() {
+                            *slot = (
+                                read_i32(chunk, 0x3e8 + 4 * i)?,
+                                read_i32(chunk, 0x400 + 4 * i)?,
+                            );
+                        }
+                    }
                     rows.push(ItemRow {
                         name,
                         hash,
@@ -645,6 +658,7 @@ impl GameBalance {
                         level_154: read_i32(chunk, 0x154)?,
                         material_lists: [0x470, 0x4a4].map(|base| item_materials(chunk, base)),
                         inline_specs,
+                        affix_slots,
                         curve_rolls,
                         weapon_dmg_min: finite_pos(read_f32(chunk, 0x1BC)?),
                         weapon_dmg_delta: finite_pos(read_f32(chunk, 0x1C0)?),
@@ -796,6 +810,11 @@ impl GameBalance {
                         ilvl_min: read_i32(chunk, 0x13C)?,
                         ilvl_max: read_i32(chunk, 0x140)?,
                         group: read_i32(chunk, 0x16C)?,
+                        family: if version == EXPECTED_GAMEBALANCE_VERSION {
+                            read_i32(chunk, 0x170)?
+                        } else {
+                            -1
+                        },
                         item_types,
                         specs,
                     });
@@ -1459,6 +1478,20 @@ mod tests {
         row[0x1BC..0x1C0].copy_from_slice(&12.0f32.to_le_bytes());
         row[0x1C0..0x1C4].copy_from_slice(&6.0f32.to_le_bytes());
         row[0x1CC..0x1D0].copy_from_slice(&1.3f32.to_le_bytes());
+        for (i, (group, level)) in [
+            (-45i32, 5i32),
+            (-1, 12),
+            (23, 0),
+            (76, 4),
+            (-1, 0),
+            (-27, 6),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            row[0x3e8 + i * 4..0x3ec + i * 4].copy_from_slice(&group.to_le_bytes());
+            row[0x400 + i * 4..0x404 + i * 4].copy_from_slice(&level.to_le_bytes());
+        }
 
         let gb = GameBalance::parse(&buf).unwrap();
         let GameBalanceTable::Items(items) = gb.table else {
@@ -1467,6 +1500,10 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "Axe_1H_001");
         assert_eq!(items[0].actor_sno, 3245);
+        assert_eq!(
+            items[0].affix_slots,
+            [(-45, 5), (-1, 12), (23, 0), (76, 4), (-1, 0), (-27, 6)]
+        );
         assert_eq!(items[0].item_level, 5);
         assert_eq!(items[0].base_gold, 120);
         assert!((items[0].weapon_dmg_min - 12.0).abs() < 1e-4);
