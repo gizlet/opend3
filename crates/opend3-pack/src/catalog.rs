@@ -2771,6 +2771,7 @@ pub fn collect_game_catalog(
     catalog.set_skill_catalog(&skill_catalog);
     catalog.set_rune_data(&economy.runes);
     catalog.set_weapon_hits(&economy.hits);
+    catalog.set_affix_groups(&economy.groups);
     catalog.set_cast_inputs(&economy.cast_inputs, economy.discipline.as_ref());
     catalog.set_monster_affixes(&monster_affixes);
     catalog.set_lore(&lore);

@@ -1015,6 +1015,8 @@ impl AffixModifier {
 /// item levels and item types it rolls on, and its exclusivity group.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AffixDef {
+    /// Secondary source selector, independent of primary group exclusivity.
+    pub family: i32,
     pub id: String,
     /// Complete list, including the first. Empty only for legacy scalar definitions.
     pub modifiers: Vec<AffixModifier>,
@@ -1176,8 +1178,48 @@ impl RangedKind {
     }
 }
 
+/// Authored slot index and signed selector. A zero level has no explicit
+/// override and uses the template's own level in the offline policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AffixSlot {
+    pub index: u8,
+    pub group: i32,
+    pub level: u16,
+}
+
+impl AffixSlot {
+    pub fn matches(self, a: &AffixDef) -> bool {
+        !matches!(self.group, 0 | -1) && (a.group == self.group || a.family == self.group)
+    }
+
+    pub fn accepts(
+        self,
+        a: &AffixDef,
+        slots: &[Self],
+        rarity: ItemRarity,
+        ilvl: u16,
+        types: &[i32],
+        intrinsic: &[AffixModifier],
+    ) -> bool {
+        self.matches(a)
+            && (self.group == a.group || !slots.iter().any(|s| s.group == a.group))
+            && a.eligible(rarity, self.level_for(ilvl), types)
+            && !a.overlaps(intrinsic)
+    }
+
+    pub fn level_for(self, template_level: u16) -> u16 {
+        if self.level == 0 {
+            template_level
+        } else {
+            self.level
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ItemTemplate {
+    /// Empty in older catalogs. Separate from unconditional intrinsic stats.
+    pub affix_slots: Vec<AffixSlot>,
     pub id: String,
     pub name: String,
     pub slot: EquipSlot,
@@ -3004,7 +3046,18 @@ pub fn roll_data_affixes(
     count: usize,
     out: &mut Vec<ItemAffix>,
 ) {
-    roll_affixes(rng, rarity, ilvl, type_hashes, pool, count, &[], &[], out);
+    roll_affixes(
+        rng,
+        rarity,
+        ilvl,
+        type_hashes,
+        pool,
+        count,
+        &[],
+        &[],
+        &[],
+        out,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3017,20 +3070,45 @@ fn roll_affixes(
     count: usize,
     fixed: &[&AffixDef],
     intrinsic: &[AffixModifier],
+    slots: &[AffixSlot],
     out: &mut Vec<ItemAffix>,
 ) -> usize {
     if count == 0 {
         return 0;
     }
+    // Only random loot and stock supply slots. A recipe has its own exact
+    // fixed IDs and random count. Never replace an unsupported declared slot
+    // with an unrelated affix, or consume an explicit primary via a family.
+    let mut authored: Vec<&AffixDef> = Vec::new();
+    for slot in slots {
+        let choices: Vec<_> = pool
+            .iter()
+            .filter(|a| {
+                slot.accepts(a, slots, rarity, ilvl, type_hashes, intrinsic)
+                    && !authored.iter().any(|b| b.id == a.id || b.same_group(a))
+            })
+            .collect();
+        if !choices.is_empty() {
+            let a = choices[(next_rand_u64(rng) % choices.len() as u64) as usize];
+            a.roll_into(rng, out);
+            authored.push(a);
+        }
+    }
+    let count = count.saturating_sub(slots.len());
+    if count == 0 {
+        return authored.len();
+    }
     let mut candidates: Vec<_> = pool
         .iter()
         .filter(|a| {
             a.eligible(rarity, ilvl, type_hashes)
+                && !slots.iter().any(|s| s.matches(a))
+                && !authored.iter().any(|f| f.id == a.id || f.same_group(a))
                 && !a.overlaps(intrinsic)
                 && !fixed.iter().any(|f| f.id == a.id || f.same_group(a))
         })
         .collect();
-    let mut selected = 0;
+    let mut selected = authored.len();
     for _ in 0..count {
         if candidates.is_empty() {
             break;
@@ -3234,6 +3312,11 @@ fn instantiate_item(
             count,
             fixed,
             &template.intrinsic,
+            if random_affixes.is_some() {
+                &[]
+            } else {
+                &template.affix_slots
+            },
             &mut affixes,
         );
         if random_affixes.is_some() && selected != count {
@@ -3323,6 +3406,7 @@ mod tests {
             armor_delta: 0.0,
             aps: 0.0,
             type_hashes: vec![3, 7],
+            affix_slots: vec![],
             intrinsic: vec![],
             usable: true,
         }
@@ -3360,6 +3444,7 @@ mod tests {
             ilvl_min: 8,
             ilvl_max: 8,
             group: 5,
+            family: -1,
             item_types: vec![7],
             legendary_only: false,
         }
@@ -3801,6 +3886,133 @@ mod tests {
         assert_eq!(effects[0].power_sno, 4200);
         assert_eq!(AffixModifier::kind_for(1196, -1), None);
         assert_eq!(AffixModifier::kind_for(1293, 4200), None);
+    }
+
+    #[test]
+    fn declared_rolls_reserve_primary_groups_and_keep_missing_slots_empty() {
+        let primary = affix();
+        let family = AffixDef {
+            id: "family".into(),
+            group: 84,
+            family: -42,
+            min: 9.,
+            max: 9.,
+            ilvl_min: 3,
+            ilvl_max: 3,
+            ..affix()
+        };
+        let also_primary = AffixDef {
+            id: "conflict".into(),
+            family: -42,
+            ilvl_min: 3,
+            ilvl_max: 3,
+            ..affix()
+        };
+        let unrelated = AffixDef {
+            id: "ordinary".into(),
+            group: 7,
+            min: 27.,
+            max: 27.,
+            ..affix()
+        };
+        let pool = [primary, family, also_primary, unrelated];
+        let mut base = template();
+        base.rarity_hint = ItemRarity::Legendary;
+        base.affix_slots = vec![
+            AffixSlot {
+                index: 0,
+                group: -42,
+                level: 3,
+            },
+            AffixSlot {
+                index: 1,
+                group: 5,
+                level: 0,
+            },
+            AffixSlot {
+                index: 3,
+                group: 63,
+                level: 0,
+            },
+            AffixSlot {
+                index: 4,
+                group: -85,
+                level: 1,
+            },
+        ];
+        for seed in 1..=32 {
+            let mut rng = seed;
+            let rolled = try_roll_item_for_slot(
+                &mut rng,
+                1,
+                8,
+                base.slot,
+                base.rarity_hint,
+                std::slice::from_ref(&base),
+                &pool,
+            )
+            .unwrap();
+            assert_eq!(
+                rolled.affixes.iter().map(|v| v.value).collect::<Vec<_>>(),
+                [9., 5.]
+            );
+        }
+        // An explicit recipe count supersedes template slots.
+        let craft = instantiate_item(
+            &mut 1,
+            1,
+            8,
+            base.slot,
+            base.rarity_hint,
+            Some(&base),
+            &pool,
+            &[&pool[3]],
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(craft.affixes.len(), 1);
+        assert_eq!(craft.affixes[0].value, 27.);
+    }
+
+    #[test]
+    fn authored_rows_never_repeat_a_primary_group_or_intrinsic_stat() {
+        let slot = |index, group| AffixSlot {
+            index,
+            group,
+            level: 0,
+        };
+        let extra = AffixDef {
+            id: "family".into(),
+            family: 10,
+            ..affix()
+        };
+        let alternate = AffixDef {
+            id: "alternate".into(),
+            family: 11,
+            ..affix()
+        };
+        let mut out = vec![];
+        let n = roll_affixes(
+            &mut 3,
+            ItemRarity::Set,
+            8,
+            &[7],
+            &[extra, alternate],
+            4,
+            &[],
+            &[],
+            &[slot(1, 10), slot(2, 11)],
+            &mut out,
+        );
+        assert_eq!((n, out.len()), (1, 1));
+        let m = constant(1208, -1, 5.);
+        let targeted = AffixDef {
+            modifiers: vec![m],
+            ..affix()
+        };
+        assert!(!slot(1, 5).accepts(&targeted, &[], ItemRarity::Set, 8, &[7], &[m]));
+        assert!(!slot(1, 5).accepts(&targeted, &[], ItemRarity::Set, 8, &[9], &[]));
+        assert!(!slot(1, 5).accepts(&targeted, &[], ItemRarity::Set, 7, &[7], &[]));
     }
 
     #[test]
@@ -4625,6 +4837,7 @@ mod tests {
             armor: 0.0,
             armor_delta: 0.0,
             type_hashes: Vec::new(),
+            affix_slots: vec![],
             intrinsic: vec![],
             usable: true,
         }];
@@ -4671,6 +4884,7 @@ mod tests {
             ilvl_min: 1,
             ilvl_max: 10,
             group: 1,
+            family: -1,
             item_types: Vec::new(),
             legendary_only: false,
         }];

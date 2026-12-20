@@ -871,7 +871,7 @@ pub(crate) fn run_session(
     }
 
     let (
-        item_templates,
+        mut item_templates,
         exp_table,
         town_npcs,
         hero_anims_map,
@@ -990,7 +990,7 @@ pub(crate) fn run_session(
             Vec::new(),
         ),
     };
-    let (affix_defs, craft_recipes, gem_defs, gem_recipes) = match &source {
+    let (mut affix_defs, craft_recipes, gem_defs, gem_recipes) = match &source {
         WorldSource::Pack(pack) => (
             convert_affixes(&pack.catalog.affixes()),
             convert_recipes(&pack.catalog.recipes()),
@@ -1018,6 +1018,8 @@ pub(crate) fn run_session(
     let gizmos_base = gizmos.clone();
     let mut town_npcs = town_npcs;
     let mut gizmos = gizmos;
+    pack.catalog
+        .install_affix_groups(&mut item_templates, &mut affix_defs)?;
     let drop_policy = pack.catalog.drop_policy()?;
     let set_catalog = std::sync::Arc::new(pack.catalog.equipment_sets(&item_templates)?);
     let mut boss_def = crate::areas::dir()
@@ -5822,6 +5824,7 @@ fn convert_item_templates(packed: &[PackedItemTemplate]) -> Vec<ItemTemplate> {
             armor: p.armor,
             armor_delta: p.armor_delta,
             type_hashes: p.type_hashes.clone(),
+            affix_slots: Vec::new(),
             intrinsic: p.intrinsic.clone(),
             usable: p.usable,
         })
@@ -5840,6 +5843,7 @@ fn convert_affixes(packed: &[opend3_pack::PackedAffix]) -> Vec<opend3_sim::items
                 ilvl_min: a.ilvl_min,
                 ilvl_max: a.ilvl_max,
                 group: a.group,
+                family: -1,
                 item_types: a.item_types.clone(),
                 legendary_only: a.legendary_only,
                 modifiers: a.modifiers.clone(),

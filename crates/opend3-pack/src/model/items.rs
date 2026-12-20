@@ -119,6 +119,7 @@ pub struct Economy {
     pub cast_inputs: super::casts::CastTable,
     pub runes: super::runes::RuneData,
     pub hits: super::hits::HitTable,
+    pub groups: super::affix_groups::GroupData,
     pub discipline: Option<opend3_sim::combat::Discipline>,
     pub affixes: Vec<AffixData>,
     pub recipes: Vec<RecipeData>,
@@ -323,6 +324,7 @@ fn affix_data(row: &AffixRow, legendary_hash: i32) -> Option<AffixData> {
         ilvl_min,
         ilvl_max,
         group: row.group,
+        family: row.family,
         item_types: row
             .item_types
             .iter()
@@ -970,6 +972,9 @@ pub fn build_economy_with_recipe_rules(
         }
     }
 
+    let (groups, [slot_refs, slot_choices, inherited_slots]) =
+        super::affix_groups::compile(&items, &base_rows, &affix_rows, &affixes);
+
     // Recipes.
     let mut smith_cov = Category::new("recipes_blacksmith");
     let mut jeweler_cov = Category::new("recipes_jeweler");
@@ -1212,6 +1217,7 @@ pub fn build_economy_with_recipe_rules(
         cast_inputs,
         runes,
         hits,
+        groups,
         discipline,
         affixes,
         recipes,
@@ -1231,6 +1237,9 @@ pub fn build_economy_with_recipe_rules(
             inferred_cov,
             links_cov,
             affix_cov,
+            slot_refs,
+            slot_choices,
+            inherited_slots,
             gem_cov,
             smith_cov,
             jeweler_cov,
@@ -1579,6 +1588,7 @@ mod tests {
             ilvl_min: 1,
             ilvl_max: 70,
             group: 2,
+            family: -1,
             item_types: vec![1],
             specs: vec![spec(1151, 0.25), spec(1152, 3.5), spec(1153, 5.)],
         };
@@ -1616,6 +1626,7 @@ mod tests {
             ilvl_min: 1,
             ilvl_max: 6,
             group: 42,
+            family: -1,
             item_types: vec![1, 3],
             specs: vec![spec(1208)],
         };

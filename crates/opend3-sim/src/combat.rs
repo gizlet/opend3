@@ -7595,6 +7595,7 @@ mod tests {
             aps: 1.1,
             armor: 3.,
             armor_delta: 0.625,
+            affix_slots: vec![],
             intrinsic: vec![],
             type_hashes: vec![],
             usable: true,
