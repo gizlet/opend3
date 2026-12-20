@@ -1,0 +1,216 @@
+//! Binary encoding of the runtime [`Story`] (catalog section `STRY`).
+
+use game_kit_pack::binio::{BinReader, BinWriter};
+use opend3_sim::story::{
+    ConvLine, Conversation, Objective, ObjectiveKind, ObjectiveSet, Quest, Step, Story,
+};
+
+const STORY_VERSION: u32 = 1;
+
+fn write_pairs(w: &mut BinWriter, v: &[(String, String)]) {
+    w.write_u32(v.len() as u32);
+    for (a, b) in v {
+        w.write_str(a);
+        w.write_str(b);
+    }
+}
+
+fn read_pairs(r: &mut BinReader) -> Option<Vec<(String, String)>> {
+    let n = r.read_u32().ok()?;
+    let mut out = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        out.push((r.read_str().ok()?, r.read_str().ok()?));
+    }
+    Some(out)
+}
+
+pub fn encode_story(s: &Story) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(64 * 1024);
+    w.write_u32(STORY_VERSION);
+    w.write_u32(s.quests.len() as u32);
+    for q in &s.quests {
+        w.write_i32(q.sno);
+        w.write_str(&q.id);
+        w.write_u8(q.act);
+        w.write_str(&q.title);
+        w.write_str(&q.description);
+        w.write_i32(q.first_step);
+        w.write_u32(q.steps.len() as u32);
+        for st in &q.steps {
+            w.write_i32(st.id);
+            w.write_str(&st.title);
+            w.write_str(&st.area);
+            w.write_u32(st.sets.len() as u32);
+            for set in &st.sets {
+                w.write_i32(set.next_step);
+                w.write_u32(set.objectives.len() as u32);
+                for o in &set.objectives {
+                    w.write_i32(o.id);
+                    w.write_u8(o.kind as u8);
+                    w.write_u32(o.needed);
+                    w.write_bool(o.optional);
+                    w.write_str(&o.target);
+                    w.write_i32(o.conversation);
+                    w.write_str(&o.text);
+                }
+            }
+        }
+    }
+    w.write_u32(s.conversations.len() as u32);
+    for c in &s.conversations {
+        w.write_i32(c.sno);
+        w.write_str(&c.id);
+        w.write_u32(c.npcs.len() as u32);
+        for n in &c.npcs {
+            w.write_str(n);
+        }
+        w.write_u32(c.lines.len() as u32);
+        for l in &c.lines {
+            w.write_i32(l.line_id);
+            w.write_u8(l.speaker);
+            write_pairs(&mut w, &l.texts);
+            write_pairs(&mut w, &l.voices);
+        }
+    }
+    w.into_bytes()
+}
+
+pub fn decode_story(buf: &[u8]) -> Option<Story> {
+    let mut r = BinReader::new(buf);
+    if r.read_u32().ok()? != STORY_VERSION {
+        return None;
+    }
+    let nq = r.read_u32().ok()?;
+    let mut quests = Vec::with_capacity(nq as usize);
+    for _ in 0..nq {
+        let sno = r.read_i32().ok()?;
+        let id = r.read_str().ok()?;
+        let act = r.read_u8().ok()?;
+        let title = r.read_str().ok()?;
+        let description = r.read_str().ok()?;
+        let first_step = r.read_i32().ok()?;
+        let ns = r.read_u32().ok()?;
+        let mut steps = Vec::with_capacity(ns as usize);
+        for _ in 0..ns {
+            let sid = r.read_i32().ok()?;
+            let stitle = r.read_str().ok()?;
+            let area = r.read_str().ok()?;
+            let nset = r.read_u32().ok()?;
+            let mut sets = Vec::with_capacity(nset as usize);
+            for _ in 0..nset {
+                let next_step = r.read_i32().ok()?;
+                let no = r.read_u32().ok()?;
+                let mut objectives = Vec::with_capacity(no as usize);
+                for _ in 0..no {
+                    objectives.push(Objective {
+                        id: r.read_i32().ok()?,
+                        kind: ObjectiveKind::from_u8(r.read_u8().ok()?),
+                        needed: r.read_u32().ok()?,
+                        optional: r.read_bool().ok()?,
+                        target: r.read_str().ok()?,
+                        conversation: r.read_i32().ok()?,
+                        text: r.read_str().ok()?,
+                    });
+                }
+                sets.push(ObjectiveSet {
+                    next_step,
+                    objectives,
+                });
+            }
+            steps.push(Step {
+                id: sid,
+                title: stitle,
+                area,
+                sets,
+            });
+        }
+        quests.push(Quest {
+            sno,
+            id,
+            act,
+            title,
+            description,
+            first_step,
+            steps,
+        });
+    }
+    let nc = r.read_u32().ok()?;
+    let mut conversations = Vec::with_capacity(nc as usize);
+    for _ in 0..nc {
+        let sno = r.read_i32().ok()?;
+        let id = r.read_str().ok()?;
+        let nn = r.read_u32().ok()?;
+        let mut npcs = Vec::with_capacity(nn as usize);
+        for _ in 0..nn {
+            npcs.push(r.read_str().ok()?);
+        }
+        let nl = r.read_u32().ok()?;
+        let mut lines = Vec::with_capacity(nl as usize);
+        for _ in 0..nl {
+            lines.push(ConvLine {
+                line_id: r.read_i32().ok()?,
+                speaker: r.read_u8().ok()?,
+                texts: read_pairs(&mut r)?,
+                voices: read_pairs(&mut r)?,
+            });
+        }
+        conversations.push(Conversation {
+            sno,
+            id,
+            npcs,
+            lines,
+        });
+    }
+    Some(Story {
+        quests,
+        conversations,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn story_roundtrips() {
+        let s = Story {
+            quests: vec![Quest {
+                sno: 5,
+                id: "q".into(),
+                act: 2,
+                title: "标题".into(),
+                description: "d".into(),
+                first_step: 3,
+                steps: vec![Step {
+                    id: 3,
+                    title: "t".into(),
+                    area: "a".into(),
+                    sets: vec![ObjectiveSet {
+                        next_step: -1,
+                        objectives: vec![Objective {
+                            id: 1,
+                            kind: ObjectiveKind::KillCount,
+                            needed: 5,
+                            optional: false,
+                            target: "a".into(),
+                            conversation: -1,
+                            text: "x".into(),
+                        }],
+                    }],
+                }],
+            }],
+            conversations: vec![Conversation {
+                sno: 9,
+                id: "c".into(),
+                npcs: vec![String::new(), "leah".into()],
+                lines: vec![ConvLine {
+                    line_id: 1,
+                    speaker: 1,
+                    texts: vec![(String::new(), "你好".into())],
+                    voices: vec![("leah".into(), "vo_9_1".into())],
+                }],
+            }],
+        };
+        assert_eq!(decode_story(&encode_story(&s)), Some(s));
+    }
+}

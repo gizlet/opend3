@@ -7,6 +7,7 @@ pub mod items;
 pub mod quest;
 pub mod save;
 pub mod skills;
+pub mod story;
 
 use opend3_formats::scene::{NavGridSquare, Scene};
 use opend3_formats::NAV_CELL_SIZE;

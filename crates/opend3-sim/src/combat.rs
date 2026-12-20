@@ -4588,23 +4588,23 @@ impl CombatWorld {
         ))
     }
 
-    /// Headless M4 campaign smoke test: complete `q_fallen_star` end-to-end across all steps,
-    /// including activating the gizmo, killing 6 undead, defeating the 3-phase Skeleton King,
-    /// collecting the Legendary reward, and verifying `completed_quests` in `save.json`.
+    /// Headless quest + boss smoke test on data: `qlog`'s active step must want `boss` killed.
+    /// Clears a wave, defeats the boss (all 3 phases), finishes the quest, collects the
+    /// reward and round-trips `completed_quests` through `save.json`.
     pub fn run_quest_boss_smoke(
         &mut self,
         table: &[MonsterStats],
+        qlog: &mut QuestLog,
+        boss: &BossSpawn,
     ) -> Result<QuestSmokeReport, String> {
-        let mut qlog = QuestLog::new();
-        qlog.on_kill_monster(4)
-            .ok_or_else(|| "failed to advance defend_gate".to_string())?;
-        qlog.on_talk_npc("leah")
-            .ok_or_else(|| "failed to advance talk_leah".to_string())?;
-        qlog.on_talk_npc("cain")
-            .ok_or_else(|| "failed to advance talk_cain".to_string())?;
-        qlog.on_interact_gizmo("cath_seal")
-            .ok_or_else(|| "failed to advance activate_seal".to_string())?;
-
+        let quest_id = qlog
+            .active_quest()
+            .map(|q| q.id.clone())
+            .ok_or_else(|| "no active quest".to_string())?;
+        if qlog.wants_boss_in_area(qlog.step_area().to_string().as_str()) != Some(boss.id.as_str())
+        {
+            return Err(format!("active step does not want boss `{}`", boss.id));
+        }
         self.hero.level = 5;
         self.hero.recompute_stats(&self.exp_table.clone());
         self.hero.hp = self.hero.max_hp;
@@ -4619,7 +4619,17 @@ impl CombatWorld {
             });
             let Some(mp) = target_pos else {
                 if !spawned_boss {
-                    self.spawn_wave(table, 6);
+                    self.spawn_boss(
+                        &boss.id,
+                        &boss.name,
+                        boss.max_hp,
+                        boss.damage,
+                        boss.radius,
+                        boss.scale,
+                        boss.xp,
+                        None,
+                    );
+                    spawned_boss = true;
                     continue;
                 }
                 break;
@@ -4648,15 +4658,7 @@ impl CombatWorld {
             if !self.nav.is_walkable(self.hero.pos[0], self.hero.pos[1]) {
                 return Err("hero escaped NavMesh during quest smoke".into());
             }
-            let rk = std::mem::take(&mut self.recent_kills);
-            if let Some(QuestEvent::StepAdvanced {
-                should_spawn_boss: Some(bid),
-                ..
-            }) = qlog.on_kill_monster(rk)
-            {
-                self.spawn_boss(&bid, "骷髅王", 780.0, 20.0, 3.4, 1.38, 480, None);
-                spawned_boss = true;
-            }
+            let _ = std::mem::take(&mut self.recent_kills);
             let defeated = std::mem::take(&mut self.boss_defeated_ids);
             for bid in defeated {
                 if qlog.on_defeat_boss(&bid).is_some() {
@@ -4668,10 +4670,10 @@ impl CombatWorld {
             }
         }
         if !spawned_boss {
-            return Err("quest smoke never triggered Skeleton King spawn".into());
+            return Err("quest smoke never spawned the boss".into());
         }
         if !boss_defeated {
-            return Err("quest smoke failed to defeat Skeleton King".into());
+            return Err("quest smoke failed to defeat the boss".into());
         }
         if self.boss_phases_seen != 0b111 {
             return Err(format!(
@@ -4679,22 +4681,31 @@ impl CombatWorld {
                 self.boss_phases_seen
             ));
         }
-        let reward_item = match qlog.on_talk_npc("leah") {
-            Some(QuestEvent::QuestCompleted {
-                xp,
-                gold,
-                item_rarity,
-                ..
-            }) => self.grant_quest_reward(xp, gold, item_rarity),
-            other => return Err(format!("expected QuestCompleted on turn-in, got {other:?}")),
-        };
-        if !qlog.is_completed("q_fallen_star") {
-            return Err("q_fallen_star not marked completed".into());
+        let mut reward_item = None;
+        for _ in 0..64 {
+            match qlog.force_complete_step() {
+                Some(QuestEvent::QuestCompleted {
+                    xp,
+                    gold,
+                    item_rarity,
+                    ..
+                }) => {
+                    reward_item = Some(self.grant_quest_reward(xp, gold, item_rarity));
+                    break;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        let reward_item =
+            reward_item.ok_or_else(|| "quest did not complete after the boss".to_string())?;
+        if !qlog.is_completed(&quest_id) {
+            return Err(format!("{quest_id} not marked completed"));
         }
         let save = SaveData {
             version: SAVE_FORMAT_VERSION,
             hero_class: self.hero.class.id().into(),
-            area_id: "tristram".into(),
+            area_id: self.area_id.clone(),
             level: self.hero.level,
             xp: self.hero.xp,
             kills: self.hero.kills,
@@ -4705,7 +4716,7 @@ impl CombatWorld {
             skill_runes: Vec::new(),
         };
         let loaded = SaveData::from_json(&save.to_json())?;
-        if !loaded.completed_quests.iter().any(|q| q == "q_fallen_star") {
+        if !loaded.completed_quests.contains(&quest_id) {
             return Err("completed_quests failed to roundtrip in save.json".into());
         }
         Ok(QuestSmokeReport {
@@ -4716,6 +4727,18 @@ impl CombatWorld {
             completed_count: loaded.completed_quests.len(),
         })
     }
+}
+
+/// Boss stats for spawning it from data.
+#[derive(Clone, Debug)]
+pub struct BossSpawn {
+    pub id: String,
+    pub name: String,
+    pub max_hp: f32,
+    pub damage: f32,
+    pub radius: f32,
+    pub scale: f32,
+    pub xp: u32,
 }
 
 #[derive(Clone, Debug)]

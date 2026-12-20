@@ -82,7 +82,7 @@ impl SaveData {
         let hero_class = p
             .find_str("hero_class")
             .unwrap_or_else(|| "Barbarian".into());
-        let area_id = p.find_str("area_id").unwrap_or_else(|| "cathedral".into());
+        let area_id = p.find_str("area_id").unwrap_or_default();
         let level = (p.find_u64("level").unwrap_or(1) as u32).max(1);
         let xp = p.find_u64("xp").unwrap_or(0) as u32;
         let kills = p.find_u64("kills").unwrap_or(0) as u32;

@@ -338,15 +338,7 @@ impl WorldPack {
     }
 
     pub fn area(&self, name: &str) -> Option<&PackedArea> {
-        let canonical = match name {
-            "newtristram" => "tristram",
-            "cainshouse" => "cain",
-            "cath" => "cathedral",
-            other => other,
-        };
-        self.areas
-            .iter()
-            .find(|a| a.id.eq_ignore_ascii_case(canonical))
+        self.areas.iter().find(|a| a.id.eq_ignore_ascii_case(name))
     }
 
     pub fn read_appearance(&self, sno_id: i32) -> Result<PackedAppearance> {
@@ -926,7 +918,7 @@ mod tests {
         assert_eq!(pack.appearance_count(), 1);
         assert_eq!(pack.clip_count(), 1);
         assert_eq!(pack.monsters()[0].name, "活死人");
-        let got_area = pack.area("cainshouse").unwrap();
+        let got_area = pack.area("CAIN").unwrap();
         assert_eq!(got_area.title, "凯恩的房子");
         assert_eq!(got_area.props[0].idle_anim_sno, 7500);
 

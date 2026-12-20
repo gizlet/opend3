@@ -161,7 +161,8 @@ impl AudioPack {
 }
 
 /// Collect a compact set of real SFX (`FSB5` FADPCM) and Act I BGM (`OggS`) from CASC.
-pub fn collect_core_audio(arc: &CascArchive) -> Vec<AudioAsset> {
+/// SFX / music clips plus the story's voice lines (`(key, sound bank, entry)`).
+pub fn collect_core_audio(arc: &CascArchive, voices: &[(String, i32, u32)]) -> Vec<AudioAsset> {
     // (logical_key, soundbank_name, ordered candidate substrings)
     let specs: &[(&str, &str, &[&str])] = &[
         (
@@ -321,28 +322,8 @@ pub fn collect_core_audio(arc: &CascArchive) -> Vec<AudioAsset> {
         });
     }
 
-    // Full Act I localized OggS voice lines (Rumford gate attack, Leah, Cain, Blacksmith, Skeleton King).
-    let voices: &[(&str, i32, u32)] = &[
-        ("voice_rumford_warn", 199149, 0), // D_Rumford_GateIntro2 (more undead!)
-        ("voice_rumford_gate", 199149, 1), // D_Rumford_GateIntro2 (clear them first!)
-        ("voice_rumford_open", 151105, 0), // D_Rumford_OpenGates (open the gates!)
-        ("voice_rumford_star", 151089, 1), // D_Rumford_GateIntro (star hit old cathedral)
-        ("voice_rumford_town", 151109, 0), // D_Tristram_RumfordConversation
-        ("voice_leah_intro_0", 198543, 0), // D_Leah_CainRescueIntro_New line0
-        ("voice_leah_intro_1", 198543, 2), // D_Leah_CainRescueIntro_New follow-up
-        ("voice_leah_cainsroom", 202959, 0), // D_Leah_CainsRoom
-        ("voice_leah_turnin", 202959, 1),  // D_Leah_CainsRoom line2
-        ("voice_cain_greet", 81329, 0),    // D_A1C1CainIntro
-        ("voice_cain_sk_quest", 96401, 0), // D_Cain_SkeletonKingQuest_Intro
-        ("voice_cain_gasp", 81331, 0),     // D_A1C1SkeletonKingTauntCain
-        ("voice_blacksmith_intro", 198295, 0), // D_BlacksmithIntro_New
-        ("voice_blacksmith_tristram", 172466, 0), // D_Blacksmith_Tristram
-        ("voice_sk_taunt", 81331, 1),      // D_A1C1SkeletonKingTauntCain
-        ("voice_sk_intro", 137826, 0),     // D_A1SkeletonKingIntroFloat
-        ("voice_sk_throne", 102506, 0),    // D_A1SkeletonKingThroneFloat
-    ];
-    for &(key, sbid, fid) in voices {
-        if let Ok(bytes) = arc.read_sub(sbid, fid) {
+    for (key, sbid, fid) in voices {
+        if let Ok(bytes) = arc.read_sub(*sbid, *fid) {
             if bytes.starts_with(b"OggS") && bytes.len() <= 512 * 1024 {
                 out.push(AudioAsset {
                     key: key.to_string(),
