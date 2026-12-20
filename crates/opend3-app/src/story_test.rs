@@ -277,6 +277,75 @@ pub(crate) fn test_roster(
     Ok(())
 }
 
+/// Equip only actual, level-eligible upgrades from loot or quest rewards.
+/// Use the same comparison and inventory commands as the client. Do not
+/// discard or sell excess gear to make the route succeed.
+fn equip_upgrades(world: &mut CombatWorld, ui: &mut UiState) -> Result<usize, String> {
+    use opend3_sim::items::compare_item_deltas;
+    if !world.hero.is_alive() || ui.is_open() {
+        return Ok(0);
+    }
+    let (base, growth) = world.hero.class.base_and_growth_stats();
+    let mut changed = 0;
+    // Work backwards: equipping in an empty slot shifts the rest of the bag.
+    for index in (0..world.hero.inventory.bag.len()).rev() {
+        let h = &world.hero;
+        let candidate = &h.inventory.bag[index];
+        if u32::from(candidate.req_level) > h.level {
+            continue;
+        }
+        let delta = compare_item_deltas(
+            h.level,
+            &h.inventory,
+            h.default_weapon_app_sno,
+            h.class.primary_attr_idx(),
+            base,
+            growth,
+            candidate,
+        );
+        if !delta.is_net_upgrade()
+            || delta.dmg_pct < 0.
+            || delta.tough_pct < 0.
+            || delta.recov_pct < 0.
+        {
+            continue;
+        }
+        let uid = candidate.uid;
+        let count = |w: &CombatWorld| {
+            w.hero.inventory.equipped.iter().flatten().count() + w.hero.inventory.bag.len()
+        };
+        let before = count(world);
+        ui.open(UiPanel::Inventory, world);
+        ui.toggle_tab(world);
+        for _ in 0..index / 2 {
+            ui.move_cursor(0, 1, world);
+        }
+        if index % 2 == 1 {
+            ui.move_cursor(1, 0, world);
+        }
+        if ui.cursor != index {
+            return Err(format!("inventory did not select item {uid}"));
+        }
+        ui.confirm(world);
+        ui.close();
+        if !world
+            .hero
+            .inventory
+            .equipped
+            .iter()
+            .flatten()
+            .any(|it| it.uid == uid)
+            || count(world) != before
+        {
+            return Err(format!(
+                "equipment transaction lost or failed to equip item {uid}"
+            ));
+        }
+        changed += 1;
+    }
+    Ok(changed)
+}
+
 impl Driver<'_> {
     /// Only enter a world-map destination after loading it and finding a valid arrival.
     fn travel(&mut self, qlog: &mut QuestLog, area: &str) -> Option<QuestEvent> {
@@ -464,6 +533,8 @@ impl Driver<'_> {
         request: &SpawnRequest,
     ) -> Result<Option<QuestEvent>, String> {
         let world = &mut self.world;
+        let changed = equip_upgrades(world, &mut self.ui)?;
+        *self.t.actions.entry("equipped").or_default() += changed;
         let first = world.monsters.len();
         let pool = area_monster_pool(self.pack, &self.area);
         let archetypes = self.pack.world.monsters();
@@ -1186,6 +1257,42 @@ mod tests {
         ));
         assert!(active_volume(&placed, &world, &log).is_none());
         assert!(log.on_trigger("arch").is_none());
+    }
+
+    #[test]
+    fn quest_equipment_uses_the_ui_without_unlocking_or_discarding_items() {
+        use opend3_sim::items::{roll_item_for_slot, EquipSlot, ItemRarity};
+        let mut world = encounter(0, 1.);
+        let mut ui = UiState::new();
+        let mut rng = 18;
+        for uid in 1..=4 {
+            let mut item = roll_item_for_slot(
+                &mut rng,
+                uid,
+                1,
+                EquipSlot::Chest,
+                ItemRarity::Common,
+                &[],
+                &[],
+            );
+            item.req_level = if uid == 4 { 3 } else { 1 };
+            item.armor = 500. * uid as f32;
+            assert!(world.hero.inventory.add_to_bag(item));
+        }
+        assert_eq!(equip_upgrades(&mut world, &mut ui).unwrap(), 1);
+        assert_eq!(
+            world
+                .hero
+                .inventory
+                .equipped_at(EquipSlot::Chest)
+                .unwrap()
+                .armor,
+            1500.
+        );
+        assert_eq!(world.hero.inventory.bag.len(), 3);
+        assert!(world.hero.inventory.bag.iter().any(|it| it.req_level == 3));
+        assert!(!ui.is_open());
+        assert_eq!(equip_upgrades(&mut world, &mut ui).unwrap(), 0);
     }
 
     #[test]
