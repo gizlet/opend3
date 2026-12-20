@@ -53,6 +53,12 @@ impl ActCoverage {
             let result = if let Some(n) = node {
                 if n.plan.level_area_sno != area {
                     "alias"
+                } else if let Some(room) = model.aftermath_map(world, area) {
+                    if room.tiles.len() == 1 {
+                        "fixed_arena"
+                    } else {
+                        "post_battle"
+                    }
                 } else if n.quest_floor.is_some() {
                     "inferred_floor"
                 } else {

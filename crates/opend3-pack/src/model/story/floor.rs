@@ -5,6 +5,58 @@ use crate::model::quest_floor::Event;
 use crate::npc_role;
 
 impl Builder<'_> {
+    /// Arrival and clearance share the same room. A server skip condition is
+    /// retained but cannot complete through a click, a timer or an ambient kill.
+    pub(super) fn after_battle(&self, quest: i32, step: i32, obj: &mut Objective) {
+        if obj.kind != ObjectiveKind::Trigger
+            || obj.conversation > 0
+            || obj.optional
+            || obj.needed != 1
+        {
+            return;
+        }
+        let Some(pair) = self
+            .model
+            .aftermaths
+            .iter()
+            .find(|pair| pair.quest == quest)
+        else {
+            return;
+        };
+        let Some(node) = self.graph.get(&pair.plans[1].id) else {
+            return;
+        };
+        if step == pair.arrive && obj.target == pair.trigger {
+            let Some(scene) =
+                crate::world_build::fixed_scene_target(self.arc, self.model, node, pair.scene)
+            else {
+                return;
+            };
+            obj.kind = ObjectiveKind::EnterScene;
+            obj.scene = Some(scene);
+            obj.target = format!("scene:{}", pair.scene);
+            obj.approximation = format!("room arrival for {}", pair.trigger);
+        } else if step == pair.arrive && obj.target == pair.condition {
+            obj.kind = ObjectiveKind::Scripted;
+            obj.approximation = format!("unresolved early clearance for {}", pair.condition);
+        } else if step == pair.fight && obj.target == pair.condition {
+            obj.kind = ObjectiveKind::Scripted;
+            obj.approximation = format!("unavailable group for {}", pair.condition);
+            if let Some(monster) = self.content.monsters.iter().find(|m| {
+                m.info.actor_sno == pair.actor && self.content.conditional.contains(&pair.actor)
+            }) {
+                obj.kind = ObjectiveKind::KillActor;
+                obj.target.clone_from(&monster.id);
+                obj.needed = pair.sites.len() as u32;
+                obj.sites.clone_from(&pair.sites);
+                obj.approximation = format!("marked group for {}", pair.condition);
+            }
+        } else {
+            return;
+        }
+        obj.area.clone_from(&node.plan.id);
+    }
+
     pub(super) fn floor_event(
         &mut self,
         quest: i32,
