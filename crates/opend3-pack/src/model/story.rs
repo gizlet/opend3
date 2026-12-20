@@ -19,6 +19,7 @@ use super::quests::{
 use super::{AreaLayoutKind, DataModel};
 use crate::trigger::TriggerVolume;
 
+mod dialogue;
 mod discovery;
 mod handoff;
 
@@ -1474,7 +1475,13 @@ impl Builder<'_> {
                         && obj.conversation < 0
                         && !obj.approximation.is_empty()
                     {
-                        if let Some(area) = self.discovery_room(plan, sp, &here, act) {
+                        if let Some((npc, conv)) = self.revised_talk(plan, sp, &here) {
+                            obj.kind = ObjectiveKind::Talk;
+                            obj.target.clone_from(&npc.id);
+                            obj.conversation = conv;
+                            obj.approximation = format!("marked speaker for {}", o.trigger);
+                            self.out.npcs.push(npc);
+                        } else if let Some(area) = self.discovery_room(plan, sp, &here, act) {
                             obj.kind = ObjectiveKind::EnterArea;
                             obj.target = area.clone();
                             obj.area = area;
@@ -1751,6 +1758,29 @@ pub fn build_story(
             };
             let quest = b.quest(&plan, act, &mut context);
             if !quest.steps.is_empty() {
+                let prev = b.out.story.quests.last();
+                if let Some((step, id, target, conversation)) =
+                    prev.and_then(|p| b.shared_exit(p, &quest, &plan))
+                {
+                    if let Some(o) = b
+                        .out
+                        .story
+                        .quests
+                        .last_mut()
+                        .and_then(|q| q.steps.iter_mut().find(|s| s.id == step))
+                        .and_then(|s| {
+                            s.sets
+                                .iter_mut()
+                                .flat_map(|b| &mut b.objectives)
+                                .find(|o| o.id == id)
+                        })
+                    {
+                        o.kind = ObjectiveKind::Talk;
+                        o.approximation = format!("shared entry conversation for {}", o.target);
+                        o.target = target;
+                        o.conversation = conversation;
+                    }
+                }
                 b.out.stats.quests += 1;
                 b.out.story.quests.push(quest);
             }
