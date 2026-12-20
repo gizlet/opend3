@@ -27,6 +27,8 @@ pub struct StoryActor {
     pub pos: Option<[f32; 3]>,
     /// Display name hint (objective text) for gizmos.
     pub label: String,
+    /// Town service (`catalog::npc_role`), `0` for story-only NPCs.
+    pub role: u8,
 }
 
 /// A voice clip to pack: `(audio key, sound bank sno, entry index)`.
@@ -216,6 +218,7 @@ impl Builder<'_> {
                 area_id: area.clone(),
                 pos: p,
                 label: label.to_string(),
+                role: 0,
             });
         }
         area

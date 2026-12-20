@@ -13,7 +13,7 @@ use opend3_formats::actor::Actor;
 use opend3_formats::animset::{stance, AnimSet};
 use opend3_formats::casc::CascArchive;
 use opend3_formats::conversation::Lore;
-use opend3_formats::gamebalance::{GameBalance, GameBalanceTable, ItemRow, ItemTypeRow};
+use opend3_formats::gamebalance::{GameBalance, GameBalanceTable};
 use opend3_formats::power::Power;
 use opend3_formats::skillkit::SkillKit;
 use opend3_formats::stringlist::StringList;
@@ -26,7 +26,6 @@ use crate::{ANIM_IDLE, ANIM_SLOT_COUNT};
 
 const OD3CAT_MAGIC: [u8; 8] = *b"OD3CAT1\0";
 const OD3CAT_VERSION: u32 = 1;
-const ITEMS_STRINGLIST_SNO: i32 = 52008;
 const MONSTERS_STRINGLIST_SNO: i32 = 52021;
 const POWERS_STRINGLIST_SNO: i32 = 52026;
 const MONSTER_AFFIX_STRINGLIST_SNO: i32 = 52018;
@@ -34,6 +33,14 @@ const LORE_STRINGLIST_SNO: i32 = 52015;
 const MAX_PACKED_WEAPON_APPS: usize = 12;
 
 pub const TAG_ITEMS: [u8; 4] = *b"ITEM";
+/// Affixes from data.
+pub const TAG_AFFIXES: [u8; 4] = *b"AFFX";
+/// Artisan recipes from data.
+pub const TAG_RECIPES: [u8; 4] = *b"RCPE";
+/// Gems and their socket effects.
+pub const TAG_GEMS: [u8; 4] = *b"GEMS";
+/// Jeweler gem combines.
+pub const TAG_GEM_RECIPES: [u8; 4] = *b"GMRC";
 pub const TAG_EXP: [u8; 4] = *b"XPTB";
 pub const TAG_MONSTER_LEVELS: [u8; 4] = *b"MLVL";
 pub const TAG_HANDICAP: [u8; 4] = *b"HAND";
@@ -78,6 +85,8 @@ pub mod npc_role {
     pub const BLACKSMITH: u8 = 1;
     pub const MERCHANT: u8 = 2;
     pub const QUEST_GIVER: u8 = 3;
+    pub const JEWELER: u8 = 4;
+    pub const MYSTIC: u8 = 5;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -94,6 +103,65 @@ pub struct PackedItemTemplate {
     pub dmg_max: f32,
     pub aps: f32,
     pub armor: f32,
+    /// Item type GBID and its ancestors.
+    pub type_hashes: Vec<i32>,
+    /// Wieldable by the hero rigs.
+    pub usable: bool,
+}
+
+/// An affix from data (`AffixList`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedAffix {
+    pub id: String,
+    /// `opend3_sim::items::AffixKind`.
+    pub kind: u8,
+    pub min: f32,
+    pub max: f32,
+    pub ilvl_min: u16,
+    pub ilvl_max: u16,
+    pub group: i32,
+    pub legendary_only: bool,
+    pub item_types: Vec<i32>,
+}
+
+/// A gem: level and per-item-type socket effect `(type GBID, AffixKind, value)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedGem {
+    pub id: String,
+    pub name: String,
+    pub item_level: u16,
+    pub effects: Vec<(i32, u8, f32)>,
+}
+
+/// A jeweler combine: `count` × `from` + gold → `to`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedGemRecipe {
+    pub id: String,
+    pub from: String,
+    pub count: u32,
+    pub gold: u32,
+    pub to: String,
+    pub breath: u32,
+}
+
+/// An artisan recipe from data (`Recipes*` tables + `Recipe` records).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedRecipe {
+    pub id: String,
+    pub name: String,
+    /// `0` blacksmith, `1` jeweler, `2` mystic.
+    pub artisan: u8,
+    pub slot: u8,
+    pub rarity: u8,
+    pub level: u16,
+    pub gold: u32,
+    /// Reusable parts, arcane dust, veiled crystal, forgotten soul, death's breath.
+    pub materials: [u32; 5],
+    /// Gems consumed: `(gem id, count)`.
+    pub gems: Vec<(String, u32)>,
+    /// Item template it makes.
+    pub result: String,
+    pub fixed_affixes: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -438,8 +506,214 @@ impl CatalogPack {
             w.write_f32(it.dmg_max);
             w.write_f32(it.aps);
             w.write_f32(it.armor);
+            w.write_u8(it.type_hashes.len().min(255) as u8);
+            for &h in it.type_hashes.iter().take(255) {
+                w.write_i32(h);
+            }
+            w.write_bool(it.usable);
         }
         self.set_section(TAG_ITEMS, w.into_bytes());
+    }
+
+    pub fn set_affixes(&mut self, rows: &[PackedAffix]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 48 + 4);
+        w.write_u32(rows.len() as u32);
+        for a in rows {
+            w.write_str(&a.id);
+            w.write_u8(a.kind);
+            w.write_f32(a.min);
+            w.write_f32(a.max);
+            w.write_u16(a.ilvl_min);
+            w.write_u16(a.ilvl_max);
+            w.write_i32(a.group);
+            w.write_bool(a.legendary_only);
+            w.write_u8(a.item_types.len().min(255) as u8);
+            for &t in a.item_types.iter().take(255) {
+                w.write_i32(t);
+            }
+        }
+        self.set_section(TAG_AFFIXES, w.into_bytes());
+    }
+
+    pub fn affixes(&self) -> Vec<PackedAffix> {
+        let Some(buf) = self.section(TAG_AFFIXES) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let read = |r: &mut BinReader| -> Option<PackedAffix> {
+            let id = r.read_str().ok()?;
+            let kind = r.read_u8().ok()?;
+            let min = r.read_f32().ok()?;
+            let max = r.read_f32().ok()?;
+            let ilvl_min = r.read_u16().ok()?;
+            let ilvl_max = r.read_u16().ok()?;
+            let group = r.read_i32().ok()?;
+            let legendary_only = r.read_bool().ok()?;
+            let n = r.read_u8().ok()?;
+            let mut item_types = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                item_types.push(r.read_i32().ok()?);
+            }
+            Some(PackedAffix {
+                id,
+                kind,
+                min,
+                max,
+                ilvl_min,
+                ilvl_max,
+                group,
+                legendary_only,
+                item_types,
+            })
+        };
+        let n = r.read_u32().unwrap_or(0);
+        (0..n).map_while(|_| read(&mut r)).collect()
+    }
+
+    pub fn set_gems(&mut self, rows: &[PackedGem], combines: &[PackedGemRecipe]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 64 + 4);
+        w.write_u32(rows.len() as u32);
+        for g in rows {
+            w.write_str(&g.id);
+            w.write_str(&g.name);
+            w.write_u16(g.item_level);
+            w.write_u16(g.effects.len().min(u16::MAX as usize) as u16);
+            for &(t, k, v) in &g.effects {
+                w.write_i32(t);
+                w.write_u8(k);
+                w.write_f32(v);
+            }
+        }
+        self.set_section(TAG_GEMS, w.into_bytes());
+        let mut w = BinWriter::with_capacity(combines.len() * 48 + 4);
+        w.write_u32(combines.len() as u32);
+        for c in combines {
+            w.write_str(&c.id);
+            w.write_str(&c.from);
+            w.write_u32(c.count);
+            w.write_u32(c.gold);
+            w.write_str(&c.to);
+            w.write_u32(c.breath);
+        }
+        self.set_section(TAG_GEM_RECIPES, w.into_bytes());
+    }
+
+    pub fn gems(&self) -> Vec<PackedGem> {
+        let Some(buf) = self.section(TAG_GEMS) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let read = |r: &mut BinReader| -> Option<PackedGem> {
+            let id = r.read_str().ok()?;
+            let name = r.read_str().ok()?;
+            let item_level = r.read_u16().ok()?;
+            let n = r.read_u16().ok()?;
+            let mut effects = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                effects.push((r.read_i32().ok()?, r.read_u8().ok()?, r.read_f32().ok()?));
+            }
+            Some(PackedGem {
+                id,
+                name,
+                item_level,
+                effects,
+            })
+        };
+        let n = r.read_u32().unwrap_or(0);
+        (0..n).map_while(|_| read(&mut r)).collect()
+    }
+
+    pub fn gem_recipes(&self) -> Vec<PackedGemRecipe> {
+        let Some(buf) = self.section(TAG_GEM_RECIPES) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let read = |r: &mut BinReader| -> Option<PackedGemRecipe> {
+            Some(PackedGemRecipe {
+                id: r.read_str().ok()?,
+                from: r.read_str().ok()?,
+                count: r.read_u32().ok()?,
+                gold: r.read_u32().ok()?,
+                to: r.read_str().ok()?,
+                breath: r.read_u32().ok()?,
+            })
+        };
+        let n = r.read_u32().unwrap_or(0);
+        (0..n).map_while(|_| read(&mut r)).collect()
+    }
+
+    pub fn set_recipes(&mut self, rows: &[PackedRecipe]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 64 + 4);
+        w.write_u32(rows.len() as u32);
+        for rc in rows {
+            w.write_str(&rc.id);
+            w.write_str(&rc.name);
+            w.write_u8(rc.artisan);
+            w.write_u8(rc.slot);
+            w.write_u8(rc.rarity);
+            w.write_u16(rc.level);
+            w.write_u32(rc.gold);
+            for m in rc.materials {
+                w.write_u32(m);
+            }
+            w.write_u8(rc.gems.len().min(255) as u8);
+            for (g, n) in rc.gems.iter().take(255) {
+                w.write_str(g);
+                w.write_u32(*n);
+            }
+            w.write_str(&rc.result);
+            w.write_u8(rc.fixed_affixes.len().min(255) as u8);
+            for f in rc.fixed_affixes.iter().take(255) {
+                w.write_str(f);
+            }
+        }
+        self.set_section(TAG_RECIPES, w.into_bytes());
+    }
+
+    pub fn recipes(&self) -> Vec<PackedRecipe> {
+        let Some(buf) = self.section(TAG_RECIPES) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let read = |r: &mut BinReader| -> Option<PackedRecipe> {
+            let id = r.read_str().ok()?;
+            let name = r.read_str().ok()?;
+            let artisan = r.read_u8().ok()?;
+            let slot = r.read_u8().ok()?;
+            let rarity = r.read_u8().ok()?;
+            let level = r.read_u16().ok()?;
+            let gold = r.read_u32().ok()?;
+            let mut materials = [0u32; 5];
+            for m in &mut materials {
+                *m = r.read_u32().ok()?;
+            }
+            let ng = r.read_u8().ok()?;
+            let mut gems = Vec::with_capacity(ng as usize);
+            for _ in 0..ng {
+                gems.push((r.read_str().ok()?, r.read_u32().ok()?));
+            }
+            let result = r.read_str().ok()?;
+            let n = r.read_u8().ok()?;
+            let mut fixed_affixes = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                fixed_affixes.push(r.read_str().ok()?);
+            }
+            Some(PackedRecipe {
+                id,
+                name,
+                artisan,
+                slot,
+                rarity,
+                level,
+                gold,
+                materials,
+                gems,
+                result,
+                fixed_affixes,
+            })
+        };
+        let n = r.read_u32().unwrap_or(0);
+        (0..n).map_while(|_| read(&mut r)).collect()
     }
 
     pub fn items(&self) -> Vec<PackedItemTemplate> {
@@ -464,6 +738,9 @@ impl CatalogPack {
             let Ok(dmg_max) = r.read_f32() else { break };
             let Ok(aps) = r.read_f32() else { break };
             let Ok(armor) = r.read_f32() else { break };
+            let Ok(nt) = r.read_u8() else { break };
+            let type_hashes: Vec<i32> = (0..nt).map_while(|_| r.read_i32().ok()).collect();
+            let Ok(usable) = r.read_bool() else { break };
             out.push(PackedItemTemplate {
                 id,
                 name,
@@ -477,6 +754,8 @@ impl CatalogPack {
                 dmg_max,
                 aps,
                 armor,
+                type_hashes,
+                usable,
             });
         }
         out
@@ -1745,12 +2024,6 @@ pub fn collect_game_catalog(
 ) -> CatalogBuildSummary {
     let mut catalog = CatalogPack::default();
 
-    let item_strings = arc
-        .read_sno(ITEMS_STRINGLIST_SNO)
-        .ok()
-        .and_then(|b| StringList::parse(&b).ok())
-        .map(|sl| sl.to_map())
-        .unwrap_or_default();
     let power_strings = arc
         .read_sno(POWERS_STRINGLIST_SNO)
         .ok()
@@ -1764,8 +2037,6 @@ pub fn collect_game_catalog(
         .map(|sl| sl.to_map())
         .unwrap_or_default();
 
-    let mut type_map: HashMap<i32, ItemTypeRow> = HashMap::new();
-    let mut raw_items: Vec<(ItemRow, u8)> = Vec::new();
     let mut exp_table = Vec::new();
     let mut monster_levels = Vec::new();
     let mut handicap_levels = Vec::new();
@@ -1784,23 +2055,6 @@ pub fn collect_game_catalog(
             continue;
         };
         match gb.table {
-            GameBalanceTable::ItemTypes(rows) => {
-                for r in rows {
-                    type_map.insert(r.hash, r);
-                }
-            }
-            GameBalanceTable::Items(rows) => {
-                if matches!(
-                    lower.as_str(),
-                    "items_weapons" | "items_armor" | "items_legendary_weapons"
-                ) || (lower == "items_other")
-                {
-                    let rarity_hint = if lower.contains("legendary") { 4 } else { 0 };
-                    for r in rows {
-                        raw_items.push((r, rarity_hint));
-                    }
-                }
-            }
             GameBalanceTable::Experience(rows) if lower == "experiencetable" => {
                 exp_table = rows.into_iter().map(|r| r.exp_to_next).collect();
             }
@@ -1935,99 +2189,15 @@ pub fn collect_game_catalog(
         }
     }
 
-    // Build curated, diverse item templates across all slots and pack distinct 1H weapon 3D models.
-    let mut slot_counts = [0usize; 12];
+    // Every equippable item, affix and recipe from data (`model::items`); weapons the hero
+    // rigs can hold get a 3D model (up to `MAX_PACKED_WEAPON_APPS`).
+    let economy = crate::model::items::build_economy(arc);
     let mut weapon_app_set: BTreeSet<i32> = BTreeSet::new();
     if default_weapon_app_sno > 0 {
         weapon_app_set.insert(default_weapon_app_sno);
     }
-    let mut items = Vec::new();
-    let mut seen_names: BTreeSet<String> = BTreeSet::new();
-
-    for (row, rarity_hint) in raw_items {
-        let lower = row.name.to_ascii_lowercase();
-        if lower.contains("test")
-            || lower.contains("pvp")
-            || lower.contains("bad data")
-            || lower.contains("debug")
-            || lower.contains("placeholder")
-            || lower.contains("promo")
-            || lower.contains("console")
-            || lower.contains("beta")
-            || lower.contains("2h")
-        {
-            continue;
-        }
-        let Some(slot) = classify_equip_slot(&type_map, row.item_type_hash) else {
-            continue;
-        };
-        if slot == 0 && !is_one_hand_melee_type(&type_map, row.item_type_hash) {
-            continue;
-        }
-        let cap = if slot == 0 { 28 } else { 10 };
-        if slot_counts[slot as usize] >= cap {
-            continue;
-        }
-        let Some(loc_name) = item_strings.get(&lower) else {
-            continue;
-        };
-        let loc_name = loc_name.trim();
-        if loc_name.is_empty() || loc_name.contains('{') || !seen_names.insert(loc_name.to_string())
-        {
-            continue;
-        }
-        if slot == 0 && row.weapon_dmg_min <= 0.0 {
-            continue;
-        }
-        if matches!(slot, 2..=8) && row.armor_min <= 0.0 {
-            continue;
-        }
-
-        let mut app_sno = -1;
-        if slot == 0 && row.actor_sno > 0 {
-            if let Ok(ab) = arc.read_sno_base(row.actor_sno) {
-                if let Ok(actor) = Actor::parse(&ab) {
-                    if actor.appearance_sno > 0 {
-                        if weapon_app_set.contains(&actor.appearance_sno) {
-                            app_sno = actor.appearance_sno;
-                        } else if weapon_app_set.len() < MAX_PACKED_WEAPON_APPS
-                            && arc.read_sno_base(actor.appearance_sno).is_ok()
-                        {
-                            weapon_app_set.insert(actor.appearance_sno);
-                            needed_apps
-                                .entry(actor.appearance_sno)
-                                .or_insert((false, false));
-                            app_sno = actor.appearance_sno;
-                        }
-                    }
-                }
-            }
-        }
-        let eff_rarity = if row.name.starts_with("Set_") {
-            3
-        } else {
-            rarity_hint
-        };
-        items.push(PackedItemTemplate {
-            id: row.name,
-            name: loc_name.to_string(),
-            slot,
-            rarity_hint: eff_rarity,
-            item_level: row.item_level.clamp(1, 70) as u16,
-            req_level: row.required_level.clamp(1, 70) as u16,
-            base_gold: row.base_gold.max(25),
-            app_sno,
-            dmg_min: row.weapon_dmg_min,
-            dmg_max: row.weapon_dmg_min + row.weapon_dmg_delta,
-            aps: if row.attacks_per_sec > 0.0 {
-                row.attacks_per_sec
-            } else {
-                1.3
-            },
-            armor: row.armor_min + row.armor_delta * 0.5,
-        });
-        slot_counts[slot as usize] += 1;
-    }
+    let (items, affixes, recipes, gems, gem_recipes) =
+        economy_to_packed(arc, &economy, &mut weapon_app_set, needed_apps);
 
     // Story NPCs and gizmos are placed from quest data by the packer (`model::story`).
     let town_npcs: Vec<PackedTownNpc> = Vec::new();
@@ -2224,6 +2394,9 @@ pub fn collect_game_catalog(
     let boss_count = bosses.len();
     let packed_weapon_apps = weapon_app_set.len();
     catalog.set_items(&items);
+    catalog.set_affixes(&affixes);
+    catalog.set_recipes(&recipes);
+    catalog.set_gems(&gems, &gem_recipes);
     catalog.set_exp_table(&exp_table);
     catalog.set_monster_levels(&monster_levels);
     catalog.set_handicap_levels(&handicap_levels);
@@ -2254,44 +2427,6 @@ pub fn collect_game_catalog(
         boss_count,
         monster_levels,
     }
-}
-
-fn classify_equip_slot(types: &HashMap<i32, ItemTypeRow>, mut hash: i32) -> Option<u8> {
-    for _ in 0..8 {
-        let row = types.get(&hash)?;
-        let slot = match row.name.as_str() {
-            "Weapon" => Some(0),
-            "Shield" | "CrusaderShield" => Some(1),
-            "Helm" | "SpiritStone" | "VoodooMask" | "WizardHat" => Some(2),
-            "ChestArmor" | "Cloak" => Some(3),
-            "Shoulders" => Some(4),
-            "Gloves" => Some(5),
-            "Bracers" => Some(6),
-            "Belt" | "MightyBelt" => Some(7),
-            "Boots" => Some(8),
-            "Ring" => Some(9),
-            "Amulet" => Some(11),
-            _ => None,
-        };
-        if slot.is_some() {
-            return slot;
-        }
-        if row.parent_hash == -1 || row.parent_hash == hash {
-            break;
-        }
-        hash = row.parent_hash;
-    }
-    None
-}
-
-fn is_one_hand_melee_type(types: &HashMap<i32, ItemTypeRow>, hash: i32) -> bool {
-    let Some(row) = types.get(&hash) else {
-        return false;
-    };
-    matches!(
-        row.name.as_str(),
-        "Axe" | "Sword" | "Mace" | "Dagger" | "MightyWeapon1H" | "Flail1H" | "Spear"
-    )
 }
 
 fn hero_visual_preset(
@@ -2836,7 +2971,11 @@ pub fn story_actors_to_packed(
                 .cloned()
                 .unwrap_or_else(|| a.id.clone()),
             title: String::new(),
-            role: npc_role::QUEST_GIVER,
+            role: if a.role == 0 {
+                npc_role::QUEST_GIVER
+            } else {
+                a.role
+            },
             pos,
             yaw: 0.0,
             app_sno: actor.appearance_sno,
@@ -2871,6 +3010,117 @@ pub fn story_actors_to_packed(
         });
     }
     (npcs, gizmos)
+}
+
+/// Packed economy sections from the data economy; weapons the hero can hold get a 3D model
+/// while `weapon_apps` has room.
+#[allow(clippy::type_complexity)]
+pub fn economy_to_packed(
+    arc: &CascArchive,
+    economy: &crate::model::items::Economy,
+    weapon_app_set: &mut BTreeSet<i32>,
+    needed_apps: &mut BTreeMap<i32, (bool, bool)>,
+) -> (
+    Vec<PackedItemTemplate>,
+    Vec<PackedAffix>,
+    Vec<PackedRecipe>,
+    Vec<PackedGem>,
+    Vec<PackedGemRecipe>,
+) {
+    let mut items = Vec::with_capacity(economy.items.len());
+    for it in &economy.items {
+        let mut app_sno = -1;
+        if it.slot == 0 && it.usable && it.actor_sno > 0 {
+            if let Some(app) = arc
+                .read_sno_base(it.actor_sno)
+                .ok()
+                .and_then(|b| Actor::parse(&b).ok())
+                .map(|a| a.appearance_sno)
+                .filter(|&a| a > 0)
+            {
+                if weapon_app_set.contains(&app) {
+                    app_sno = app;
+                } else if weapon_app_set.len() < MAX_PACKED_WEAPON_APPS
+                    && arc.read_sno_base(app).is_ok()
+                {
+                    weapon_app_set.insert(app);
+                    needed_apps.entry(app).or_insert((false, false));
+                    app_sno = app;
+                }
+            }
+        }
+        items.push(PackedItemTemplate {
+            id: it.id.clone(),
+            name: it.name.clone(),
+            slot: it.slot,
+            rarity_hint: it.rarity_hint,
+            item_level: it.item_level,
+            req_level: it.req_level,
+            base_gold: it.base_gold,
+            app_sno,
+            dmg_min: it.dmg_min,
+            dmg_max: it.dmg_max,
+            aps: it.aps,
+            armor: it.armor,
+            type_hashes: it.type_hashes.clone(),
+            usable: it.usable,
+        });
+    }
+    let affixes: Vec<PackedAffix> = economy
+        .affixes
+        .iter()
+        .map(|a| PackedAffix {
+            id: a.id.clone(),
+            kind: a.kind as u8,
+            min: a.min,
+            max: a.max,
+            ilvl_min: a.ilvl_min,
+            ilvl_max: a.ilvl_max,
+            group: a.group,
+            legendary_only: a.legendary_only,
+            item_types: a.item_types.clone(),
+        })
+        .collect();
+    let gems: Vec<PackedGem> = economy
+        .gems
+        .iter()
+        .map(|g| PackedGem {
+            id: g.id.clone(),
+            name: g.name.clone(),
+            item_level: g.item_level,
+            effects: g.effects.iter().map(|&(t, k, v)| (t, k as u8, v)).collect(),
+        })
+        .collect();
+    let gem_recipes: Vec<PackedGemRecipe> = economy
+        .gem_recipes
+        .iter()
+        .map(|r| PackedGemRecipe {
+            id: r.id.clone(),
+            from: r.from.clone(),
+            count: r.count,
+            gold: r.gold,
+            to: r.to.clone(),
+            breath: r.breath,
+        })
+        .collect();
+    let recipes: Vec<PackedRecipe> = economy
+        .recipes
+        .iter()
+        .map(|r| PackedRecipe {
+            id: r.id.clone(),
+            name: r.name.clone(),
+            artisan: r.artisan,
+            slot: r.slot,
+            rarity: r.rarity,
+            level: r.level,
+            gold: r.gold,
+            materials: r.materials,
+            gems: r.gems.clone(),
+            result: r.result.clone(),
+            fixed_affixes: r.fixed_affixes.clone(),
+        })
+        .collect();
+    (items, affixes, recipes, gems, gem_recipes)
 }
 
 fn hero_display_zh(name: &str) -> &'static str {
@@ -2932,7 +3182,38 @@ mod tests {
             dmg_max: 3.0,
             aps: 1.3,
             armor: 0.0,
+            type_hashes: vec![109694, 485534122],
+            usable: true,
         }]);
+        let affix = PackedAffix {
+            id: "Str 1".into(),
+            kind: 0,
+            min: 5.0,
+            max: 11.0,
+            ilvl_min: 1,
+            ilvl_max: 10,
+            group: 7,
+            legendary_only: false,
+            item_types: vec![485534122],
+        };
+        cat.set_affixes(std::slice::from_ref(&affix));
+        let recipe = PackedRecipe {
+            id: "T01_Weapon_Axe_1H".into(),
+            name: "手斧".into(),
+            artisan: 0,
+            slot: 0,
+            rarity: 1,
+            level: 1,
+            gold: 1000,
+            materials: [2, 2, 0, 0, 0],
+            gems: vec![("x1_Ruby_01".into(), 1)],
+            result: "Axe_1H_001".into(),
+            fixed_affixes: vec!["Str 1".into()],
+        };
+        cat.set_recipes(std::slice::from_ref(&recipe));
+        assert_eq!(cat.affixes(), vec![affix]);
+        assert_eq!(cat.recipes(), vec![recipe]);
+        assert_eq!(cat.items()[0].type_hashes, vec![109694, 485534122]);
         cat.set_exp_table(&[280, 2700, 4500]);
         cat.set_monster_levels(&[(3.26, 2.51), (4.78, 3.84)]);
         cat.set_section(*b"CUST", b"hello".to_vec());

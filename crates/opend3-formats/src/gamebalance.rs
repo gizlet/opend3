@@ -23,6 +23,7 @@ pub mod gb_type {
     pub const HANDICAP_LEVELS: i32 = 28;
     pub const RECIPES: i32 = 32;
     pub const SET_ITEM_BONUSES: i32 = 33;
+    pub const SOCKETED_EFFECTS: i32 = 21;
 }
 
 const ITEM_TYPE_STRIDE: usize = 336;
@@ -36,6 +37,7 @@ const MONSTER_AFFIX_STRIDE: usize = 904;
 const MONSTER_NAME_STRIDE: usize = 400;
 const HANDICAP_STRIDE: usize = 32;
 const RECIPE_STRIDE: usize = 336;
+const SOCKETED_EFFECT_STRIDE: usize = 1416;
 
 /// Lowercase ASCII multiplicative hash (`h = h * 33 + c`) used for `GameBalance` IDs (GBID).
 pub fn gbid_hash(name: &str) -> i32 {
@@ -73,6 +75,8 @@ pub struct ItemRow {
     pub armor_min: f32,
     pub armor_delta: f32,
     pub power_sno: i32,
+    /// Base item GBID a legendary / set item inherits its base stats from (`-1` none).
+    pub base_item: i32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -110,6 +114,121 @@ pub struct AffixRow {
     pub hash: i32,
     pub affix_type: i32,
     pub affix_level: i32,
+    /// Item level range the affix rolls on.
+    pub ilvl_min: i32,
+    pub ilvl_max: i32,
+    /// Affix group GBID: one affix per group per item.
+    pub group: i32,
+    /// Item type GBIDs (or pseudo types such as `LegendaryOnly`) the affix applies to.
+    pub item_types: Vec<i32>,
+    /// Attribute modifiers: `(attribute id, param, value range)`.
+    pub specs: Vec<AffixSpec>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AffixSpec {
+    pub attribute: i32,
+    pub param: i32,
+    /// Formula range (`None` when the formula uses an unsupported op).
+    pub range: Option<(f32, f32)>,
+}
+
+/// Evaluate a compiled affix formula into its `(min, max)` range. Ops: `6 f32` push,
+/// `1 4` call `Rand(a, b)`, `11..14` add / sub / mul / div, `0` end.
+pub fn eval_affix_formula(code: &[u8]) -> Option<(f32, f32)> {
+    let run = |high: bool| -> Option<f32> {
+        let mut st: Vec<f32> = Vec::new();
+        let mut i = 0;
+        while i + 4 <= code.len() {
+            let op = read_i32(code, i).ok()?;
+            i += 4;
+            match op {
+                0 => break,
+                6 => {
+                    st.push(read_f32(code, i).ok()?);
+                    i += 4;
+                }
+                1 => {
+                    let f = read_i32(code, i).ok()?;
+                    i += 4;
+                    if f != 4 {
+                        return None;
+                    }
+                    let b = st.pop()?;
+                    let a = st.pop()?;
+                    st.push(if high { a.max(b) } else { a.min(b) });
+                }
+                11..=14 => {
+                    let b = st.pop()?;
+                    let a = st.pop()?;
+                    st.push(match op {
+                        11 => a + b,
+                        12 => a - b,
+                        13 => a * b,
+                        _ if b != 0.0 => a / b,
+                        _ => return None,
+                    });
+                }
+                _ => return None,
+            }
+        }
+        st.pop().filter(|v| v.is_finite())
+    };
+    let (a, b) = (run(false)?, run(true)?);
+    Some((a.min(b), a.max(b)))
+}
+
+/// What a gem grants when socketed into an item type (`SocketedEffects`).
+#[derive(Clone, Debug)]
+pub struct SocketedEffectRow {
+    pub gem: i32,
+    pub item_type: i32,
+    pub spec: AffixSpec,
+}
+
+/// A crafting recipe row (`RecipesBlacksmith` / `RecipesJeweler` / `RecipesMystic`).
+#[derive(Clone, Debug)]
+pub struct RecipeRow {
+    pub name: String,
+    pub hash: i32,
+    pub recipe_sno: i32,
+    pub artisan_level: i32,
+    pub level: i32,
+    pub gold: u32,
+    /// `(ingredient item GBID, count)`.
+    pub ingredients: Vec<(i32, u32)>,
+}
+
+/// `Recipe` SNO (group 49): what a recipe makes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecipeRecord {
+    pub sno_id: i32,
+    /// Result item GBID.
+    pub item: i32,
+    /// Fixed affix GBIDs (`-1` empty).
+    pub fixed_affixes: Vec<i32>,
+    /// Random affixes rolled on top.
+    pub random_affixes: i32,
+}
+
+impl RecipeRecord {
+    pub fn parse(buf: &[u8]) -> Result<Self> {
+        let (_, sno_id) = read_sno_header(buf)?;
+        let w = |i: usize| read_i32(buf, 0x10 + i * 4);
+        let mut fixed = Vec::new();
+        for i in 5..11 {
+            let v = w(i)?;
+            if v != -1 && v != 0 && !fixed.contains(&v) {
+                fixed.push(v);
+            }
+        }
+        Ok(Self {
+            sno_id,
+            item: w(3)?,
+            fixed_affixes: fixed,
+            random_affixes: w(11)?.max(0),
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -139,7 +258,8 @@ pub enum GameBalanceTable {
     MonsterAffixes(Vec<NamedRow>),
     MonsterNames(Vec<NamedRow>),
     HandicapLevels(Vec<HandicapRow>),
-    Recipes(Vec<NamedRow>),
+    Recipes(Vec<RecipeRow>),
+    SocketedEffects(Vec<SocketedEffectRow>),
     Other { gb_type: i32, table_bytes: usize },
 }
 
@@ -207,6 +327,7 @@ impl GameBalance {
                         armor_min: finite_pos(read_f32(chunk, 0x1D0)?),
                         armor_delta: finite_pos(read_f32(chunk, 0x1D4)?),
                         power_sno: read_i32(chunk, 0x1D8)?,
+                        base_item: read_i32(chunk, 0x170)?,
                     });
                 }
                 GameBalanceTable::Items(rows)
@@ -280,11 +401,39 @@ impl GameBalance {
                     if name.is_empty() {
                         continue;
                     }
+                    let mut item_types = Vec::new();
+                    for k in 0..24 {
+                        let v = read_i32(chunk, 0x194 + k * 4)?;
+                        if v != 0 && v != -1 {
+                            item_types.push(v);
+                        }
+                    }
+                    let mut specs = Vec::new();
+                    for k in 0..4 {
+                        let base = 0x260 + k * 24;
+                        let attribute = read_i32(chunk, base)?;
+                        let fo = read_i32(chunk, base + 16)?;
+                        let fs = read_i32(chunk, base + 20)?;
+                        if attribute < 0 || fs <= 0 || fo <= 0 {
+                            continue;
+                        }
+                        let code = buf.get(0x10 + fo as usize..0x10 + fo as usize + fs as usize);
+                        specs.push(AffixSpec {
+                            attribute,
+                            param: read_i32(chunk, base + 4)?,
+                            range: code.and_then(eval_affix_formula),
+                        });
+                    }
                     rows.push(AffixRow {
                         hash: gbid_hash(&name),
                         name,
                         affix_type: read_i32(chunk, 0x108)?,
                         affix_level: read_i32(chunk, 0x110)?.max(0),
+                        ilvl_min: read_i32(chunk, 0x13C)?,
+                        ilvl_max: read_i32(chunk, 0x140)?,
+                        group: read_i32(chunk, 0x16C)?,
+                        item_types,
+                        specs,
                     });
                 }
                 GameBalanceTable::Affixes(rows)
@@ -315,7 +464,54 @@ impl GameBalance {
                 GameBalanceTable::HandicapLevels(rows)
             }
             gb_type::RECIPES => {
-                GameBalanceTable::Recipes(parse_named(read_slot(buf, 0x1A8)?, RECIPE_STRIDE)?)
+                let data = read_slot(buf, 0x1A8)?;
+                let mut rows = Vec::with_capacity(data.len() / RECIPE_STRIDE);
+                for chunk in data.as_chunks::<RECIPE_STRIDE>().0 {
+                    let name = read_fixed_str(chunk, 0, 256)?;
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let n = read_i32(chunk, 0x11C)?.clamp(0, 6) as usize;
+                    let mut ingredients = Vec::with_capacity(n);
+                    for k in 0..n {
+                        let g = read_i32(chunk, 0x120 + k * 8)?;
+                        let c = read_i32(chunk, 0x124 + k * 8)?;
+                        if g != 0 && g != -1 && c > 0 {
+                            ingredients.push((g, c as u32));
+                        }
+                    }
+                    rows.push(RecipeRow {
+                        hash: gbid_hash(&name),
+                        name,
+                        recipe_sno: read_i32(chunk, 0x108)?,
+                        artisan_level: read_i32(chunk, 0x110)?,
+                        level: read_i32(chunk, 0x114)?,
+                        gold: read_i32(chunk, 0x118)?.max(0) as u32,
+                        ingredients,
+                    });
+                }
+                GameBalanceTable::Recipes(rows)
+            }
+            gb_type::SOCKETED_EFFECTS => {
+                let data = read_slot(buf, 0xF8)?;
+                let mut rows = Vec::with_capacity(data.len() / SOCKETED_EFFECT_STRIDE);
+                for chunk in data.as_chunks::<SOCKETED_EFFECT_STRIDE>().0 {
+                    let fo = read_i32(chunk, 0x120)?;
+                    let fs = read_i32(chunk, 0x124)?;
+                    let code = (fo > 0 && fs > 0)
+                        .then(|| buf.get(0x10 + fo as usize..0x10 + fo as usize + fs as usize))
+                        .flatten();
+                    rows.push(SocketedEffectRow {
+                        gem: read_i32(chunk, 0x108)?,
+                        item_type: read_i32(chunk, 0x10C)?,
+                        spec: AffixSpec {
+                            attribute: read_i32(chunk, 0x110)?,
+                            param: read_i32(chunk, 0x114)?,
+                            range: code.and_then(eval_affix_formula),
+                        },
+                    });
+                }
+                GameBalanceTable::SocketedEffects(rows)
             }
             other => GameBalanceTable::Other {
                 gb_type: other,

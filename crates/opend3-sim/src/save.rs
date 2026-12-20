@@ -50,8 +50,14 @@ impl SaveData {
         let snos: Vec<String> = self.skill_snos.iter().map(|v| v.to_string()).collect();
         let runes: Vec<String> = self.skill_runes.iter().map(|v| v.to_string()).collect();
         let m = self.inventory.materials;
+        let gems: Vec<String> = self
+            .inventory
+            .gems
+            .iter()
+            .map(|(g, n)| format!("\"{}:{n}\"", esc(g)))
+            .collect();
         format!(
-            "{{\n  \"version\": {},\n  \"hero_class\": \"{}\",\n  \"area_id\": \"{}\",\n  \"level\": {},\n  \"xp\": {},\n  \"kills\": {},\n  \"muted\": {},\n  \"gold\": {},\n  \"next_uid\": {},\n  \"materials\": [{}, {}, {}, {}],\n  \"completed_quests\": [{}],\n  \"skill_snos\": [{}],\n  \"skill_runes\": [{}],\n  \"equipped\": [{}],\n  \"bag\": [{}]\n}}\n",
+            "{{\n  \"version\": {},\n  \"hero_class\": \"{}\",\n  \"area_id\": \"{}\",\n  \"level\": {},\n  \"xp\": {},\n  \"kills\": {},\n  \"muted\": {},\n  \"gold\": {},\n  \"next_uid\": {},\n  \"materials\": [{}, {}, {}, {}, {}],\n  \"gems\": [{}],\n  \"completed_quests\": [{}],\n  \"skill_snos\": [{}],\n  \"skill_runes\": [{}],\n  \"equipped\": [{}],\n  \"bag\": [{}]\n}}\n",
             self.version,
             esc(&self.hero_class),
             esc(&self.area_id),
@@ -65,6 +71,8 @@ impl SaveData {
             m.arcane_dust,
             m.veiled_crystal,
             m.forgotten_soul,
+            m.deaths_breath,
+            gems.join(", "),
             quests.join(", "),
             snos.join(", "),
             runes.join(", "),
@@ -95,8 +103,18 @@ impl SaveData {
             arcane_dust: mats_vec.get(1).copied().unwrap_or(0),
             veiled_crystal: mats_vec.get(2).copied().unwrap_or(0),
             forgotten_soul: mats_vec.get(3).copied().unwrap_or(0),
+            deaths_breath: mats_vec.get(4).copied().unwrap_or(0),
         };
         let completed_quests = p.find_str_array("completed_quests").unwrap_or_default();
+        let gems: Vec<(String, u32)> = p
+            .find_str_array("gems")
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|e| {
+                let (g, n) = e.rsplit_once(':')?;
+                Some((g.to_string(), n.parse().ok()?))
+            })
+            .collect();
         let skill_snos = p.find_u32_array("skill_snos").unwrap_or_default();
         let skill_runes: Vec<u8> = p
             .find_u32_array("skill_runes")
@@ -125,6 +143,7 @@ impl SaveData {
                 gold,
                 materials,
                 next_uid,
+                gems,
             },
             completed_quests,
             skill_snos,
@@ -160,7 +179,7 @@ fn item_to_json(it: &ItemInstance) -> String {
         .map(|a| format!("[{},{:.2}]", a.kind as u8, a.value))
         .collect();
     format!(
-        "{{\"uid\":{},\"tid\":\"{}\",\"n\":\"{}\",\"s\":{},\"r\":{},\"il\":{},\"rl\":{},\"app\":{},\"d0\":{:.2},\"d1\":{:.2},\"aps\":{:.2},\"arm\":{:.2},\"sv\":{},\"af\":[{}]}}",
+        "{{\"uid\":{},\"tid\":\"{}\",\"n\":\"{}\",\"s\":{},\"r\":{},\"il\":{},\"rl\":{},\"app\":{},\"d0\":{:.2},\"d1\":{:.2},\"aps\":{:.2},\"arm\":{:.2},\"sv\":{},\"af\":[{}],\"gm\":[{}]}}",
         it.uid,
         esc(&it.template_id),
         esc(&it.name),
@@ -175,6 +194,11 @@ fn item_to_json(it: &ItemInstance) -> String {
         it.armor,
         it.sell_value,
         aff.join(","),
+        it.gems
+            .iter()
+            .map(|g| format!("\"{}\"", esc(g)))
+            .collect::<Vec<_>>()
+            .join(","),
     )
 }
 
@@ -357,6 +381,7 @@ fn parse_item_obj(obj: &str) -> Result<ItemInstance, String> {
         armor: p.find_f32("arm").unwrap_or(0.0),
         affixes,
         sell_value: p.find_u64("sv").unwrap_or(10) as u32,
+        gems: p.find_str_array("gm").unwrap_or_default(),
     })
 }
 
@@ -430,6 +455,7 @@ mod tests {
             arcane_dust: 5,
             veiled_crystal: 2,
             forgotten_soul: 1,
+            deaths_breath: 0,
         };
         let axe = ItemInstance {
             uid: 7,
@@ -455,7 +481,9 @@ mod tests {
                 },
             ],
             sell_value: 220,
+            gems: vec!["x1_Ruby_01".into()],
         };
+        inv.add_gems("x1_Amethyst_02", 3);
         inv.equipped[EquipSlot::Weapon as usize] = Some(axe.clone());
         inv.add_to_bag(axe);
         let save = SaveData {

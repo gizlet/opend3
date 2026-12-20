@@ -878,6 +878,26 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             Vec::new(),
         ),
     };
+    let (affix_defs, craft_recipes, gem_defs, gem_recipes) = match &source {
+        WorldSource::Pack(pack) => (
+            convert_affixes(&pack.catalog.affixes()),
+            convert_recipes(&pack.catalog.recipes()),
+            convert_gems(&pack.catalog.gems()),
+            pack.catalog
+                .gem_recipes()
+                .into_iter()
+                .map(|r| opend3_sim::items::GemRecipe {
+                    id: r.id,
+                    from: r.from,
+                    count: r.count,
+                    gold: r.gold,
+                    to: r.to,
+                    breath_cost: r.breath,
+                })
+                .collect::<Vec<_>>(),
+        ),
+        WorldSource::Casc(_) => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+    };
     let town_npcs_base = town_npcs.clone();
     let gizmos_base = gizmos.clone();
     let mut town_npcs = town_npcs;
@@ -1051,6 +1071,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             .ok_or_else(|| "no walkable spawn square".to_string())?;
         let mut world = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
         world.item_templates = item_templates;
+        world.affix_defs = affix_defs.clone();
+        world.craft_recipes = craft_recipes.clone();
+        world.gem_defs = gem_defs.clone();
+        world.gem_recipes = gem_recipes.clone();
         let (broken, chests, shrines, peak_eproj) =
             world.run_props_and_behaviors_smoke(&monster_stats)?;
         println!(
@@ -1085,6 +1109,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             .ok_or_else(|| "no walkable spawn square".to_string())?;
         let mut world = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
         world.item_templates = item_templates;
+        world.affix_defs = affix_defs.clone();
+        world.craft_recipes = craft_recipes.clone();
+        world.gem_defs = gem_defs.clone();
+        world.gem_recipes = gem_recipes.clone();
         world.exp_table = exp_table;
         world.hero.refresh_skill_names(&power_names);
         // Walk the story from data until a step wants a packed boss killed.
@@ -1177,6 +1205,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             .ok_or_else(|| "no walkable spawn square".to_string())?;
         let mut world = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
         world.item_templates = item_templates;
+        world.affix_defs = affix_defs.clone();
+        world.craft_recipes = craft_recipes.clone();
+        world.gem_defs = gem_defs.clone();
+        world.gem_recipes = gem_recipes.clone();
         world.exp_table = exp_table;
         if let WorldSource::Pack(pack) = &source {
             world.hero.default_weapon_app_sno = pack.world.hero_weapon_app_sno();
@@ -1184,7 +1216,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         world.hero.recompute_stats(&world.exp_table);
         let r = world.run_loot_smoke(&monster_stats)?;
         println!(
-            "PASS --test-loot area=`{}` | kills={} drops={} picked={} equipped={} salvaged={} crafted=`{}` dps={:.1}->{:.1} save={}B sfx_events={}",
+            "PASS --test-loot area=`{}` | kills={} drops={} picked={} equipped={} salvaged={} crafted=`{}` via `{}` jeweler=`{}` data: items={} affixes={} recipes={} gems={} dps={:.1}->{:.1} save={}B sfx_events={}",
             start_area,
             r.kills,
             r.drops_seen,
@@ -1192,6 +1224,12 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             r.equipped_count,
             r.salvaged,
             r.crafted_name,
+            r.crafted_recipe,
+            r.jeweler,
+            world.item_templates.len(),
+            affix_defs.len(),
+            craft_recipes.len(),
+            gem_defs.len(),
             r.dps_before,
             r.dps_after,
             r.save_bytes,
@@ -1461,6 +1499,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         &prop_templates,
     )?;
     world.item_templates = item_templates.clone();
+    world.affix_defs = affix_defs.clone();
+    world.craft_recipes = craft_recipes.clone();
+    world.gem_defs = gem_defs.clone();
+    world.gem_recipes = gem_recipes.clone();
     world.exp_table = exp_table.clone();
     world.hero.default_weapon_app_sno = hero_weapon_sno;
     let mut desired_class = opts
@@ -2622,11 +2664,16 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     WorldSource::Pack(pack) => pack.audio.as_ref(),
                     WorldSource::Casc(_) => None,
                 };
+                let quest_conv = qlog.talk_conversation(&npc.id);
                 match npc.role {
-                    npc_role::BLACKSMITH => ui.open(UiPanel::Blacksmith, &mut world),
-                    npc_role::MERCHANT => ui.open(UiPanel::Merchant, &mut world),
-                    npc_role::QUEST_GIVER => {
-                        let quest_conv = qlog.talk_conversation(&npc.id);
+                    npc_role::BLACKSMITH | npc_role::JEWELER if quest_conv.is_none() => {
+                        ui.artisan = u8::from(npc.role == npc_role::JEWELER);
+                        ui.open(UiPanel::Blacksmith, &mut world)
+                    }
+                    npc_role::MERCHANT if quest_conv.is_none() => {
+                        ui.open(UiPanel::Merchant, &mut world)
+                    }
+                    _ => {
                         let conv = quest_conv.or_else(|| qlog.idle_conversation(&npc.id));
                         let lines = conv
                             .map(|c| conv_lines(&qlog.story, c, world.hero.class, &town_npcs))
@@ -2639,6 +2686,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                                         silent_save = true;
                                     }
                                 }
+                            } else {
+                                world.push_toast(npc.name.clone(), [0.96, 0.86, 0.62, 1.0]);
                             }
                         } else {
                             if let Some(vk) = qlog.start_dialogue(lines, talk).map(str::to_string) {
@@ -2647,7 +2696,6 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                             ui.open(UiPanel::Dialogue, &mut world);
                         }
                     }
-                    _ => {}
                 }
             } else if let Some(gz) =
                 find_nearby_gizmo(&gizmos, &world.area_id, world.hero.pos, 18.0)
@@ -2764,6 +2812,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                             Ok((new_world, new_gpu)) => {
                                 world = new_world;
                                 world.item_templates = item_templates.clone();
+                                world.affix_defs = affix_defs.clone();
+                                world.craft_recipes = craft_recipes.clone();
+                                world.gem_defs = gem_defs.clone();
+                                world.gem_recipes = gem_recipes.clone();
                                 world.exp_table = exp_table.clone();
                                 world.hero.recompute_stats(&world.exp_table);
                                 area_gpu = new_gpu;
@@ -5378,6 +5430,68 @@ fn convert_item_templates(packed: &[PackedItemTemplate]) -> Vec<ItemTemplate> {
             dmg_max: p.dmg_max,
             aps: p.aps,
             armor: p.armor,
+            type_hashes: p.type_hashes.clone(),
+            usable: p.usable,
+        })
+        .collect()
+}
+
+fn convert_affixes(packed: &[opend3_pack::PackedAffix]) -> Vec<opend3_sim::items::AffixDef> {
+    packed
+        .iter()
+        .filter_map(|a| {
+            Some(opend3_sim::items::AffixDef {
+                id: a.id.clone(),
+                kind: opend3_sim::items::AffixKind::from_u8(a.kind)?,
+                min: a.min,
+                max: a.max,
+                ilvl_min: a.ilvl_min,
+                ilvl_max: a.ilvl_max,
+                group: a.group,
+                item_types: a.item_types.clone(),
+                legendary_only: a.legendary_only,
+            })
+        })
+        .collect()
+}
+
+fn convert_gems(packed: &[opend3_pack::PackedGem]) -> Vec<opend3_sim::items::GemDef> {
+    packed
+        .iter()
+        .map(|g| opend3_sim::items::GemDef {
+            id: g.id.clone(),
+            name: g.name.clone(),
+            item_level: g.item_level,
+            effects: g
+                .effects
+                .iter()
+                .filter_map(|&(t, k, v)| Some((t, opend3_sim::items::AffixKind::from_u8(k)?, v)))
+                .collect(),
+        })
+        .collect()
+}
+
+fn convert_recipes(packed: &[opend3_pack::PackedRecipe]) -> Vec<opend3_sim::items::CraftRecipe> {
+    packed
+        .iter()
+        .filter_map(|r| {
+            Some(opend3_sim::items::CraftRecipe {
+                id: r.id.clone(),
+                name: r.name.clone(),
+                slot: EquipSlot::from_u8(r.slot)?,
+                rarity: ItemRarity::from_u8(r.rarity),
+                gold_cost: r.gold,
+                parts_cost: r.materials[0],
+                dust_cost: r.materials[1],
+                crystal_cost: r.materials[2],
+                soul_cost: r.materials[3],
+                breath_cost: r.materials[4],
+                gem_cost: r.gems.clone(),
+                artisan: r.artisan,
+                level: r.level,
+                result: r.result.clone(),
+                fixed_affixes: r.fixed_affixes.clone(),
+            })
         })
         .collect()
 }

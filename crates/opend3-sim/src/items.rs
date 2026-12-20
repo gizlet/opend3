@@ -2,7 +2,7 @@
 //! blacksmith salvaging/crafting, and merchant trading shared by offline play and `opend3-server`.
 
 pub const BACKPACK_CAPACITY: usize = 24;
-pub const EQUIP_SLOT_COUNT: usize = 12;
+pub const EQUIP_SLOT_COUNT: usize = 13;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -19,6 +19,7 @@ pub enum EquipSlot {
     Ring1 = 9,
     Ring2 = 10,
     Amulet = 11,
+    Legs = 12,
 }
 
 impl EquipSlot {
@@ -35,6 +36,7 @@ impl EquipSlot {
         Self::Ring1,
         Self::Ring2,
         Self::Amulet,
+        Self::Legs,
     ];
 
     pub const fn from_u8(v: u8) -> Option<Self> {
@@ -51,6 +53,7 @@ impl EquipSlot {
             9 => Some(Self::Ring1),
             10 => Some(Self::Ring2),
             11 => Some(Self::Amulet),
+            12 => Some(Self::Legs),
             _ => None,
         }
     }
@@ -69,6 +72,7 @@ impl EquipSlot {
             Self::Ring1 => "戒指",
             Self::Ring2 => "戒指",
             Self::Amulet => "项链",
+            Self::Legs => "护腿",
         }
     }
 }
@@ -147,6 +151,7 @@ impl ItemRarity {
     }
 }
 
+/// Item stat effects the engine applies. Affixes from data map their attribute onto one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum AffixKind {
@@ -162,10 +167,46 @@ pub enum AffixKind {
     MoveSpeedPct = 9,
     MaxLifePct = 10,
     AllResist = 11,
+    AllStats = 12,
+    MinDamage = 13,
+    MaxDamage = 14,
+    DamagePct = 15,
+    ElementalDamage = 16,
+    AttackSpeedPct = 17,
+    LifeRegen = 18,
+    LifeStealPct = 19,
+    LifeOnKill = 20,
+    Thorns = 21,
+    SingleResist = 22,
+    BlockChancePct = 23,
+    DamageReductionPct = 24,
+    GoldFindPct = 25,
+    MagicFindPct = 26,
+    ExperiencePct = 27,
+    HealthGlobeBonus = 28,
+    PickupRadius = 29,
+    Sockets = 30,
+    CcReductionPct = 31,
+    ResourceMax = 32,
+    ResourceRegen = 33,
+    ResourceOnHit = 34,
+    CooldownReductionPct = 35,
+    AreaDamagePct = 36,
+    ResourceCostReductionPct = 37,
+    SkillDamagePct = 38,
+    ElementalDamagePct = 39,
+    /// Chance on hit to apply a crowd-control effect.
+    HitEffectPct = 40,
+    /// Lowers the item's level requirement.
+    LevelReqReduce = 41,
+    /// Item never loses durability.
+    Indestructible = 42,
+    /// Chance on hit to unleash the item's legendary power (value: power SNO).
+    ProcPower = 43,
 }
 
 impl AffixKind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 44] = [
         Self::Strength,
         Self::Dexterity,
         Self::Intelligence,
@@ -178,6 +219,38 @@ impl AffixKind {
         Self::MoveSpeedPct,
         Self::MaxLifePct,
         Self::AllResist,
+        Self::AllStats,
+        Self::MinDamage,
+        Self::MaxDamage,
+        Self::DamagePct,
+        Self::ElementalDamage,
+        Self::AttackSpeedPct,
+        Self::LifeRegen,
+        Self::LifeStealPct,
+        Self::LifeOnKill,
+        Self::Thorns,
+        Self::SingleResist,
+        Self::BlockChancePct,
+        Self::DamageReductionPct,
+        Self::GoldFindPct,
+        Self::MagicFindPct,
+        Self::ExperiencePct,
+        Self::HealthGlobeBonus,
+        Self::PickupRadius,
+        Self::Sockets,
+        Self::CcReductionPct,
+        Self::ResourceMax,
+        Self::ResourceRegen,
+        Self::ResourceOnHit,
+        Self::CooldownReductionPct,
+        Self::AreaDamagePct,
+        Self::ResourceCostReductionPct,
+        Self::SkillDamagePct,
+        Self::ElementalDamagePct,
+        Self::HitEffectPct,
+        Self::LevelReqReduce,
+        Self::Indestructible,
+        Self::ProcPower,
     ];
 
     pub const fn from_u8(v: u8) -> Option<Self> {
@@ -194,6 +267,38 @@ impl AffixKind {
             9 => Some(Self::MoveSpeedPct),
             10 => Some(Self::MaxLifePct),
             11 => Some(Self::AllResist),
+            12 => Some(Self::AllStats),
+            13 => Some(Self::MinDamage),
+            14 => Some(Self::MaxDamage),
+            15 => Some(Self::DamagePct),
+            16 => Some(Self::ElementalDamage),
+            17 => Some(Self::AttackSpeedPct),
+            18 => Some(Self::LifeRegen),
+            19 => Some(Self::LifeStealPct),
+            20 => Some(Self::LifeOnKill),
+            21 => Some(Self::Thorns),
+            22 => Some(Self::SingleResist),
+            23 => Some(Self::BlockChancePct),
+            24 => Some(Self::DamageReductionPct),
+            25 => Some(Self::GoldFindPct),
+            26 => Some(Self::MagicFindPct),
+            27 => Some(Self::ExperiencePct),
+            28 => Some(Self::HealthGlobeBonus),
+            29 => Some(Self::PickupRadius),
+            30 => Some(Self::Sockets),
+            31 => Some(Self::CcReductionPct),
+            32 => Some(Self::ResourceMax),
+            33 => Some(Self::ResourceRegen),
+            34 => Some(Self::ResourceOnHit),
+            35 => Some(Self::CooldownReductionPct),
+            36 => Some(Self::AreaDamagePct),
+            37 => Some(Self::ResourceCostReductionPct),
+            38 => Some(Self::SkillDamagePct),
+            39 => Some(Self::ElementalDamagePct),
+            40 => Some(Self::HitEffectPct),
+            41 => Some(Self::LevelReqReduce),
+            42 => Some(Self::Indestructible),
+            43 => Some(Self::ProcPower),
             _ => None,
         }
     }
@@ -212,8 +317,83 @@ impl AffixKind {
             Self::MoveSpeedPct => format!("+{:.0}% 移动速度", value),
             Self::MaxLifePct => format!("+{:.0}% 生命值", value),
             Self::AllResist => format!("+{:.0} 全元素抗性", value),
+            Self::AllStats => format!("+{:.0} 全属性", value),
+            Self::MinDamage => format!("+{:.0} 最小伤害", value),
+            Self::MaxDamage => format!("+{:.0} 最大伤害", value),
+            Self::DamagePct => format!("+{:.0}% 伤害", value),
+            Self::ElementalDamage => format!("+{:.0} 元素伤害", value),
+            Self::AttackSpeedPct => format!("+{:.0}% 攻击速度", value),
+            Self::LifeRegen => format!("每秒回复 {:.0} 生命", value),
+            Self::LifeStealPct => format!("{:.1}% 生命窃取", value),
+            Self::LifeOnKill => format!("+{:.0} 消灭回血", value),
+            Self::Thorns => format!("+{:.0} 荆棘伤害", value),
+            Self::SingleResist => format!("+{:.0} 元素抗性", value),
+            Self::BlockChancePct => format!("+{:.0}% 格挡几率", value),
+            Self::DamageReductionPct => format!("受到伤害降低 {:.0}%", value),
+            Self::GoldFindPct => format!("+{:.0}% 金币获取", value),
+            Self::MagicFindPct => format!("+{:.0}% 寻宝几率", value),
+            Self::ExperiencePct => format!("+{:.0}% 经验", value),
+            Self::HealthGlobeBonus => format!("生命球回复 +{:.0}", value),
+            Self::PickupRadius => format!("拾取半径 +{:.0} 码", value),
+            Self::Sockets => format!("{:.0} 个镶孔", value),
+            Self::CcReductionPct => format!("控制时间缩短 {:.0}%", value),
+            Self::ResourceMax => format!("+{:.0} 最大能量", value),
+            Self::ResourceRegen => format!("每秒能量回复 +{:.1}", value),
+            Self::ResourceOnHit => format!("击中回复 {:.0} 能量", value),
+            Self::CooldownReductionPct => format!("冷却时间缩短 {:.0}%", value),
+            Self::AreaDamagePct => format!("+{:.0}% 范围伤害", value),
+            Self::ResourceCostReductionPct => format!("能量消耗降低 {:.0}%", value),
+            Self::SkillDamagePct => format!("+{:.0}% 技能伤害", value),
+            Self::ElementalDamagePct => format!("+{:.0}% 元素技能伤害", value),
+            Self::HitEffectPct => format!("击中时 {:.1}% 几率施加控制效果", value),
+            Self::LevelReqReduce => format!("等级需求 -{:.0}", value),
+            Self::Indestructible => "无法破坏".to_string(),
+            Self::ProcPower => "传奇特效：击中时有几率释放强力冲击".to_string(),
         }
     }
+
+    /// Percentage kinds: data stores them as fractions (`0.05` = 5%).
+    pub const fn is_percent(self) -> bool {
+        matches!(
+            self,
+            Self::CritChancePct
+                | Self::CritDamagePct
+                | Self::MoveSpeedPct
+                | Self::MaxLifePct
+                | Self::DamagePct
+                | Self::AttackSpeedPct
+                | Self::LifeStealPct
+                | Self::BlockChancePct
+                | Self::DamageReductionPct
+                | Self::GoldFindPct
+                | Self::MagicFindPct
+                | Self::ExperiencePct
+                | Self::CcReductionPct
+                | Self::CooldownReductionPct
+                | Self::AreaDamagePct
+                | Self::ResourceCostReductionPct
+                | Self::SkillDamagePct
+                | Self::ElementalDamagePct
+                | Self::HitEffectPct
+        )
+    }
+}
+
+/// An affix as defined in data (`AffixList`): what it modifies, its value range, the
+/// item levels and item types it rolls on, and its exclusivity group.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AffixDef {
+    pub id: String,
+    pub kind: AffixKind,
+    pub min: f32,
+    pub max: f32,
+    pub ilvl_min: u16,
+    pub ilvl_max: u16,
+    pub group: i32,
+    /// Item type GBIDs it applies to (empty: any).
+    pub item_types: Vec<i32>,
+    /// Rolls only on legendary and set items.
+    pub legendary_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -236,6 +416,10 @@ pub struct ItemTemplate {
     pub dmg_max: f32,
     pub aps: f32,
     pub armor: f32,
+    /// Item type GBID and its ancestors (matches affix item types).
+    pub type_hashes: Vec<i32>,
+    /// The hero rigs can wield / wear it (weapons: one-handed melee).
+    pub usable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -254,6 +438,8 @@ pub struct ItemInstance {
     pub armor: f32,
     pub affixes: Vec<ItemAffix>,
     pub sell_value: u32,
+    /// Gems socketed into the item (gem ids; their effects are in `affixes`).
+    pub gems: Vec<String>,
 }
 
 impl ItemInstance {
@@ -276,6 +462,16 @@ impl ItemInstance {
                 AffixKind::MoveSpeedPct => a.value * 1.5,
                 AffixKind::MaxLifePct => a.value * 1.8,
                 AffixKind::AllResist => a.value * 1.4,
+                AffixKind::AllStats => a.value * 3.0,
+                AffixKind::MinDamage | AffixKind::MaxDamage | AffixKind::ElementalDamage => {
+                    a.value * 1.2
+                }
+                AffixKind::DamagePct
+                | AffixKind::SkillDamagePct
+                | AffixKind::ElementalDamagePct => a.value * 2.0,
+                AffixKind::AttackSpeedPct => a.value * 3.0,
+                AffixKind::AreaDamagePct | AffixKind::CooldownReductionPct => a.value * 1.5,
+                _ => a.value * 0.5,
             })
             .sum();
         base_dps * 2.0 + self.armor * 0.35 + affix_sum + (self.rarity as u8 as f32) * 8.0
@@ -315,6 +511,8 @@ pub struct CraftingMaterials {
     pub arcane_dust: u32,
     pub veiled_crystal: u32,
     pub forgotten_soul: u32,
+    /// Rare elite reagent (`Crafting_Looted_Reagent`).
+    pub deaths_breath: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -327,61 +525,51 @@ pub struct CraftRecipe {
     pub parts_cost: u32,
     pub dust_cost: u32,
     pub crystal_cost: u32,
+    pub soul_cost: u32,
+    pub breath_cost: u32,
+    /// Gems the recipe consumes: `(gem id, count)`.
+    pub gem_cost: Vec<(String, u32)>,
+    /// Artisan that offers it (`0` blacksmith, `1` jeweler, `2` mystic).
+    pub artisan: u8,
+    /// Recipe level (hero level it unlocks at).
+    pub level: u16,
+    /// Item template the recipe makes (empty: any item of `slot`).
+    pub result: String,
+    /// Affix ids the recipe always puts on its item.
+    pub fixed_affixes: Vec<String>,
 }
 
-pub fn default_craft_recipes() -> Vec<CraftRecipe> {
-    vec![
-        CraftRecipe {
-            id: "craft_magic_weapon".into(),
-            name: "精钢战斧 (魔法)".into(),
-            slot: EquipSlot::Weapon,
-            rarity: ItemRarity::Magic,
-            gold_cost: 60,
-            parts_cost: 2,
-            dust_cost: 0,
-            crystal_cost: 0,
-        },
-        CraftRecipe {
-            id: "craft_rare_weapon".into(),
-            name: "战神利斧 (稀有)".into(),
-            slot: EquipSlot::Weapon,
-            rarity: ItemRarity::Rare,
-            gold_cost: 180,
-            parts_cost: 2,
-            dust_cost: 2,
-            crystal_cost: 0,
-        },
-        CraftRecipe {
-            id: "craft_rare_chest".into(),
-            name: "铁卫胸甲 (稀有)".into(),
-            slot: EquipSlot::Chest,
-            rarity: ItemRarity::Rare,
-            gold_cost: 150,
-            parts_cost: 2,
-            dust_cost: 2,
-            crystal_cost: 0,
-        },
-        CraftRecipe {
-            id: "craft_rare_helm".into(),
-            name: "铁卫头盔 (稀有)".into(),
-            slot: EquipSlot::Helm,
-            rarity: ItemRarity::Rare,
-            gold_cost: 120,
-            parts_cost: 2,
-            dust_cost: 1,
-            crystal_cost: 0,
-        },
-        CraftRecipe {
-            id: "craft_legendary_weapon".into(),
-            name: "远古秘铸战斧 (传奇)".into(),
-            slot: EquipSlot::Weapon,
-            rarity: ItemRarity::Legendary,
-            gold_cost: 500,
-            parts_cost: 4,
-            dust_cost: 3,
-            crystal_cost: 2,
-        },
-    ]
+/// A gem from data: its level and what it grants per item type when socketed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GemDef {
+    pub id: String,
+    pub name: String,
+    pub item_level: u16,
+    /// `(item type GBID, effect, value)`.
+    pub effects: Vec<(i32, AffixKind, f32)>,
+}
+
+/// A jeweler combine recipe from data: `count` of gem `from` + gold → one gem `to`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GemRecipe {
+    pub id: String,
+    pub from: String,
+    pub count: u32,
+    pub gold: u32,
+    pub to: String,
+    /// Extra reagents: death's breath.
+    pub breath_cost: u32,
+}
+
+/// Open sockets of an item (its `Sockets` affixes minus gems already in).
+pub fn open_sockets(item: &ItemInstance) -> usize {
+    let total: f32 = item
+        .affixes
+        .iter()
+        .filter(|a| a.kind == AffixKind::Sockets)
+        .map(|a| a.value)
+        .sum();
+    (total.round().max(0.0) as usize).saturating_sub(item.gems.len())
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -391,6 +579,8 @@ pub struct Inventory {
     pub gold: u32,
     pub materials: CraftingMaterials,
     pub next_uid: u64,
+    /// Gem stacks: `(gem id, count)`.
+    pub gems: Vec<(String, u32)>,
 }
 
 impl Inventory {
@@ -404,8 +594,10 @@ impl Inventory {
                 arcane_dust: 1,
                 veiled_crystal: 0,
                 forgotten_soul: 0,
+                deaths_breath: 0,
             },
             next_uid: 1,
+            gems: Vec::new(),
         }
     }
 
@@ -547,11 +739,95 @@ impl Inventory {
         (count, total)
     }
 
+    pub fn gem_count(&self, id: &str) -> u32 {
+        self.gems
+            .iter()
+            .find(|(g, _)| g == id)
+            .map_or(0, |(_, n)| *n)
+    }
+
+    pub fn add_gems(&mut self, id: &str, n: u32) {
+        match self.gems.iter_mut().find(|(g, _)| g == id) {
+            Some((_, c)) => *c += n,
+            None => self.gems.push((id.to_string(), n)),
+        }
+        self.gems.retain(|(_, c)| *c > 0);
+    }
+
+    fn take_gems(&mut self, id: &str, n: u32) -> bool {
+        if self.gem_count(id) < n {
+            return false;
+        }
+        self.add_gems(id, 0);
+        if let Some((_, c)) = self.gems.iter_mut().find(|(g, _)| g == id) {
+            *c -= n;
+        }
+        self.gems.retain(|(_, c)| *c > 0);
+        true
+    }
+
+    /// Jeweler: combine gems by a data recipe.
+    pub fn combine_gems(&mut self, recipe: &GemRecipe) -> Result<(), &'static str> {
+        if self.gold < recipe.gold {
+            return Err("金币不足");
+        }
+        if self.materials.deaths_breath < recipe.breath_cost {
+            return Err("材料不足");
+        }
+        if !self.take_gems(&recipe.from, recipe.count) {
+            return Err("宝石不足");
+        }
+        self.materials.deaths_breath -= recipe.breath_cost;
+        self.gold -= recipe.gold;
+        self.add_gems(&recipe.to, 1);
+        Ok(())
+    }
+
+    /// Jeweler: socket the highest-level owned gem into the equipped item in `slot`;
+    /// returns the gem's name.
+    pub fn socket_best_gem(
+        &mut self,
+        slot: EquipSlot,
+        gems: &[GemDef],
+        templates: &[ItemTemplate],
+    ) -> Result<String, &'static str> {
+        let Some(item) = self.equipped.get(slot as usize).and_then(|o| o.as_ref()) else {
+            return Err("该部位没有装备");
+        };
+        if open_sockets(item) == 0 {
+            return Err("没有空镶孔");
+        }
+        let types: Vec<i32> = templates
+            .iter()
+            .find(|t| t.id == item.template_id)
+            .map(|t| t.type_hashes.clone())
+            .unwrap_or_default();
+        let best = gems
+            .iter()
+            .filter(|g| self.gem_count(&g.id) > 0)
+            .filter_map(|g| {
+                let e = g.effects.iter().find(|(t, _, _)| types.contains(t))?;
+                Some((g, *e))
+            })
+            .max_by_key(|(g, _)| g.item_level);
+        let Some((gem, (_, kind, value))) = best else {
+            return Err("没有适合的宝石");
+        };
+        let (id, name) = (gem.id.clone(), gem.name.clone());
+        self.take_gems(&id, 1);
+        if let Some(Some(it)) = self.equipped.get_mut(slot as usize) {
+            it.gems.push(id);
+            it.affixes.push(ItemAffix { kind, value });
+        }
+        Ok(name)
+    }
+
     pub fn craft(
         &mut self,
         recipe: &CraftRecipe,
         hero_level: u32,
         templates: &[ItemTemplate],
+        affixes: &[AffixDef],
         rng: &mut u64,
     ) -> Result<ItemInstance, &'static str> {
         if self.gold < recipe.gold_cost {
@@ -560,8 +836,13 @@ impl Inventory {
         if self.materials.reusable_parts < recipe.parts_cost
             || self.materials.arcane_dust < recipe.dust_cost
             || self.materials.veiled_crystal < recipe.crystal_cost
+            || self.materials.forgotten_soul < recipe.soul_cost
+            || self.materials.deaths_breath < recipe.breath_cost
         {
             return Err("材料不足");
+        }
+        if recipe.gem_cost.iter().any(|(g, n)| self.gem_count(g) < *n) {
+            return Err("宝石不足");
         }
         if self.is_bag_full() {
             return Err("背包已满");
@@ -570,8 +851,45 @@ impl Inventory {
         self.materials.reusable_parts -= recipe.parts_cost;
         self.materials.arcane_dust -= recipe.dust_cost;
         self.materials.veiled_crystal -= recipe.crystal_cost;
+        self.materials.forgotten_soul -= recipe.soul_cost;
+        self.materials.deaths_breath -= recipe.breath_cost;
+        for (g, n) in &recipe.gem_cost {
+            self.take_gems(g, *n);
+        }
         let uid = self.alloc_uid();
-        let item = roll_item_for_slot(rng, uid, hero_level, recipe.slot, recipe.rarity, templates);
+        // The recipe's own item when packed, else any item of its slot.
+        let own: Vec<ItemTemplate> = templates
+            .iter()
+            .filter(|t| t.id == recipe.result)
+            .cloned()
+            .collect();
+        let pool = if own.is_empty() { templates } else { &own[..] };
+        let mut item = roll_item_for_slot(
+            rng,
+            uid,
+            hero_level.max(recipe.level as u32),
+            recipe.slot,
+            recipe.rarity,
+            pool,
+            affixes,
+        );
+        for id in recipe.fixed_affixes.iter().rev() {
+            if let Some(a) = affixes.iter().find(|a| &a.id == id) {
+                item.affixes.retain(|x| x.kind != a.kind);
+                let v = a.min + (a.max - a.min) * next_rand_f32(rng);
+                item.affixes.insert(
+                    0,
+                    ItemAffix {
+                        kind: a.kind,
+                        value: if a.kind.is_percent() {
+                            v
+                        } else {
+                            v.round().max(1.0)
+                        },
+                    },
+                );
+            }
+        }
         self.bag.push(item.clone());
         Ok(item)
     }
@@ -584,24 +902,28 @@ pub const fn salvage_yield(rarity: ItemRarity) -> CraftingMaterials {
             arcane_dust: 0,
             veiled_crystal: 0,
             forgotten_soul: 0,
+            deaths_breath: 0,
         },
         ItemRarity::Magic => CraftingMaterials {
             reusable_parts: 1,
             arcane_dust: 1,
             veiled_crystal: 0,
             forgotten_soul: 0,
+            deaths_breath: 0,
         },
         ItemRarity::Rare => CraftingMaterials {
             reusable_parts: 1,
             arcane_dust: 1,
             veiled_crystal: 1,
             forgotten_soul: 0,
+            deaths_breath: 0,
         },
         ItemRarity::Set | ItemRarity::Legendary => CraftingMaterials {
             reusable_parts: 0,
             arcane_dust: 0,
             veiled_crystal: 1,
             forgotten_soul: 1,
+            deaths_breath: 0,
         },
     }
 }
@@ -624,6 +946,22 @@ pub struct DerivedStats {
     pub move_speed_mult: f32,
     pub all_resist: f32,
     pub weapon_app_sno: i32,
+    /// Utility stats (percent points / per-second amounts) summed from affixes.
+    pub gold_find: f32,
+    pub magic_find: f32,
+    pub exp_bonus: f32,
+    pub life_regen: f32,
+    pub life_steal: f32,
+    pub thorns: f32,
+    pub block_chance: f32,
+    pub damage_reduction: f32,
+    pub cooldown_reduction: f32,
+    pub pickup_radius: f32,
+    pub resource_bonus: f32,
+    /// Percent chance on hit to stun / slow the target.
+    pub hit_effect: f32,
+    /// Chance (0..1) per hit to unleash a legendary power burst.
+    pub proc_chance: f32,
 }
 
 impl DerivedStats {
@@ -664,7 +1002,10 @@ impl DerivedStats {
             move_speed_mult: 1.0,
             all_resist: 0.0,
             weapon_app_sno: default_weapon_app_sno,
+            ..Self::default()
         };
+        let mut dmg_pct = 0.0f32;
+        let mut aps_pct = 0.0f32;
         let mut life_pct = 0.0f32;
         let mut ms_pct = 0.0f32;
         let mut bonus_dmg = 0.0f32;
@@ -698,6 +1039,43 @@ impl DerivedStats {
                     AffixKind::MoveSpeedPct => ms_pct += af.value,
                     AffixKind::MaxLifePct => life_pct += af.value,
                     AffixKind::AllResist => s.all_resist += af.value,
+                    AffixKind::AllStats => {
+                        s.strength += af.value;
+                        s.dexterity += af.value;
+                        s.intelligence += af.value;
+                        s.vitality += af.value;
+                    }
+                    AffixKind::MinDamage => s.damage_min += af.value,
+                    AffixKind::MaxDamage => s.damage_max += af.value,
+                    AffixKind::ElementalDamage => bonus_dmg += af.value,
+                    AffixKind::DamagePct
+                    | AffixKind::SkillDamagePct
+                    | AffixKind::ElementalDamagePct
+                    | AffixKind::AreaDamagePct => dmg_pct += af.value,
+                    AffixKind::AttackSpeedPct => aps_pct += af.value,
+                    AffixKind::LifeRegen => s.life_regen += af.value,
+                    AffixKind::LifeStealPct => s.life_steal += af.value,
+                    AffixKind::LifeOnKill => s.life_on_hit += af.value * 0.3,
+                    AffixKind::Thorns => s.thorns += af.value,
+                    AffixKind::SingleResist => s.all_resist += af.value * 0.25,
+                    AffixKind::BlockChancePct => s.block_chance += af.value,
+                    AffixKind::DamageReductionPct | AffixKind::CcReductionPct => {
+                        s.damage_reduction += af.value
+                    }
+                    AffixKind::GoldFindPct => s.gold_find += af.value,
+                    AffixKind::MagicFindPct => s.magic_find += af.value,
+                    AffixKind::ExperiencePct => s.exp_bonus += af.value,
+                    AffixKind::HealthGlobeBonus => s.life_regen += af.value * 0.05,
+                    AffixKind::PickupRadius => s.pickup_radius += af.value,
+                    AffixKind::Sockets => {}
+                    AffixKind::CooldownReductionPct => s.cooldown_reduction += af.value,
+                    AffixKind::ResourceMax
+                    | AffixKind::ResourceRegen
+                    | AffixKind::ResourceOnHit
+                    | AffixKind::ResourceCostReductionPct => s.resource_bonus += af.value,
+                    AffixKind::HitEffectPct => s.hit_effect += af.value,
+                    AffixKind::LevelReqReduce | AffixKind::Indestructible => {}
+                    AffixKind::ProcPower => s.proc_chance += 0.05,
                 }
             }
         }
@@ -709,8 +1087,10 @@ impl DerivedStats {
             _ => (s.intelligence - base[2]).max(0.0),
         };
         let primary_mult = 1.0 + primary_val * 0.015;
-        s.damage_min = (s.damage_min + bonus_dmg) * primary_mult;
-        s.damage_max = (s.damage_max + bonus_dmg) * primary_mult;
+        let pct_mult = 1.0 + dmg_pct.clamp(0.0, 300.0) * 0.01;
+        s.damage_min = (s.damage_min + bonus_dmg) * primary_mult * pct_mult;
+        s.damage_max = (s.damage_max + bonus_dmg).max(s.damage_min) * primary_mult * pct_mult;
+        s.aps *= 1.0 + aps_pct.clamp(0.0, 60.0) * 0.01;
         s.max_hp = (s.max_hp + (s.vitality - base[3]).max(0.0) * 8.0) * (1.0 + life_pct * 0.01);
         s.crit_chance = s.crit_chance.clamp(0.05, 0.75);
         s.move_speed_mult = 1.0 + ms_pct.clamp(0.0, 40.0) * 0.01;
@@ -723,14 +1103,18 @@ impl DerivedStats {
     pub fn toughness(&self) -> f32 {
         let armor_dr = self.armor / (self.armor + 120.0);
         let res_dr = self.all_resist / (self.all_resist + 120.0);
-        let mitig = ((1.0 - armor_dr) * (1.0 - res_dr)).max(0.10);
+        let block = (self.block_chance * 0.01).clamp(0.0, 0.75) * 0.5;
+        let dr = (self.damage_reduction * 0.01).clamp(0.0, 0.5);
+        let mitig = ((1.0 - armor_dr) * (1.0 - res_dr) * (1.0 - block) * (1.0 - dr)).max(0.10);
         self.max_hp / mitig
     }
 
     /// Diablo III sheet Recovery (effective healing per second from Life on Hit + base regen).
     pub fn recovery(&self) -> f32 {
         let base_regen = self.max_hp * 0.015;
-        let loh_hps = self.life_on_hit * self.aps * 1.4;
+        let loh_hps = self.life_on_hit * self.aps * 1.4
+            + self.life_regen
+            + self.dps * (self.life_steal * 0.01).min(0.05);
         let armor_dr = self.armor / (self.armor + 120.0);
         (base_regen + loh_hps) / (1.0 - armor_dr).max(0.15)
     }
@@ -813,6 +1197,7 @@ pub fn roll_vendor_stock(
     rng: &mut u64,
     hero_level: u32,
     templates: &[ItemTemplate],
+    affixes: &[AffixDef],
 ) -> Vec<ItemInstance> {
     let slots = [
         EquipSlot::Weapon,
@@ -834,7 +1219,15 @@ pub fn roll_vendor_stock(
             } else {
                 ItemRarity::Magic
             };
-            roll_item_for_slot(rng, 10_000 + i as u64, hero_level, slot, rarity, templates)
+            roll_item_for_slot(
+                rng,
+                10_000 + i as u64,
+                hero_level,
+                slot,
+                rarity,
+                templates,
+                affixes,
+            )
         })
         .collect()
 }
@@ -864,6 +1257,84 @@ pub fn roll_rarity(rng: &mut u64, is_elite: bool) -> ItemRarity {
     }
 }
 
+/// Affix kinds used when a pack ships no affix data (unit tests, old packs).
+const LEGACY_KINDS: [AffixKind; 12] = [
+    AffixKind::Strength,
+    AffixKind::Dexterity,
+    AffixKind::Intelligence,
+    AffixKind::Vitality,
+    AffixKind::BonusDamage,
+    AffixKind::BonusArmor,
+    AffixKind::CritChancePct,
+    AffixKind::CritDamagePct,
+    AffixKind::LifeOnHit,
+    AffixKind::MoveSpeedPct,
+    AffixKind::MaxLifePct,
+    AffixKind::AllResist,
+];
+
+/// Roll `count` data affixes that fit item level `ilvl` and the item's types, one per group.
+pub fn roll_data_affixes(
+    rng: &mut u64,
+    rarity: ItemRarity,
+    ilvl: u16,
+    type_hashes: &[i32],
+    pool: &[AffixDef],
+    count: usize,
+    out: &mut Vec<ItemAffix>,
+) {
+    let legendary = matches!(rarity, ItemRarity::Legendary | ItemRarity::Set);
+    let pool: Vec<AffixDef> = pool
+        .iter()
+        .filter(|a| legendary || !a.legendary_only)
+        .cloned()
+        .collect();
+    let pool = &pool[..];
+    let fits = |a: &AffixDef| {
+        a.ilvl_min <= ilvl
+            && ilvl <= a.ilvl_max.max(a.ilvl_min)
+            && (a.item_types.is_empty()
+                || type_hashes.is_empty()
+                || a.item_types.iter().any(|t| type_hashes.contains(t)))
+    };
+    let mut candidates: Vec<&AffixDef> = pool.iter().filter(|a| fits(a)).collect();
+    if candidates.is_empty() {
+        // Nothing at this exact level: the closest level band below.
+        let best = pool
+            .iter()
+            .filter(|a| a.ilvl_min <= ilvl)
+            .map(|a| a.ilvl_min)
+            .max();
+        candidates = pool
+            .iter()
+            .filter(|a| Some(a.ilvl_min) == best)
+            .filter(|a| {
+                a.item_types.is_empty()
+                    || type_hashes.is_empty()
+                    || a.item_types.iter().any(|t| type_hashes.contains(t))
+            })
+            .collect();
+    }
+    let mut groups: Vec<i32> = Vec::new();
+    for _ in 0..count {
+        let open: Vec<&&AffixDef> = candidates
+            .iter()
+            .filter(|a| !groups.contains(&a.group))
+            .collect();
+        if open.is_empty() {
+            break;
+        }
+        let a = open[(next_rand_u64(rng) as usize) % open.len()];
+        groups.push(a.group);
+        let v = a.min + (a.max - a.min) * next_rand_f32(rng);
+        let value = if a.kind.is_percent() { v } else { v.round() };
+        out.push(ItemAffix {
+            kind: a.kind,
+            value: value.max(if a.kind.is_percent() { 0.1 } else { 1.0 }),
+        });
+    }
+}
+
 pub fn roll_item_for_slot(
     rng: &mut u64,
     uid: u64,
@@ -871,20 +1342,52 @@ pub fn roll_item_for_slot(
     slot: EquipSlot,
     rarity: ItemRarity,
     templates: &[ItemTemplate],
+    affix_pool: &[AffixDef],
 ) -> ItemInstance {
-    let candidates: Vec<&ItemTemplate> = templates
+    let mut candidates: Vec<&ItemTemplate> = templates
         .iter()
         .filter(|t| t.slot == slot || (slot == EquipSlot::Ring2 && t.slot == EquipSlot::Ring1))
         .collect();
+    if candidates.iter().any(|t| t.usable) {
+        candidates.retain(|t| t.usable);
+    }
     let lv = hero_level.clamp(1, 70) as i32;
     let chosen = if !candidates.is_empty() {
         // Prefer templates near hero level, biased toward matching rarity hint for legendaries.
+        // Items of the hero's level band (never far above it); the rarity's own
+        // templates (legendary / set) first when any fit.
         let near: Vec<&ItemTemplate> = candidates
             .iter()
             .copied()
-            .filter(|t| (t.item_level as i32 - lv).abs() <= 14 || t.rarity_hint == rarity)
+            .filter(|t| t.item_level as i32 <= lv + 3 && t.item_level as i32 >= lv - 14)
             .collect();
-        let pool = if near.is_empty() { &candidates } else { &near };
+        let near = if near.is_empty() {
+            let lowest = candidates.iter().map(|t| t.item_level).min().unwrap_or(1);
+            candidates
+                .iter()
+                .copied()
+                .filter(|t| t.item_level == lowest)
+                .collect()
+        } else {
+            near
+        };
+        let own: Vec<&ItemTemplate> = near
+            .iter()
+            .copied()
+            .filter(|t| t.rarity_hint == rarity)
+            .collect();
+        let generic: Vec<&ItemTemplate> = near
+            .iter()
+            .copied()
+            .filter(|t| (t.rarity_hint as u8) < (ItemRarity::Set as u8))
+            .collect();
+        let pool = if matches!(rarity, ItemRarity::Legendary | ItemRarity::Set) && !own.is_empty() {
+            &own
+        } else if !generic.is_empty() {
+            &generic
+        } else {
+            &near
+        };
         let idx = (next_rand_u64(rng) as usize) % pool.len();
         Some(pool[idx])
     } else {
@@ -944,16 +1447,28 @@ pub fn roll_item_for_slot(
 
     let n_affixes = rarity.affix_count();
     let mut affixes = Vec::with_capacity(n_affixes);
-    let mut used_mask = 0u16;
-    for _ in 0..n_affixes {
-        let mut kind = AffixKind::ALL[(next_rand_u64(rng) as usize) % AffixKind::ALL.len()];
+    let type_hashes: &[i32] = chosen.map_or(&[], |t| t.type_hashes.as_slice());
+    if !affix_pool.is_empty() {
+        roll_data_affixes(
+            rng,
+            rarity,
+            lv as u16,
+            type_hashes,
+            affix_pool,
+            n_affixes,
+            &mut affixes,
+        );
+    }
+    let mut used_mask = 0u64;
+    for _ in 0..n_affixes.saturating_sub(affixes.len()) * usize::from(affix_pool.is_empty()) {
+        let mut kind = LEGACY_KINDS[(next_rand_u64(rng) as usize) % LEGACY_KINDS.len()];
         for _ in 0..12 {
-            if (used_mask & (1u16 << (kind as u8))) == 0 {
+            if (used_mask & (1u64 << (kind as u8))) == 0 {
                 break;
             }
-            kind = AffixKind::ALL[((kind as usize) + 1) % AffixKind::ALL.len()];
+            kind = LEGACY_KINDS[((kind as usize) + 1) % LEGACY_KINDS.len()];
         }
-        used_mask |= 1u16 << (kind as u8);
+        used_mask |= 1u64 << (kind as u8);
         let scale = (1.0 + (lv - 1) as f32 * 0.25) * rarity.stat_mult();
         let val = match kind {
             AffixKind::Strength
@@ -972,6 +1487,7 @@ pub fn roll_item_for_slot(
             AffixKind::MoveSpeedPct => (4.0 + next_rand_f32(rng) * 6.0).round().min(12.0),
             AffixKind::MaxLifePct => (4.0 + next_rand_f32(rng) * 6.0).round().min(15.0),
             AffixKind::AllResist => (3.0 * scale * (0.7 + next_rand_f32(rng) * 0.5)).round(),
+            _ => 1.0,
         }
         .max(1.0);
         affixes.push(ItemAffix { kind, value: val });
@@ -999,6 +1515,7 @@ pub fn roll_item_for_slot(
             })
             .collect(),
         sell_value: sell_value.max(8),
+        gems: Vec::new(),
     }
 }
 
@@ -1020,6 +1537,7 @@ pub fn roll_random_drop_slot(rng: &mut u64) -> EquipSlot {
         EquipSlot::Bracers,
         EquipSlot::Belt,
         EquipSlot::Boots,
+        EquipSlot::Legs,
         EquipSlot::Ring1,
         EquipSlot::Amulet,
     ];
@@ -1047,6 +1565,8 @@ mod tests {
             dmg_max: 16.0,
             aps: 1.4,
             armor: 0.0,
+            type_hashes: Vec::new(),
+            usable: true,
         }];
         let before = DerivedStats::compute(1, &inv, 12704);
         let item = roll_item_for_slot(
@@ -1056,6 +1576,7 @@ mod tests {
             EquipSlot::Weapon,
             ItemRarity::Rare,
             &templates,
+            &[],
         );
         assert!(inv.add_to_bag(item));
         assert!(inv.equip_from_bag(0).is_some());
@@ -1071,6 +1592,7 @@ mod tests {
             EquipSlot::Boots,
             ItemRarity::Magic,
             &templates,
+            &[],
         );
         inv.add_to_bag(trash);
         let (n, gain) = inv.salvage_all_common_magic();
@@ -1078,9 +1600,42 @@ mod tests {
         assert_eq!(gain.arcane_dust, 1);
 
         inv.gold = 300;
-        let recipes = default_craft_recipes();
-        let crafted = inv.craft(&recipes[1], 2, &templates, &mut rng).unwrap();
+        inv.materials.reusable_parts += 2;
+        inv.materials.arcane_dust += 2;
+        let affixes = vec![AffixDef {
+            id: "Str 1".into(),
+            kind: AffixKind::Strength,
+            min: 5.0,
+            max: 7.0,
+            ilvl_min: 1,
+            ilvl_max: 10,
+            group: 1,
+            item_types: Vec::new(),
+            legendary_only: false,
+        }];
+        let recipe = CraftRecipe {
+            id: "T01_Weapon_Sword_1H".into(),
+            name: "短剑".into(),
+            slot: EquipSlot::Weapon,
+            rarity: ItemRarity::Rare,
+            gold_cost: 180,
+            parts_cost: 2,
+            dust_cost: 2,
+            crystal_cost: 0,
+            soul_cost: 0,
+            breath_cost: 0,
+            gem_cost: Vec::new(),
+            artisan: 0,
+            level: 1,
+            result: "Sword_1H_001".into(),
+            fixed_affixes: vec!["Str 1".into()],
+        };
+        let crafted = inv
+            .craft(&recipe, 2, &templates, &affixes, &mut rng)
+            .unwrap();
         assert_eq!(crafted.rarity, ItemRarity::Rare);
+        assert_eq!(crafted.template_id, "Sword_1H_001");
+        assert_eq!(crafted.affixes[0].kind, AffixKind::Strength);
     }
 
     #[test]
@@ -1101,6 +1656,7 @@ mod tests {
             armor: 0.0,
             affixes: Vec::new(),
             sell_value: 10,
+            gems: Vec::new(),
         };
         let strong = ItemInstance {
             uid: 2,
@@ -1130,6 +1686,7 @@ mod tests {
                 },
             ],
             sell_value: 200,
+            gems: Vec::new(),
         };
         inv.equipped[EquipSlot::Weapon as usize] = Some(weak.clone());
         let up = compare_item_deltas(

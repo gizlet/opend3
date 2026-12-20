@@ -14,6 +14,7 @@ pub mod actors;
 pub mod content;
 pub mod coverage;
 pub mod graph;
+pub mod items;
 pub mod powers;
 pub mod quests;
 pub mod resolve;

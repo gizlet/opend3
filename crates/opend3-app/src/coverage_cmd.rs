@@ -96,10 +96,38 @@ pub(crate) fn run_coverage(arc: &CascArchive, opts: &Opts) -> Result<(), String>
             }
         }
     }
+    let eco = opend3_pack::model::items::build_economy(arc);
     if opts.json {
         println!("{}", render_json(&rows));
     } else {
         print!("{}", render_text(&rows, opts.verbose));
+        println!(
+            "economy (all acts): {} items, {} affixes, {} recipes",
+            eco.items.len(),
+            eco.affixes.len(),
+            eco.recipes.len()
+        );
+        for c in &eco.coverage {
+            if c.name
+                .starts_with(opend3_pack::model::items::EXCLUDED_PREFIX)
+            {
+                println!(
+                    "  {:<20} {:>5}       (outside the story campaign)",
+                    c.name, c.total
+                );
+            } else {
+                println!(
+                    "  {:<20} {:>5}/{:<5} {:5.1}%",
+                    c.name,
+                    c.supported,
+                    c.total,
+                    c.percent()
+                );
+            }
+            if opts.verbose && !c.gaps.is_empty() {
+                println!("      gaps: {}", c.gaps.join(", "));
+            }
+        }
     }
     Ok(())
 }

@@ -286,7 +286,11 @@ pub fn refresh_story<P: AsRef<Path>>(
     let graph = model.area_graph(&opts.acts);
     let content =
         crate::model::content::build_content(&arc, &model, &graph, opts.monsters_per_area);
-    let story = crate::model::story::build_story(&arc, &model, &graph, &content, &opts.acts);
+    let mut story = crate::model::story::build_story(&arc, &model, &graph, &content, &opts.acts);
+    crate::model::items::merge_services(
+        &mut story.npcs,
+        crate::model::items::town_services(&arc, &model, &graph),
+    );
     let mut apps = BTreeMap::new();
     let mut clips = BTreeSet::new();
     let mut aset_cache = HashMap::new();
@@ -299,6 +303,25 @@ pub fn refresh_story<P: AsRef<Path>>(
         &mut aset_cache,
     );
     let mut catalog = pack.catalog;
+    // Economy: keep the weapon models already packed.
+    let economy = crate::model::items::build_economy(&arc);
+    let mut weapon_apps: BTreeSet<i32> = catalog
+        .items()
+        .iter()
+        .map(|i| i.app_sno)
+        .filter(|&a| a > 0)
+        .collect();
+    let (mut items, affixes, recipes, gems, gem_recipes) =
+        crate::catalog::economy_to_packed(&arc, &economy, &mut weapon_apps, &mut apps);
+    for it in &mut items {
+        if it.app_sno > 0 && !pack.world.has_appearance(it.app_sno) {
+            it.app_sno = -1;
+        }
+    }
+    catalog.set_items(&items);
+    catalog.set_affixes(&affixes);
+    catalog.set_recipes(&recipes);
+    catalog.set_gems(&gems, &gem_recipes);
     catalog.set_town_npcs(&npcs);
     catalog.set_gizmos(&gizmos);
     catalog.set_story(&story.story);
@@ -307,7 +330,7 @@ pub fn refresh_story<P: AsRef<Path>>(
         .map_err(|e| format!("failed to write {PACK_CATALOG_FILE}: {e}"))?;
     let st = &story.stats;
     Ok(format!(
-        "story: {} quests, {} steps, {}/{} objectives bound ({} scripted), {} conversations, {} NPCs, {} gizmos",
+        "story: {} quests, {} steps, {}/{} objectives bound ({} scripted), {} conversations, {} NPCs, {} gizmos; economy: {} items, {} affixes, {} recipes, {} gems",
         st.quests,
         st.steps,
         st.concrete,
@@ -315,7 +338,11 @@ pub fn refresh_story<P: AsRef<Path>>(
         st.scripted,
         st.conversations,
         npcs.len(),
-        gizmos.len()
+        gizmos.len(),
+        items.len(),
+        affixes.len(),
+        recipes.len(),
+        gems.len()
     ))
 }
 
@@ -577,7 +604,12 @@ pub fn build_pack<P: AsRef<Path>>(
     cat_summary.catalog.set_monster_meta(&monster_meta);
 
     let t_story = Instant::now();
-    let story = crate::model::story::build_story(&arc, &model, &built.graph, &content, &opts.acts);
+    let mut story =
+        crate::model::story::build_story(&arc, &model, &built.graph, &content, &opts.acts);
+    crate::model::items::merge_services(
+        &mut story.npcs,
+        crate::model::items::town_services(&arc, &model, &built.graph),
+    );
     let (story_npcs, story_gizmos) = crate::catalog::story_actors_to_packed(
         &arc,
         &story,
