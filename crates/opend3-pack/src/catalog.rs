@@ -30,7 +30,7 @@ use crate::{ANIM_IDLE, ANIM_SLOT_COUNT};
 const OD3CAT_MAGIC: [u8; 8] = *b"OD3CAT1\0";
 const OD3CAT_VERSION: u32 = 1;
 const MONSTERS_STRINGLIST_SNO: i32 = 52021;
-const POWERS_STRINGLIST_SNO: i32 = 52026;
+pub(crate) const POWERS_STRINGLIST_SNO: i32 = 52026;
 const MONSTER_AFFIX_STRINGLIST_SNO: i32 = 52018;
 const LORE_STRINGLIST_SNO: i32 = 52015;
 const MAX_PACKED_WEAPON_APPS: usize = 12;
@@ -2760,6 +2760,7 @@ pub fn collect_game_catalog(
     catalog.set_skillkits(&skillkits);
     catalog.set_powers(&powers);
     catalog.set_skill_catalog(&skill_catalog);
+    catalog.set_cast_inputs(&economy.cast_inputs);
     catalog.set_monster_affixes(&monster_affixes);
     catalog.set_lore(&lore);
     catalog.set_bosses(&bosses);

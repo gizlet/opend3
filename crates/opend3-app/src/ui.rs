@@ -1427,12 +1427,16 @@ pub fn draw_modal_panel(
                 world
                     .hero
                     .skill_damage_mult(sk, active_rune, sk.effect.base_dmg_mult());
+            let delta = sk.cast_delta(active_rune);
+            let cast = sk.cast(active_rune);
             let cost_str = if sk.resource_per_sec > 0.0 {
                 format!("耗{:.0}/s", sk.resource_per_sec)
-            } else if sk.resource_delta < 0.0 {
-                format!("耗{:.0}", -sk.resource_delta)
-            } else if sk.resource_delta > 0.0 {
-                format!("+{:.0}", sk.resource_delta)
+            } else if delta < 0.0 {
+                format!("耗{:.0}", -delta)
+            } else if cast.first_hit.is_some() {
+                format!("命中+{delta:.0}")
+            } else if delta > 0.0 {
+                format!("+{delta:.0}")
             } else {
                 "无消耗".to_string()
             };
@@ -1444,7 +1448,7 @@ pub fn draw_modal_panel(
                     "倍率:{:.0}% {} CD:{:.1}s",
                     live_mult * 100.0,
                     cost_str,
-                    sk.cooldown
+                    cast.cooldown.unwrap_or(sk.cooldown)
                 ),
                 [242, 206, 98, 255],
             );

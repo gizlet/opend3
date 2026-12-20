@@ -1,8 +1,8 @@
 //! Safe, zero-dependency recursive-descent evaluator for SNO `Power` formula strings
 //! (e.g. `SF_4 + 0.5`, `max(1.0, SF_0 * 1.25)`, `Rune == 2 ? SF_1 : SF_0`).
 //!
-//! Never panics on malformed input, bounds recursion depth, and treats division by zero
-//! or non-finite intermediate values as `0.0`.
+//! Both entry points bound expression nesting. `eval_formula` tolerates missing inputs
+//! and some invalid math, while `eval_static_formula` rejects either.
 
 const MAX_DEPTH: usize = 48;
 
@@ -50,6 +50,34 @@ impl FormulaEnv {
 /// Evaluate a formula string against `env`, returning `None` if empty, syntactically invalid,
 /// or producing a non-finite result.
 pub fn eval_formula(src: &str, env: &FormulaEnv) -> Option<f32> {
+    evaluate(src, false, &|ident| Some(env.resolve(ident)))
+}
+
+/// Evaluate using only `Rune_A` through `Rune_E` (0 = none, 1..=5 = A..=E)
+/// and decimal `SF_<index>` references. All branches must resolve to finite values,
+/// including unselected branches. Rejects divisors below 1e-7 in magnitude, more
+/// than eight arguments and `pow` exponents outside -16..=16. The caller bounds
+/// recursion across SF references.
+pub fn eval_static_formula(
+    src: &str,
+    rune: u8,
+    lookup: impl Fn(u32) -> Option<f32>,
+) -> Option<f32> {
+    if rune > 5 {
+        return None;
+    }
+    evaluate(src, true, &|ident| {
+        if let Some(index) = ident.strip_prefix("SF_") {
+            return lookup(index.parse().ok()?);
+        }
+        match ident.strip_prefix("Rune_")?.as_bytes() {
+            [letter @ b'A'..=b'E'] => Some(if rune == *letter - b'A' + 1 { 1.0 } else { 0.0 }),
+            _ => None,
+        }
+    })
+}
+
+fn evaluate(src: &str, strict: bool, resolve: &dyn Fn(&str) -> Option<f32>) -> Option<f32> {
     let trimmed = src.trim();
     if trimmed.is_empty() {
         return None;
@@ -59,7 +87,8 @@ pub fn eval_formula(src: &str, env: &FormulaEnv) -> Option<f32> {
         src: trimmed,
         pos: 0,
         depth: 0,
-        env,
+        strict,
+        resolve,
     };
     let val = p.parse_ternary()?;
     p.skip_ws();
@@ -98,10 +127,16 @@ struct Parser<'a> {
     src: &'a str,
     pos: usize,
     depth: usize,
-    env: &'a FormulaEnv,
+    strict: bool,
+    resolve: &'a dyn Fn(&str) -> Option<f32>,
 }
 
 impl<'a> Parser<'a> {
+    // A comparison, conditional or min/max could otherwise mask a non-finite value.
+    fn checked(&self, value: f32) -> Option<f32> {
+        (!self.strict || value.is_finite()).then_some(value)
+    }
+
     fn skip_ws(&mut self) {
         while let Some(&b) = self.bytes.get(self.pos) {
             if b.is_ascii_whitespace() {
@@ -212,8 +247,8 @@ impl<'a> Parser<'a> {
             };
             let rhs = self.parse_add()?;
             let ok = match op {
-                0 => (lhs - rhs).abs() <= 1e-5,
-                1 => (lhs - rhs).abs() > 1e-5,
+                0 => self.checked(lhs - rhs)?.abs() <= 1e-5,
+                1 => self.checked(lhs - rhs)?.abs() > 1e-5,
                 2 => lhs <= rhs,
                 3 => lhs >= rhs,
                 4 => lhs < rhs,
@@ -234,6 +269,7 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             }
+            self.checked(lhs)?;
         }
         Some(lhs)
     }
@@ -241,17 +277,19 @@ impl<'a> Parser<'a> {
     fn parse_mul(&mut self) -> Option<f32> {
         let mut lhs = self.parse_unary()?;
         loop {
-            if self.eat(b'*') {
-                lhs *= self.parse_unary()?;
-            } else if self.eat(b'/') {
-                let rhs = self.parse_unary()?;
-                lhs = if rhs.abs() < 1e-7 { 0.0 } else { lhs / rhs };
-            } else if self.eat(b'%') {
-                let rhs = self.parse_unary()?;
-                lhs = if rhs.abs() < 1e-7 { 0.0 } else { lhs % rhs };
-            } else {
+            self.skip_ws();
+            let Some(op @ (b'*' | b'/' | b'%')) = self.peek() else {
                 break;
-            }
+            };
+            self.pos += 1;
+            let rhs = self.parse_unary()?;
+            lhs = match op {
+                b'*' => lhs * rhs,
+                _ if rhs.abs() < 1e-7 => (!self.strict).then_some(0.0)?,
+                b'/' => lhs / rhs,
+                _ => lhs % rhs,
+            };
+            self.checked(lhs)?;
         }
         Some(lhs)
     }
@@ -315,7 +353,7 @@ impl<'a> Parser<'a> {
                 }
             }
             let val: f32 = self.src[start..self.pos].parse().ok()?;
-            return Some(val);
+            return self.checked(val);
         }
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = self.pos;
@@ -329,6 +367,8 @@ impl<'a> Parser<'a> {
             self.skip_ws();
             if self.peek() == Some(b'(') {
                 self.pos += 1;
+                // The legacy parser allows a ninth argument after eight commas.
+                let max_args = if self.strict { 8 } else { 9 };
                 let mut args = Vec::new();
                 self.skip_ws();
                 if self.peek() != Some(b')') {
@@ -337,7 +377,7 @@ impl<'a> Parser<'a> {
                         if !self.eat(b',') {
                             break;
                         }
-                        if args.len() > 8 {
+                        if args.len() >= max_args {
                             return None;
                         }
                     }
@@ -345,15 +385,15 @@ impl<'a> Parser<'a> {
                 if !self.eat(b')') {
                     return None;
                 }
-                return eval_builtin(&ident.to_ascii_lowercase(), &args);
+                return eval_builtin(&ident.to_ascii_lowercase(), &args, self.strict);
             }
-            return Some(self.env.resolve(ident));
+            return self.checked((self.resolve)(ident)?);
         }
         None
     }
 }
 
-fn eval_builtin(name: &str, args: &[f32]) -> Option<f32> {
+fn eval_builtin(name: &str, args: &[f32], strict: bool) -> Option<f32> {
     let v = match (name, args) {
         ("min", [first, rest @ ..]) => rest.iter().copied().fold(*first, f32::min),
         ("max", [first, rest @ ..]) => rest.iter().copied().fold(*first, f32::max),
@@ -361,9 +401,9 @@ fn eval_builtin(name: &str, args: &[f32]) -> Option<f32> {
         ("ceil", [x]) => x.ceil(),
         ("round", [x]) => x.round(),
         ("abs", [x]) => x.abs(),
-        ("sqrt", [x]) => x.max(0.0).sqrt(),
-        ("clamp", [x, lo, hi]) => x.clamp(*lo, (*hi).max(*lo)),
-        ("pow", [a, b]) => a.powf(b.clamp(-16.0, 16.0)),
+        ("sqrt", [x]) if !strict || *x >= 0.0 => x.max(0.0).sqrt(),
+        ("clamp", [x, lo, hi]) if !strict || lo <= hi => x.clamp(*lo, (*hi).max(*lo)),
+        ("pow", [a, b]) if !strict || b.abs() <= 16.0 => a.powf(b.clamp(-16.0, 16.0)),
         ("if", [c, t, f]) => {
             if c.abs() > 1e-6 {
                 *t
@@ -376,7 +416,7 @@ fn eval_builtin(name: &str, args: &[f32]) -> Option<f32> {
     if v.is_finite() {
         Some(v)
     } else {
-        Some(0.0)
+        (!strict).then_some(0.0)
     }
 }
 
@@ -416,6 +456,114 @@ mod tests {
         let deep = "(".repeat(80) + "1" + &")".repeat(80);
         assert!(eval_formula(&deep, &env).is_none());
         assert_eq!(eval_formula("   ", &env), None);
+    }
+
+    #[test]
+    fn static_formula_resolves_runes_and_nested_references() {
+        let select = "Rune_A ? 1 : Rune_B ? 2 : Rune_C ? 3 : Rune_D ? 4 : Rune_E ? 5 : 0";
+        for rune in 0..=5 {
+            assert_eq!(
+                eval_static_formula(select, rune, |_| None),
+                Some(rune as f32)
+            );
+        }
+        assert_eq!(eval_static_formula("1", 6, |_| None), None);
+
+        fn lookup(index: u32) -> Option<f32> {
+            let src = match index {
+                0 => "SF_42 * 2 + SF_1",
+                1 => "Rune_E ? .5e1 : 2",
+                42 => "-1.25",
+                _ => return None,
+            };
+            eval_static_formula(src, 5, lookup)
+        }
+        assert_eq!(eval_static_formula("SF_0", 5, lookup), Some(2.5));
+        assert_eq!(eval_static_formula("SF_2 + 1", 5, lookup), None);
+        assert_eq!(eval_static_formula("SF_0", 0, |_| Some(0.0)), Some(0.0));
+    }
+
+    #[test]
+    fn static_formula_validates_builtins_and_arithmetic() {
+        let src = "IF(Rune_B && !Rune_A, min(8, pow(2, 3)), sqrt(9)) + 7 % 4";
+        assert_eq!(eval_static_formula(src, 2, |_| None), Some(11.0));
+        assert_eq!(eval_static_formula(src, 0, |_| None), Some(6.0));
+        let src = "clamp(round(-1.75) + abs(-9) / 2, floor(2.1), ceil(2.1))";
+        assert_eq!(eval_static_formula(src, 0, |_| None), Some(2.5));
+        for src in [
+            "sqrt(-1)",
+            "clamp(1, 3, 2)",
+            "pow(2, 17)",
+            "pow(-1, .5)",
+            "pow(1e30, 2)",
+            "1 / 0 + 1",
+            "3 % 0",
+            "1 / 1e-8",
+            "if(1, 3, 1 / 0)",
+            "1 ? 2 : SF_0",
+            "min(1, 1e99)",
+            "max(1, -1e30 * 1e30)",
+            "3e38 + 3e38 > 0",
+            "3e38 == -3e38",
+        ] {
+            assert_eq!(eval_static_formula(src, 0, |_| None), None, "{src}");
+        }
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                eval_static_formula("max(1, SF_1)", 0, |_| Some(value)),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn static_formula_rejects_unknown_or_malformed_input() {
+        for src in [
+            "",
+            "1.2.3",
+            "1e+",
+            "1 2",
+            "(1 + 2",
+            "1 ? 2",
+            "1 ^ 2",
+            "2 ** 3",
+            "π",
+            "SF_",
+            "SF_1x",
+            "SF_1.0",
+            "SF_4294967296",
+            "Rune",
+            "Rune_F",
+            "Rune_AA",
+            "Level * 0",
+            "1 ? 2 : unknown",
+            "0 && missing",
+            "random(1, 2)",
+            "sqrt(1,2)",
+            "min()",
+        ] {
+            assert_eq!(eval_static_formula(src, 0, |_| Some(1.0)), None, "{src}");
+        }
+        let deep = "-".repeat(MAX_DEPTH) + "1";
+        assert_eq!(eval_static_formula(&deep, 0, |_| None), None);
+    }
+
+    #[test]
+    fn legacy_fallbacks_do_not_apply_to_static_formulas() {
+        let env = FormulaEnv::default();
+        let nine_args = "max(1,2,3,4,5,6,7,8,9)";
+        assert_eq!(eval_formula(nine_args, &env), Some(9.0));
+        assert_eq!(eval_static_formula(nine_args, 0, |_| None), None);
+        for src in [
+            "unknown + 3",
+            "SF_99 + 3",
+            "1 / 0 + 3",
+            "sqrt(-1) + 3",
+            "pow(-1, .5) + 3",
+        ] {
+            assert_eq!(eval_formula(src, &env), Some(3.0), "{src}");
+            assert_eq!(eval_static_formula(src, 0, |_| None), None, "{src}");
+        }
     }
 
     #[test]

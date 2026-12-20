@@ -70,6 +70,14 @@ For both speakers, the dialogue box selects a localized subtitle for the current
 
 Use `--story-only` with the original source, locale, act selection and output to update the story, area pools, monster roles and economy in the catalog. It cannot supply missing models, change the world graph or add voices. If the inputs are incompatible, rebuild without that flag. `--split-gzla` creates optional staging directories with `asset.json` and `CHECKSUMS` under each output's `gzla` directory. Repeat the flag when refreshing staged content. These directories are for local verification and are separate from the launcher's local data slot.
 
+### Active skill costs and cooldowns
+
+The packer reads each active `SkillKit` reference and evaluates the matching `Power` tag by its numeric ID. `CAST` stores separate values for the base ability and runes A through E. A field is emitted only when all six cases resolve. Numeric expressions can refer to numbered script formulas and rune flags. Unresolved state, unsupported math, cycles, missing references and contradictory tags leave the field absent. The previous offline settings remain available to older packs and to skills with missing inputs.
+
+`active_cast_inputs` counts distinct active power references with at least one compiled field. The overlapping `active_cost_inputs`, `active_first_hit_inputs` and `active_cooldown_inputs` counters use the same denominator. A zero cost can clear an earlier inferred charge. A zero in every cooldown variant leaves the previous action cadence intact. Channeled costs and ambiguous secondary resource pools remain outside these counts. The sections do not establish complete damage, animation, passive or rune behavior.
+
+In current packs the hero uses the primary resource maximum from the hero table. Both primary and instant casts check funds, apply flat skill discounts and percentage reductions and start their cooldown once. A primary swing remembers the skill and rune it paid for. Named first-hit gains require an actual contact, including a deferred dash impact. Instant actions retain a 0.28 s minimum interval. The skill panel reports base values for the selected rune before equipment bonuses. The packer uses the same resolved values to reject flat cost reductions that would never apply. `--test-skills-all` reports how many active skills installed each input.
+
 ## Run on a handheld
 
 ```sh

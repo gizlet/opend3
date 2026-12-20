@@ -1,7 +1,7 @@
 //! Build the supported subset of the client economy. Coverage records missing
 //! references, unrepresentable effects and campaign exclusions separately.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use opend3_formats::casc::CascArchive;
 use opend3_formats::gamebalance::{
@@ -113,6 +113,8 @@ pub struct GemRecipeData {
 pub struct Economy {
     pub items: Vec<ItemData>,
     pub sets: SetCatalog,
+    /// Identical cast inputs are used for modifier eligibility and gameplay.
+    pub cast_inputs: super::casts::CastTable,
     pub affixes: Vec<AffixData>,
     pub recipes: Vec<RecipeData>,
     pub gems: Vec<GemData>,
@@ -323,9 +325,14 @@ fn supports_modifier(m: &AffixModifier, skills: &HashMap<i32, SkillSpec>) -> boo
         AffixKind::PowerDamagePct | AffixKind::PowerCritPct => {
             !matches!(s.effect, SkillEffect::Buff { .. })
         }
-        AffixKind::PowerResourceReduction => s.resource_delta < 0. || s.resource_per_sec > 0.,
+        AffixKind::PowerResourceReduction => {
+            s.resource_per_sec > 0. || (0..=5).any(|r| s.cast_delta(r) < 0.)
+        }
         AffixKind::PowerCooldownReduction => {
-            s.cooldown > 0.28 && !matches!(s.effect, SkillEffect::ChannelAoe { .. })
+            !matches!(s.effect, SkillEffect::ChannelAoe { .. })
+                && s.casts
+                    .iter()
+                    .any(|c| c.cooldown.unwrap_or(s.cooldown) > 0.28)
         }
         AffixKind::PowerDurationIncrease => matches!(
             s.effect,
@@ -455,6 +462,13 @@ pub fn build_economy_with_recipe_rules(
     let mut item_rows: Vec<(ItemRow, u8)> = Vec::new();
     let mut affix_rows: Vec<AffixRow> = Vec::new();
     let mut active_skills = HashMap::new();
+    let mut active_refs = BTreeSet::new();
+    let power_strings = arc
+        .read_sno(crate::catalog::POWERS_STRINGLIST_SNO)
+        .ok()
+        .and_then(|raw| StringList::parse(&raw).ok())
+        .map(|sl| sl.to_map())
+        .unwrap_or_default();
     let mut recipe_rows: Vec<(RecipeRow, u8)> = Vec::new();
     let mut socket_rows: Vec<SocketedEffectRow> = Vec::new();
     let mut excluded = Category::new("excluded_recipes");
@@ -503,6 +517,12 @@ pub fn build_economy_with_recipe_rules(
                     };
                     let starters = cls.build_skills(&HashMap::new());
                     for a in kit.actives {
+                        if !active_refs.insert(a.power_sno) {
+                            // Conflicting class or category references cannot be
+                            // represented by a single row keyed by Power SNO.
+                            active_skills.remove(&a.power_sno);
+                            continue;
+                        }
                         let Some(e) = arc
                             .toc_entry(a.power_sno)
                             .filter(|e| e.group == SnoGroup::Power as i32)
@@ -520,7 +540,7 @@ pub fn build_economy_with_recipe_rules(
                         } else {
                             &power.name
                         };
-                        let spec = synthesize_skill_spec(
+                        let mut spec = synthesize_skill_spec(
                             cls,
                             &starters,
                             a.power_sno,
@@ -531,6 +551,13 @@ pub fn build_economy_with_recipe_rules(
                             Default::default(),
                             String::new(),
                             Default::default(),
+                        );
+                        let key = format!("{}_desc", e.name.to_ascii_lowercase());
+                        spec.casts = super::casts::compile(
+                            &power,
+                            cls,
+                            &spec,
+                            power_strings.get(&key).map_or("", String::as_str),
                         );
                         active_skills.insert(a.power_sno, spec);
                     }
@@ -1043,9 +1070,16 @@ pub fn build_economy_with_recipe_rules(
             random_affixes,
         });
     }
+    let [casts, costs, gains, cooldowns] = super::casts::coverage(&active_refs, &active_skills);
+    let cast_inputs = active_skills
+        .iter()
+        .filter(|(_, s)| s.casts[0] != Default::default())
+        .map(|(&id, s)| (id, s.casts))
+        .collect();
     Economy {
         items,
         sets,
+        cast_inputs,
         affixes,
         recipes,
         gems,
@@ -1069,6 +1103,10 @@ pub fn build_economy_with_recipe_rules(
             roll_cov,
             gate_cov,
             tables,
+            casts,
+            costs,
+            gains,
+            cooldowns,
             excluded_sets,
             excluded_items,
             excluded_affixes,

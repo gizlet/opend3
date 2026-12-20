@@ -226,6 +226,8 @@ pub struct HeroSim {
     pub shield_hp: f32,
     pub fury: f32,
     pub max_fury: f32,
+    /// Base primary resource capacity in HeroClass::ALL order, before gear.
+    resource_limits: [f32; 7],
     pub level: u32,
     pub xp: u32,
     pub xp_next: u32,
@@ -235,6 +237,8 @@ pub struct HeroSim {
     pub cleave_alt: bool,
     pub attack_hit_done: bool,
     pub pending_skill_slot: u8,
+    /// Bind the delayed hit to the skill and rune paid for at the start of the swing.
+    pending_primary: Option<(SkillSpec, u8)>,
     pub ww_tick: f32,
     pub dash_timer: f32,
     pub dash_cd: f32,
@@ -244,6 +248,8 @@ pub struct HeroSim {
     pub dash_crit_bonus: f32,
     pub dash_knockback: f32,
     pub dash_hit_ids: Vec<u32>,
+    /// First-hit gain belongs to the active dash, independent of later skill changes.
+    dash_first_hit: Option<f32>,
     /// Nintendo Switch right-stick dodge roll state (evasive roll with i-frames).
     pub dodge_timer: f32,
     pub dodge_cd: f32,
@@ -295,6 +301,7 @@ impl HeroSim {
             shield_hp: 0.0,
             fury: class.resource_start(),
             max_fury: class.resource_max(),
+            resource_limits: HeroClass::ALL.map(HeroClass::resource_max),
             level: 1,
             xp: 0,
             xp_next: 140,
@@ -304,6 +311,7 @@ impl HeroSim {
             cleave_alt: false,
             attack_hit_done: false,
             pending_skill_slot: 0,
+            pending_primary: None,
             ww_tick: 0.0,
             dash_timer: 0.0,
             dash_cd: 0.0,
@@ -313,6 +321,7 @@ impl HeroSim {
             dash_crit_bonus: 0.,
             dash_knockback: 5.5,
             dash_hit_ids: Vec::new(),
+            dash_first_hit: None,
             dodge_timer: 0.0,
             dodge_cd: 0.0,
             dodge_dir: [1.0, 0.0],
@@ -345,6 +354,7 @@ impl HeroSim {
         exp_table: &[u32],
     ) {
         self.class = class;
+        self.pending_primary = None;
         self.skills = class.build_six_skills(power_names);
         self.skill_runes = [0; ACTIVE_SKILL_SLOTS];
         self.skill_pool = self.skills.to_vec();
@@ -353,17 +363,50 @@ impl HeroSim {
         self.skill_cds = [0.0; ACTIVE_SKILL_SLOTS];
         self.skill_cd_max = [1.0; ACTIVE_SKILL_SLOTS];
         self.dash_cd = 0.0;
-        self.dash_timer = 0.0;
+        self.end_dash();
         self.buff_timer = 0.0;
         self.buff_dmg_bonus = 0.0;
         self.buff_armor_bonus = 0.0;
         self.buff_speed_bonus = 0.0;
         self.shield_hp = 0.0;
-        self.max_fury = class.resource_max();
-        self.fury = class.resource_start();
         self.state = AnimState::Idle;
         self.state_time = 0.0;
         self.recompute_stats(exp_table);
+        self.fury = self.starting_resource();
+    }
+
+    /// Installing a new catalog can resize a full starting pool. Reinstalling
+    /// the same limits during an area change must preserve spent resource.
+    pub fn set_resource_limits(&mut self, limits: [f32; 7]) {
+        let was_full = self.fury >= self.resource_limits[self.class as usize];
+        self.resource_limits = HeroClass::ALL.map(|class| {
+            let value = limits[class as usize];
+            if value.is_finite() && value > 0. {
+                value
+            } else {
+                class.resource_max()
+            }
+        });
+        self.refresh_resource_limit();
+        if was_full && self.class.resource_start() == self.class.resource_max() {
+            self.fury = self.fury.max(self.starting_resource());
+        }
+    }
+
+    fn starting_resource(&self) -> f32 {
+        let start = self.class.resource_start();
+        if start == self.class.resource_max() {
+            self.resource_limits[self.class as usize]
+        } else {
+            start.min(self.max_fury)
+        }
+    }
+
+    fn refresh_resource_limit(&mut self) {
+        self.max_fury = self.resource_limits[self.class as usize]
+            + self.stats.resource_bonus.max(0.)
+            + self.stats.resource_for(self.class).max;
+        self.fury = self.fury.min(self.max_fury);
     }
 
     pub fn refresh_skill_names(&mut self, power_names: &HashMap<i32, String>) {
@@ -609,9 +652,7 @@ impl HeroSim {
         self.crit_damage = s.crit_damage;
         self.life_on_hit = s.life_on_hit;
         self.move_speed_mult = s.move_speed_mult;
-        self.max_fury =
-            self.class.resource_max() + s.resource_bonus.max(0.0) + s.resource_for(self.class).max;
-        self.fury = self.fury.min(self.max_fury);
+        self.refresh_resource_limit();
         self.xp_next = xp_for_level(self.level, exp_table);
     }
 
@@ -619,28 +660,80 @@ impl HeroSim {
         let Some(sk) = self.skills.get(slot) else {
             return false;
         };
-        if self.skill_cds[slot] > 0.0 {
-            return false;
-        }
-        match sk.effect {
-            SkillEffect::ChannelAoe { .. } => {
-                self.fury
-                    >= self
-                        .stats
-                        .resource_cost(self.discounted_base(sk, HERO_WW_MIN_FURY))
-                    || self.state == AnimState::Whirlwind
-            }
-            _ => {
-                if sk.resource_delta < 0.0 {
-                    self.fury
+        if matches!(sk.effect, SkillEffect::ChannelAoe { .. }) {
+            return slot == 1
+                && self.is_alive()
+                && self.skill_cds[slot] <= 0.
+                && (self.state == AnimState::Whirlwind
+                    || self.fury
                         >= self
                             .stats
-                            .resource_cost(self.discounted_base(sk, -sk.resource_delta))
-                } else {
-                    true
-                }
-            }
+                            .resource_cost(self.discounted_base(sk, HERO_WW_MIN_FURY)));
         }
+        self.ready_cast(slot).is_some()
+    }
+
+    /// Return the base cost after flat discounts and the final cooldown. Both
+    /// delayed and instant casts must pass these checks before changing state.
+    fn ready_cast(&self, slot: usize) -> Option<(f32, f32)> {
+        let spec = self.skills.get(slot)?;
+        if !self.is_alive()
+            || self.skill_cds[slot] > 0.
+            || matches!(spec.effect, SkillEffect::ChannelAoe { .. })
+        {
+            return None;
+        }
+        let rune = self.skill_runes[slot];
+        let cast = spec.cast(rune);
+        let delta = spec.cast_delta(rune);
+        let cooldown = cast.cooldown.unwrap_or(spec.cooldown);
+        if !delta.is_finite()
+            || !cooldown.is_finite()
+            || cooldown < 0.
+            || cast.cost.is_some_and(|n| n < 0.)
+            || cast.first_hit.is_some_and(|n| {
+                !n.is_finite()
+                    || n < 0.
+                    || !matches!(
+                        spec.effect,
+                        SkillEffect::MeleeCone { .. }
+                            | SkillEffect::CrowdControl { .. }
+                            | SkillEffect::Dash { .. }
+                    )
+            })
+        {
+            return None;
+        }
+        let bonuses = if delta < 0. || cooldown > 0. {
+            self.bonuses(spec)
+        } else {
+            Default::default()
+        };
+        let base = if delta < 0. {
+            (-delta - bonuses.cost).max(0.)
+        } else {
+            0.
+        };
+        if self.fury < self.stats.resource_cost(base) {
+            return None;
+        }
+        // Source cooldowns already include the selected rune. The primary has
+        // a separate swing animation, while held instant inputs need a floor.
+        let scale = if cast.cooldown.is_some() {
+            1.
+        } else {
+            rune_modifier(rune, spec.color).2
+        };
+        let cdr = self.stats.cooldown_reduction.clamp(0., 90.) * 0.01;
+        let seconds = (cooldown - bonuses.cooldown).max(0.) * scale * (1. - cdr);
+        Some((
+            base,
+            if slot == 0 {
+                seconds
+            } else {
+                seconds.max(0.28)
+            },
+        ))
     }
 
     fn spend(&mut self, base: f32) {
@@ -660,8 +753,17 @@ impl HeroSim {
         self.hp > 0.0 && self.state != AnimState::Death
     }
 
+    fn end_dash(&mut self) {
+        self.dash_timer = 0.;
+        self.dash_first_hit = None;
+        self.dash_hit_ids.clear();
+    }
+
     pub fn set_state(&mut self, next: AnimState) {
         if self.state != next {
+            if self.state == AnimState::Dash {
+                self.end_dash();
+            }
             self.state = next;
             self.state_time = 0.0;
         }
@@ -675,6 +777,7 @@ impl HeroSim {
         self.potion_cd = 0.0;
         self.dash_cd = 0.0;
         self.skill_cds = [0.0; ACTIVE_SKILL_SLOTS];
+        self.dash_first_hit = None;
         if self.state == AnimState::Death {
             self.state = AnimState::Idle;
             self.state_time = 0.0;
@@ -683,19 +786,20 @@ impl HeroSim {
 
     pub fn respawn(&mut self, spawn: [f32; 3]) {
         self.pos = spawn;
+        self.pending_primary = None;
         self.hp = self.max_hp;
-        self.fury = self.class.resource_start().max(self.max_fury * 0.5);
+        self.refresh_resource_limit();
+        self.fury = self.starting_resource().max(self.max_fury * 0.5);
         self.shield_hp = 0.0;
         self.state = AnimState::Idle;
         self.state_time = 0.0;
-        self.dash_timer = 0.0;
+        self.end_dash();
         self.dash_cd = 0.0;
         self.skill_cds = [0.0; ACTIVE_SKILL_SLOTS];
         self.potion_cd = 0.0;
         self.hit_flash = 0.0;
         self.root_timer = 0.0;
         self.invuln_timer = 1.0;
-        self.dash_hit_ids.clear();
     }
 }
 
@@ -1154,10 +1258,10 @@ impl CombatWorld {
         let is_town = false;
         let mut hero = existing_hero.unwrap_or_else(|| HeroSim::new(spawn));
         hero.pos = spawn;
+        hero.pending_primary = None;
         hero.state = AnimState::Idle;
         hero.state_time = 0.0;
-        hero.dash_timer = 0.0;
-        hero.dash_hit_ids.clear();
+        hero.end_dash();
         hero.dodge_timer = 0.0;
         hero.dodge_cd = 0.0;
         hero.root_timer = 0.0;
@@ -1540,26 +1644,23 @@ impl CombatWorld {
         if table.is_empty() || count == 0 {
             return;
         }
-        // A caller with no area list must still request stationary actors explicitly.
+        // Fixed actors belong to explicit encounters only.
         let ambient: Vec<_>;
-        let allowed_indices = if allowed_indices.is_empty()
-            && table
-                .iter()
-                .any(|m| m.behavior == MonsterBehavior::StationaryMelee)
-        {
-            ambient = table
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| m.behavior != MonsterBehavior::StationaryMelee)
-                .map(|(i, _)| i)
-                .collect();
-            if ambient.is_empty() {
-                return;
-            }
-            &ambient[..]
-        } else {
-            allowed_indices
-        };
+        let allowed_indices =
+            if allowed_indices.is_empty() && table.iter().any(|m| m.behavior.is_fixed()) {
+                ambient = table
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| !m.behavior.is_fixed())
+                    .map(|(i, _)| i)
+                    .collect();
+                if ambient.is_empty() {
+                    return;
+                }
+                &ambient[..]
+            } else {
+                allowed_indices
+            };
         self.wave += 1;
         self.set_minion_pool(table, allowed_indices);
         self.monsters.clear();
@@ -2569,10 +2670,12 @@ impl CombatWorld {
             for (i, id) in hits {
                 self.hero.dash_hit_ids.push(id);
                 self.damage_with_skill_crit(i, dmg, dir, kb, false, self.hero.dash_crit_bonus);
+                if let Some(gain) = self.hero.dash_first_hit.take() {
+                    self.hero.fury = (self.hero.fury + gain).min(self.hero.max_fury);
+                }
             }
             self.damage_props_in_radius(hpos, HERO_RADIUS + 4.5);
             if self.hero.dash_timer <= 0.0 || !moved {
-                self.hero.dash_timer = 0.0;
                 self.hero.set_state(AnimState::Idle);
             }
             return;
@@ -2692,15 +2795,15 @@ impl CombatWorld {
                 self.hero.attack_hit_done = true;
                 self.execute_primary_hit();
             }
-            if (input.cleave_pressed || input.cleave_held)
-                && self.hero.state_time >= HERO_CLEAVE_CHAIN_TIME
-            {
-                self.start_primary(has_move, mx, my);
-                return;
-            }
             if self.hero.state_time >= HERO_CLEAVE_DURATION {
                 self.hero.set_state(AnimState::Idle);
             } else {
+                if (input.cleave_pressed || input.cleave_held)
+                    && self.hero.state_time >= HERO_CLEAVE_CHAIN_TIME
+                    && self.start_primary(has_move, mx, my)
+                {
+                    return;
+                }
                 if can_walk && self.hero.state_time > 0.24 {
                     slide_move(
                         &self.nav,
@@ -2716,8 +2819,7 @@ impl CombatWorld {
         }
 
         // Start primary skill (slot 0)
-        if input.cleave_pressed || input.cleave_held {
-            self.start_primary(has_move, mx, my);
+        if (input.cleave_pressed || input.cleave_held) && self.start_primary(has_move, mx, my) {
             return;
         }
 
@@ -2767,8 +2869,27 @@ impl CombatWorld {
         }
     }
 
-    fn start_primary(&mut self, has_move: bool, mx: f32, my: f32) {
-        let aim_r = match self.hero.skills[0].effect {
+    fn begin_cast(&mut self, slot: usize) -> Option<(SkillSpec, u8)> {
+        let (base_cost, cooldown) = self.hero.ready_cast(slot)?;
+        if self.hero.dash_timer > 0. {
+            self.hero.end_dash();
+        }
+        if base_cost > 0. {
+            self.hero.spend(base_cost);
+        }
+        self.hero.skill_cds[slot] = cooldown;
+        self.hero.skill_cd_max[slot] = cooldown;
+        if slot == 2 {
+            self.hero.dash_cd = cooldown;
+        }
+        Some((self.hero.skills[slot].clone(), self.hero.skill_runes[slot]))
+    }
+
+    fn start_primary(&mut self, has_move: bool, mx: f32, my: f32) -> bool {
+        let Some(cast) = self.begin_cast(0) else {
+            return false;
+        };
+        let aim_r = match cast.0.effect {
             SkillEffect::Projectile { range, .. } => range.min(48.0),
             _ => 19.0,
         };
@@ -2782,28 +2903,43 @@ impl CombatWorld {
         self.hero.state_time = 0.0;
         self.hero.attack_hit_done = false;
         self.hero.pending_skill_slot = 0;
+        self.hero.pending_primary = Some(cast);
         self.sound_events.push(SoundEvent::Cleave);
+        true
     }
 
     fn execute_primary_hit(&mut self) {
-        let slot = self.hero.pending_skill_slot as usize;
-        if slot >= ACTIVE_SKILL_SLOTS {
+        if let Some((spec, rune)) = self.hero.pending_primary.take() {
+            self.resolve_cast(&spec, rune, true);
+        }
+    }
+
+    fn resolve_cast(&mut self, spec: &SkillSpec, rune: u8, primary: bool) {
+        let hit = self.fire_skill_effect(spec, rune);
+        let gain = spec.cast_delta(rune);
+        if gain <= 0. {
             return;
         }
-        let spec = self.hero.skills[slot].clone();
-        let rune = self.hero.skill_runes[slot];
-        let hit_any = self.fire_skill_effect(&spec, rune);
-        if spec.resource_delta > 0.0 {
-            let mult = if hit_any { 1.0 } else { 0.45 };
-            self.hero.fury = (self.hero.fury + spec.resource_delta * mult).min(self.hero.max_fury);
+        // Melee and crowd control resolve at once. A dash reports launch here
+        // and credits its first actual contact during movement.
+        if spec.cast(rune).first_hit.is_some() {
+            if matches!(spec.effect, SkillEffect::Dash { .. }) {
+                self.hero.dash_first_hit = Some(gain);
+                return;
+            }
+            if !hit {
+                return;
+            }
         }
+        let scale = if primary && !hit { 0.45 } else { 1. };
+        self.hero.fury = (self.hero.fury + gain * scale).min(self.hero.max_fury);
     }
 
     fn try_cast_instant_skill(&mut self, slot: usize, has_move: bool, mx: f32, my: f32) -> bool {
         if slot >= ACTIVE_SKILL_SLOTS {
             return false;
         }
-        if !self.hero.is_skill_ready(slot) {
+        let Some((spec, rune)) = self.begin_cast(slot) else {
             let msg = if self.hero.skill_cds[slot] > 0.05 {
                 "该技能尚未就绪。".to_string()
             } else {
@@ -2811,25 +2947,8 @@ impl CombatWorld {
             };
             self.not_ready_msg = Some((msg, 1.5));
             return false;
-        }
-        let spec = self.hero.skills[slot].clone();
-        let rune = self.hero.skill_runes[slot];
-        let (_, _, cd_scale, _, _) = rune_modifier(rune, spec.color);
-        if spec.resource_delta < 0.0 {
-            self.hero
-                .spend(self.hero.discounted_base(&spec, -spec.resource_delta));
-        } else if spec.resource_delta > 0.0 {
-            self.hero.fury = (self.hero.fury + spec.resource_delta).min(self.hero.max_fury);
-        }
-        let cdr = self.hero.stats.cooldown_reduction.clamp(0.0, 90.0) * 0.01;
-        let eff_cd =
-            ((spec.cooldown - self.hero.bonuses(&spec).cooldown).max(0.) * cd_scale * (1.0 - cdr))
-                .max(0.28);
-        self.hero.skill_cds[slot] = eff_cd;
-        self.hero.skill_cd_max[slot] = eff_cd;
-        if slot == 2 {
-            self.hero.dash_cd = self.hero.skill_cds[2];
-        }
+        };
+        self.hero.pending_primary = None;
         let aim_r = match spec.effect {
             SkillEffect::Projectile { range, .. } => range,
             SkillEffect::GroundDot { cast_range, .. } => cast_range + 8.0,
@@ -2846,7 +2965,7 @@ impl CombatWorld {
             self.hero.state_time = 0.0;
             self.hero.attack_hit_done = true;
         }
-        let _ = self.fire_skill_effect(&spec, rune);
+        self.resolve_cast(&spec, rune, false);
         true
     }
 
@@ -3026,6 +3145,7 @@ impl CombatWorld {
                     self.hero.invuln_timer = self.hero.invuln_timer.max(duration + 0.12);
                 }
                 self.hero.dash_hit_ids.clear();
+                self.hero.dash_first_hit = None;
                 self.hero.state = AnimState::Dash;
                 self.hero.state_time = 0.0;
                 self.spawn_ring(hpos, 1.5, 11.0, [c[0], c[1], c[2], 0.90], 0.28);
@@ -4826,8 +4946,7 @@ impl CombatWorld {
             max_age: 0.75,
         });
         if self.hero.hp <= 0.0 {
-            self.hero.state = AnimState::Death;
-            self.hero.state_time = 0.0;
+            self.hero.set_state(AnimState::Death);
             self.spawn_ring(p, 1.5, 14.0, [0.95, 0.12, 0.12, 0.90], 0.55);
         }
     }
@@ -5669,6 +5788,7 @@ fn norm_xy(dx: f32, dy: f32) -> (f32, f32) {
 #[cfg(test)]
 mod damage_tests {
     use super::*;
+    use crate::skills::CastValues;
     use crate::NavTile;
     use opend3_formats::scene::{NavGridSquare, NAV_FLAG_ALLOW_WALK};
 
@@ -5731,6 +5851,342 @@ mod damage_tests {
     }
 
     #[test]
+    fn catalog_limits_follow_the_class_and_do_not_refill_spent_resource() {
+        let mut hero = HeroSim::new([0.; 3]);
+        let limits = [180., f32::NAN, 0., 600., -5., f32::INFINITY, 80.];
+        hero.set_resource_limits(limits);
+        assert_eq!(
+            (hero.max_fury, hero.fury),
+            (180., HeroClass::Barbarian.resource_start())
+        );
+        let names = HashMap::new();
+        for class in [
+            HeroClass::DemonHunter,
+            HeroClass::Wizard,
+            HeroClass::Monk,
+            HeroClass::Crusader,
+        ] {
+            hero.set_class(class, &names, &[]);
+            assert_eq!(
+                (hero.max_fury, hero.fury),
+                (class.resource_max(), class.resource_start())
+            );
+        }
+        hero.set_class(HeroClass::Necromancer, &names, &[]);
+        assert_eq!((hero.max_fury, hero.fury), (80., 80.));
+        hero.set_class(HeroClass::WitchDoctor, &names, &[]);
+        assert_eq!((hero.max_fury, hero.fury), (600., 600.));
+        hero.fury = 37.;
+        hero.hp = 20.;
+        hero.set_resource_limits(limits);
+        hero.recompute_stats(&[]);
+        assert_eq!((hero.fury, hero.hp), (37., 20.));
+        hero.respawn([0.; 3]);
+        assert_eq!((hero.max_fury, hero.fury), (600., 600.));
+        hero.set_resource_limits([0.; 7]);
+        assert_eq!(hero.fury, hero.class.resource_max());
+        hero.set_resource_limits(limits);
+        assert_eq!((hero.max_fury, hero.fury), (600., 600.));
+        hero.stats.resources[0].max = 10.;
+        hero.set_resource_limits(limits);
+        assert_eq!((hero.max_fury, hero.fury), (610., 600.));
+    }
+
+    #[test]
+    fn rune_cost_and_cooldown_use_the_same_discounts_for_primary_and_instant_casts() {
+        use crate::items::AffixKind;
+        for slot in [0, 2] {
+            let mut w = encounter();
+            equip_effects(&mut w, EquipSlot::Boots, &[(740, 25.), (210, 20.)]);
+            let gear = w.hero.inventory.equipped[EquipSlot::Boots as usize]
+                .as_mut()
+                .unwrap();
+            for (kind, value) in [
+                (AffixKind::PowerResourceReduction, 4.),
+                (AffixKind::PowerCooldownReduction, 2.),
+            ] {
+                gear.affixes.push(ItemAffix {
+                    kind,
+                    value,
+                    power_sno: 42,
+                });
+            }
+            w.hero.recompute_stats(&[]);
+            let mut skill = w.hero.skills[0].clone();
+            skill.power_sno = 42;
+            skill.resource_delta = 30.;
+            skill.cooldown = 50.;
+            skill.casts[3] = CastValues {
+                cost: Some(20.),
+                cooldown: Some(12.),
+                first_hit: None,
+            };
+            w.hero.skills[slot] = skill;
+            w.hero.skill_runes[slot] = 3;
+            let cast = |w: &mut CombatWorld| {
+                if slot == 0 {
+                    w.start_primary(false, 0., 0.)
+                } else {
+                    w.try_cast_instant_skill(slot, false, 0., 0.)
+                }
+            };
+            // (20 - 4) * .75 resource and (12 - 2) * .8 seconds, with no second rune multiplier.
+            w.hero.fury = 11.;
+            assert!(!w.hero.is_skill_ready(slot));
+            assert!(!cast(&mut w));
+            assert_eq!((w.hero.fury, w.hero.skill_cds[slot]), (11., 0.));
+            assert_eq!(w.hero.state, AnimState::Idle);
+            w.hero.fury = 12.;
+            assert!(w.hero.is_skill_ready(slot));
+            assert!(cast(&mut w));
+            assert_eq!(
+                (
+                    w.hero.fury,
+                    w.hero.skill_cds[slot],
+                    w.hero.skill_cd_max[slot]
+                ),
+                (0., 8., 8.)
+            );
+            if slot == 0 {
+                w.execute_primary_hit();
+            } else {
+                assert_eq!(w.hero.dash_cd, 8.);
+            }
+            assert_eq!(w.hero.fury, 0.);
+            w.hero.fury = 40.;
+            assert!(!w.hero.is_skill_ready(slot));
+            assert!(!cast(&mut w));
+            assert_eq!(w.hero.fury, 40.);
+        }
+    }
+
+    #[test]
+    fn first_hit_requires_contact_and_credits_one_gain_per_cast() {
+        for slot in [0, 3] {
+            let mut w = encounter();
+            let mut skill = w.hero.skills[0].clone();
+            skill.resource_delta = -50.;
+            skill.casts[2].first_hit = Some(9.);
+            if slot == 3 {
+                skill.effect = SkillEffect::CrowdControl {
+                    range: 10.,
+                    dmg_mult: 1.,
+                    freeze_secs: 0.,
+                    stun_secs: 1.,
+                    slow_secs: 0.,
+                    pull: false,
+                };
+            }
+            w.hero.skills[slot] = skill;
+            w.hero.fury = 0.;
+            let cast = |w: &mut CombatWorld| {
+                w.hero.skill_cds[slot] = 0.;
+                w.hero.skill_runes[slot] = 2;
+                assert!(w.hero.is_skill_ready(slot));
+                if slot == 0 {
+                    assert!(w.start_primary(false, 0., 0.));
+                    // A change during wind-up cannot substitute a different rune at impact.
+                    w.hero.skill_runes[slot] = 0;
+                    w.execute_primary_hit();
+                    w.execute_primary_hit();
+                } else {
+                    assert!(w.try_cast_instant_skill(slot, false, 0., 0.));
+                }
+            };
+            w.monsters[0].pos[0] = 95.;
+            cast(&mut w);
+            assert_eq!(w.hero.fury, 0.);
+            w.monsters[0].pos[0] = 55.;
+            let mut second = w.monsters[0].clone();
+            second.id += 1;
+            second.pos[1] += 1.;
+            w.monsters.push(second);
+            cast(&mut w);
+            assert!(w.monsters.iter().all(|m| m.hp < m.max_hp));
+            assert_eq!(w.hero.fury, 9.);
+        }
+    }
+
+    fn dash_encounter() -> CombatWorld {
+        let mut w = encounter();
+        w.hero.fury = 0.;
+        let dash = &mut w.hero.skills[2];
+        dash.resource_delta = -50.;
+        dash.effect = SkillEffect::Dash {
+            speed: 40.,
+            duration: 0.5,
+            dmg_mult: 1.,
+            invuln: false,
+            knockback: 0.,
+        };
+        dash.casts[3].first_hit = Some(12.);
+        w.hero.skill_runes[2] = 3;
+        assert!(w.try_cast_instant_skill(2, false, 0., 0.));
+        assert_eq!(w.hero.fury, 0.);
+        w
+    }
+
+    #[test]
+    fn dash_first_hit_waits_for_live_contact_and_pays_once_across_frames() {
+        let mut w = dash_encounter();
+        w.hero.skill_runes[2] = 0;
+        let mut dead = w.monsters[0].clone();
+        dead.id += 1;
+        dead.hp = 0.;
+        w.monsters[0].pos[0] = 65.;
+        w.monsters.push(dead);
+        w.step_hero(CombatInput::default(), 0.05);
+        assert_eq!(w.hero.fury, 0.);
+        let mut second = w.monsters[0].clone();
+        second.id += 2;
+        w.monsters.push(second.clone());
+        for _ in 0..4 {
+            w.step_hero(CombatInput::default(), 0.05);
+        }
+        assert!(w.monsters[0].hp < w.monsters[0].max_hp);
+        assert!(w.monsters[2].hp < w.monsters[2].max_hp);
+        assert_eq!(w.hero.fury, 12.);
+        second.id += 1;
+        w.monsters.push(second);
+        w.step_hero(CombatInput::default(), 0.05);
+        assert!(w.monsters[3].hp < w.monsters[3].max_hp);
+        assert_eq!(w.hero.fury, 12.);
+    }
+
+    #[test]
+    fn missed_or_interrupted_dash_drops_the_pending_gain() {
+        let mut w = dash_encounter();
+        w.monsters[0].pos[0] = 100.;
+        for _ in 0..10 {
+            w.step_hero(CombatInput::default(), 0.06);
+        }
+        assert_eq!(
+            (w.hero.fury, w.hero.dash_timer, w.hero.dash_first_hit),
+            (0., 0., None)
+        );
+        let mut w = dash_encounter();
+        w.hero.skill_cds[2] = 0.;
+        w.hero.skill_runes[2] = 0;
+        w.hero.skills[2].casts[0].cost = Some(0.);
+        assert!(w.try_cast_instant_skill(2, false, 0., 0.));
+        w.step_hero(CombatInput::default(), 0.05);
+        assert!(w.monsters[0].hp < w.monsters[0].max_hp);
+        assert_eq!(w.hero.fury, 0.);
+
+        let mut hero = dash_encounter().hero;
+        hero.set_state(AnimState::Hit);
+        assert_eq!((hero.dash_timer, hero.dash_first_hit), (0., None));
+        let mut hero = dash_encounter().hero;
+        hero.respawn([0.; 3]);
+        assert_eq!(hero.dash_first_hit, None);
+        let mut hero = dash_encounter().hero;
+        hero.set_class(HeroClass::Monk, &HashMap::new(), &[]);
+        assert_eq!(hero.dash_first_hit, None);
+        let hero = dash_encounter().hero;
+        let next = CombatWorld::new(NavWorld::default(), "next".into(), [0.; 3], Some(hero));
+        assert_eq!((next.hero.dash_timer, next.hero.dash_first_hit), (0., None));
+    }
+
+    #[test]
+    fn held_primary_chains_only_when_ready_and_keeps_the_paid_skill() {
+        let mut w = encounter();
+        let held = CombatInput {
+            cleave_held: true,
+            ..Default::default()
+        };
+        w.hero.skills[0].casts[0] = CastValues {
+            cost: Some(10.),
+            cooldown: Some(0.),
+            first_hit: None,
+        };
+        w.hero.skills[0].cooldown = 5.;
+        w.hero.fury = 20.;
+        w.step_hero(held, 0.01);
+        assert_eq!((w.hero.fury, w.hero.skill_cds[0]), (10., 0.));
+        assert_eq!(w.hero.state, AnimState::Attack1);
+        w.hero.state_time = HERO_CLEAVE_CHAIN_TIME;
+        w.step_hero(held, 0.01);
+        assert_eq!((w.hero.fury, w.hero.state), (0., AnimState::Attack2));
+        let hp = w.monsters[0].hp;
+        w.hero.skills[0].effect = SkillEffect::Buff {
+            duration: 5.,
+            dmg_bonus: 1.,
+            armor_bonus: 0.,
+            speed_bonus: 0.,
+            shield_frac: 0.,
+        };
+        w.hero.state_time = HERO_CLEAVE_CHAIN_TIME;
+        w.step_hero(held, 0.01);
+        assert!(w.monsters[0].hp < hp);
+        assert_eq!(w.hero.buff_timer, 0.);
+        assert_eq!(w.hero.state, AnimState::Attack2);
+        w.hero.state_time = HERO_CLEAVE_DURATION;
+        w.step_hero(held, 0.01);
+        assert_eq!(w.hero.state, AnimState::Idle);
+        assert_eq!(w.hero.fury, 0.);
+    }
+
+    #[test]
+    fn explicit_zero_overrides_legacy_generation_and_absent_fields_keep_old_timing() {
+        let mut w = encounter();
+        w.monsters.clear();
+        w.hero.fury = 0.;
+        let mut skill = w.hero.skills[0].clone();
+        skill.resource_delta = 10.;
+        skill.cooldown = 10.;
+        skill.casts[1] = CastValues {
+            cost: Some(0.),
+            cooldown: Some(0.),
+            first_hit: None,
+        };
+        w.hero.skills[0] = skill.clone();
+        w.hero.skills[3] = skill;
+        w.hero.skill_runes[3] = 1;
+        assert!(w.try_cast_instant_skill(3, false, 0., 0.));
+        assert_eq!((w.hero.fury, w.hero.skill_cds[3]), (0., 0.28));
+        assert!(!w.try_cast_instant_skill(3, false, 0., 0.));
+        w.hero.skill_runes[0] = 2;
+        assert!(w.start_primary(false, 0., 0.));
+        w.execute_primary_hit();
+        assert_eq!(w.hero.fury, 4.5);
+        assert!((w.hero.skill_cds[0] - 9.4).abs() < 1e-5);
+        w.hero.skill_cds[3] = 0.;
+        w.hero.skill_runes[3] = 0;
+        assert!(w.try_cast_instant_skill(3, false, 0., 0.));
+        assert_eq!((w.hero.fury, w.hero.skill_cds[3]), (14.5, 10.));
+    }
+
+    #[test]
+    fn invalid_cast_inputs_never_spend_or_start_cooldowns() {
+        let mut w = encounter();
+        w.hero.fury = 20.;
+        w.hero.skills[3] = w.hero.skills[0].clone();
+        for cast in [
+            CastValues {
+                cost: Some(-1.),
+                ..Default::default()
+            },
+            CastValues {
+                first_hit: Some(f32::INFINITY),
+                ..Default::default()
+            },
+            CastValues {
+                cost: Some(5.),
+                cooldown: Some(f32::NAN),
+                first_hit: None,
+            },
+        ] {
+            w.hero.skills[3].casts[0] = cast;
+            assert!(!w.hero.is_skill_ready(3));
+            assert!(!w.try_cast_instant_skill(3, false, 0., 0.));
+            assert_eq!((w.hero.fury, w.hero.skill_cds[3]), (20., 0.));
+        }
+        assert!(!w.try_cast_instant_skill(ACTIVE_SKILL_SLOTS, false, 0., 0.));
+        assert!(!w.try_cast_instant_skill(1, false, 0., 0.));
+        assert_eq!(w.hero.fury, 20.);
+    }
+
+    #[test]
     fn bleed_rolls_each_source_and_snapshots_its_own_total() {
         let mut w = encounter();
         equip_effects(
@@ -5776,21 +6232,33 @@ mod damage_tests {
     }
 
     #[test]
-    fn stationary_attacker_requires_an_explicit_encounter() {
-        let mut w = encounter();
-        w.monsters.clear();
-        let table = [MonsterStats {
-            behavior: MonsterBehavior::StationaryMelee,
-            max_hp: 10.,
-            ..Default::default()
-        }];
-        w.set_minion_pool(&table, &[]);
-        w.spawn_wave(&table, 1);
-        assert!(w.monsters.is_empty());
-        w.add_encounter(&table, &[0], 1);
-        assert_eq!(w.monsters.len(), 1);
-        assert!(w.minion.is_none());
-        assert_eq!(w.monsters[0].behavior, MonsterBehavior::StationaryMelee);
+    fn fixed_actors_require_an_explicit_encounter() {
+        for behavior in [
+            MonsterBehavior::StationaryMelee,
+            MonsterBehavior::Destructible,
+        ] {
+            let mut w = encounter();
+            w.monsters.clear();
+            let fixed = MonsterStats {
+                behavior,
+                max_hp: 10.,
+                ..Default::default()
+            };
+            w.set_minion_pool(&[fixed], &[]);
+            w.spawn_wave(&[fixed], 1);
+            assert!(w.monsters.is_empty());
+            w.add_encounter(&[fixed], &[0], 1);
+            assert_eq!(w.monsters.len(), 1);
+            assert!(w.minion.is_none());
+            assert_eq!(w.monsters[0].behavior, behavior);
+            let mobile = MonsterStats {
+                behavior: MonsterBehavior::Melee,
+                ..fixed
+            };
+            w.spawn_wave_filtered(&[fixed, mobile], &[], 8);
+            assert_eq!(w.monsters.len(), 8);
+            assert!(w.monsters.iter().all(|m| m.kind_idx == 1));
+        }
     }
 
     #[test]
