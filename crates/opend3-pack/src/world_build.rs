@@ -113,7 +113,7 @@ pub fn build_world(
         }
     }
 
-    let nodes = world_nodes(&graph);
+    let nodes = world_nodes(model, &graph);
     Ok(BuiltWorld {
         graph,
         areas,
@@ -468,7 +468,7 @@ fn pack_fixed_area(
 }
 
 /// World-map nodes laid out by depth (x) and order within a depth (y).
-pub(crate) fn world_nodes(graph: &AreaGraph) -> Vec<PackedWorldNode> {
+pub(crate) fn world_nodes(model: &DataModel, graph: &AreaGraph) -> Vec<PackedWorldNode> {
     let max_depth = graph
         .nodes
         .iter()
@@ -499,7 +499,11 @@ pub(crate) fn world_nodes(graph: &AreaGraph) -> Vec<PackedWorldNode> {
                 act: n.act,
                 is_town: n.plan.is_safe,
                 is_drlg: stitched,
-                is_outdoor: n.quest_floor.is_none() && matches!(n.plan.kind, AreaLayoutKind::Grid),
+                is_outdoor: n.quest_floor.is_none()
+                    && model
+                        .aftermath_map(n.plan.world_sno, n.plan.level_area_sno)
+                        .is_none()
+                    && matches!(n.plan.kind, AreaLayoutKind::Grid),
                 is_hub: n.plan.is_hub,
                 level_area_sno: n.plan.level_area_sno,
                 world_sno: n.plan.world_sno,

@@ -391,7 +391,7 @@ pub fn refresh_story<P: AsRef<Path>>(
         );
     }
     let graph = model.campaign_graph(&arc, &opts.acts);
-    if crate::world_build::world_nodes(&graph) != pack.catalog.world_nodes() {
+    if crate::world_build::world_nodes(&model, &graph) != pack.catalog.world_nodes() {
         return Err(
             "story refresh would change the world graph, run a full pack without --story-only"
                 .into(),

@@ -355,6 +355,9 @@ impl DataModel {
 
     /// Resolve a level area to a buildable plan, or `None` when no tileset matches.
     pub fn plan_area(&self, world: i32, la: i32) -> Option<AreaPlan> {
+        if let Some(plan) = self.aftermath_map(world, la) {
+            return Some(plan.clone());
+        }
         if let Some(f) = self.quest_floors.get(&(world, la)) {
             return Some(f.plan.clone());
         }

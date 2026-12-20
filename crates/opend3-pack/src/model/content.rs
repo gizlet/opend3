@@ -307,7 +307,7 @@ pub fn is_enemy(arc: &CascArchive, m: &MonsterInfo) -> bool {
 
 /// Read only the typed fields of v26 encounters. An unrelated integer with
 /// the value of a valid actor or world SNO must not redirect an encounter.
-fn boss_encounters(
+pub(super) fn boss_encounters(
     arc: &CascArchive,
     model: &DataModel,
 ) -> Vec<opend3_formats::conversation::BossEncounter> {
@@ -428,6 +428,13 @@ pub fn build_content(
         .iter()
         .filter_map(|n| n.quest_floor.as_ref())
         .flat_map(|f| f.enemies())
+        .chain(
+            model
+                .aftermaths
+                .iter()
+                .filter(|r| graph.get(&r.plans[1].id).is_some())
+                .map(|r| r.actor),
+        )
         .collect();
     let mut actor_cache = HashMap::new();
     let mut weights: Vec<(String, BTreeMap<i32, f32>)> = Vec::new();

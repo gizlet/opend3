@@ -1473,6 +1473,7 @@ impl Builder<'_> {
                         interaction_sources(sp, set, i),
                         set.next_step,
                     );
+                    self.after_battle(plan.sno, sp.id, &mut obj);
                     if o.kind == ot::CONDITION
                         && obj.kind == ObjectiveKind::Trigger
                         && obj.conversation < 0

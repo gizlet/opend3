@@ -130,7 +130,7 @@ fn read_actor(arc: &CascArchive, model: &DataModel, sno: i32) -> Option<Actor> {
     .then_some(a)
 }
 
-fn interval(arc: &CascArchive, model: &DataModel, id: i32) -> Option<[i32; 4]> {
+pub(super) fn interval(arc: &CascArchive, model: &DataModel, id: i32) -> Option<[i32; 4]> {
     if model.group_of(id) != Some(SnoGroup::QuestRange as i32) {
         return None;
     }

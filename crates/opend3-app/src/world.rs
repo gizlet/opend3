@@ -1230,7 +1230,11 @@ pub(crate) fn run_session(
                 .ok_or("missing fixed encounter floor")?;
             for link in &floor.links {
                 stairs.insert((area.clone(), link.clone()));
-                stairs.insert((link.clone(), area.clone()));
+                // A post-battle town portal is one way. Still require an
+                // actual walk to that exit and both directions of the stairs.
+                if !nodes.iter().any(|n| n.id == *link && n.is_hub) {
+                    stairs.insert((link.clone(), area.clone()));
+                }
             }
         }
         let mut walked_stairs = 0;
