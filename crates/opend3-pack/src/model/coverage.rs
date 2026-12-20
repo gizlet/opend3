@@ -347,6 +347,12 @@ pub fn client_record_categories(
     let chains = capability("quest_chains", plans, "no reachable step", |e, ()| {
         has_chain(arc, e.sno_id)
     });
+    let (ranges, _) = decode_records(
+        "quest_ranges_decoded",
+        arc.all_in_group(SnoGroup::QuestRange as i32),
+        read,
+        |_, buf| opend3_formats::quest::QuestRange::parse(buf).map(|_| ()),
+    );
     let (conversations, dialogue) = decode_records(
         "conversations_decoded",
         arc.all_in_group(SnoGroup::Conversation as i32),
@@ -359,7 +365,7 @@ pub fn client_record_categories(
         "no localized line",
         |e, ()| has_text(arc, e.sno_id),
     );
-    let mut out = vec![monsters, powers, quests, conversations];
+    let mut out = vec![monsters, powers, quests, conversations, ranges];
     let emitted = eco
         .items
         .iter()
@@ -500,6 +506,59 @@ pub fn objective_categories(story: &Story) -> [Category; 3] {
         }
     }
     [events, direct, inferred]
+}
+
+/// Include all original unassigned objective rows, including alternate
+/// start destinations. Count each row once and report missed paths separately
+/// from the regular objective graph. An emitted alternative need not run on
+/// the default campaign route.
+pub fn entry_categories(arc: &CascArchive, source_quests: &[i32], story: &Story) -> [Category; 3] {
+    use super::quests::{decode, objective_type as ot};
+    use opend3_sim::story::{ObjectiveKind, ENTRY_STEP};
+    let mut starts = Category::new("quest_starts");
+    let mut entries = Category::new("entry_conditions");
+    let mut conversations = Category::new("entry_dialogues");
+    for &sno in source_quests {
+        let q = story.quests.iter().find(|q| q.sno == sno);
+        let gate = q
+            .filter(|q| q.first_step == ENTRY_STEP)
+            .and_then(|q| q.step(ENTRY_STEP));
+        let id = q.map_or_else(|| sno.to_string(), |q| q.id.clone());
+        starts.add(gate.is_some(), || id.clone());
+        let Some(plan) = decode(arc, sno) else {
+            continue;
+        };
+        for set in &plan.entries {
+            for source in &set.objectives {
+                let obj = gate
+                    .into_iter()
+                    .flat_map(|s| &s.sets)
+                    .filter(|s| s.next_step == set.next_step)
+                    .flat_map(|s| &s.objectives)
+                    .find(|o| o.id == source.id && o.kind.is_concrete() && !o.target.is_empty());
+                let label = || {
+                    format!(
+                        "{} / {} -> {} (type {})",
+                        id, source.id, set.next_step, source.kind
+                    )
+                };
+                entries.add(obj.is_some(), label);
+                if source.kind == ot::CONVERSATION {
+                    conversations.add(
+                        obj.is_some_and(|o| {
+                            o.kind == ObjectiveKind::Talk
+                                && o.conversation == source.sno1
+                                && story
+                                    .conversation(o.conversation)
+                                    .is_some_and(|c| !c.lines.is_empty())
+                        }),
+                        label,
+                    );
+                }
+            }
+        }
+    }
+    [starts, entries, conversations]
 }
 
 #[derive(Clone, Debug, Default)]
@@ -751,7 +810,7 @@ pub fn render_text(rows: &[ActCoverage], verbose: bool) -> String {
     }
     let _ = writeln!(s);
     s.push_str("Raw monsters and monster_powers use placement data. Combat columns use combat candidates. Counts sum per act.\n");
-    s.push_str("Objective events = direct + inferred bindings, each measured against all compiled objectives. Inferred includes substitute actions or placements.\n");
+    s.push_str("Objective events = direct + inferred bindings, measured against all compiled objectives including entry gates. Entry conditions count all source alternatives, including noncanonical resume paths. Inferred includes substitute actions or placements.\n");
     if names.contains(&"rk3326_selected") {
         s.push_str("rk3326_selected includes the normal pools, named quest targets and bosses. rk3326_catalog also includes conditional actors reachable by explicit encounter ID. Both use all placed combat candidates. Neither verifies activation or inspects a saved pack.\n");
     }
@@ -1125,7 +1184,7 @@ mod tests {
             monsters: vec![monster(1), monster(3), monster(4), monster(5)],
             conditional: BTreeSet::from([4]),
             bosses: vec![boss.clone(), boss],
-            areas: vec![],
+            ..WorldContent::default()
         };
         let row = ActCoverage {
             combat_candidates: vec![(1, true), (2, true), (3, false), (4, true)],

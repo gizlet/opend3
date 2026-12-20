@@ -21,7 +21,7 @@ use opend3_formats::{read_i32, SnoGroup};
 
 use super::DataModel;
 
-const STEP_STRIDE: usize = 176;
+use opend3_formats::quest::{Quest, QuestRange, QUEST_STEP_STRIDE as STEP_STRIDE};
 const SET_STRIDE: usize = 24;
 const OBJECTIVE_STRIDE: usize = 88;
 const NODE_STRIDE: usize = 1184;
@@ -38,6 +38,7 @@ pub mod objective_type {
     pub const ENTER_SCENE: i32 = 5;
     pub const ENTER_WORLD: i32 = 6;
     pub const TRIGGER: i32 = 7;
+    pub const QUEST_COMPLETED: i32 = 8;
     pub const TIMED_EVENT: i32 = 10;
     pub const KILL_GROUP: i32 = 11;
     pub const DESTROY_ACTOR: i32 = 12;
@@ -82,6 +83,9 @@ pub struct QuestPlan {
     pub title: String,
     pub description: String,
     pub first_step: i32,
+    /// The unassigned step has its own objective sets. Alternate start
+    /// destinations can skip ordinary objectives and are kept separately.
+    pub entries: Vec<ObjectiveSetPlan>,
     pub steps: Vec<StepPlan>,
     pub completions: Vec<i32>,
 }
@@ -118,7 +122,7 @@ pub struct ConvLinePlan {
     pub speaker: u8,
     /// `(variant, text)`; `""` is the default text.
     pub texts: Vec<(String, String)>,
-    /// `(variant, sound bank entry index)`; variant is the lower-case speaker suffix.
+    /// `(hero rig or tagged NPC subtitle key, sound bank entry index)`.
     pub voices: Vec<(String, u32)>,
 }
 
@@ -192,19 +196,9 @@ fn objective_record(b: &[u8], at: usize, text: &HashMap<String, String>) -> Opti
 /// BossEncounter's QuestRange uses a SerData of (quest, step, quest, step)
 /// tuples. The four header words preceding it are not the range endpoints.
 pub(super) fn encounter_ranges(raw: &[u8]) -> Vec<[i32; 4]> {
-    let b = body(raw);
-    let Some((off, len)) = ser(b, 0x18) else {
-        return Vec::new();
-    };
-    if len % 16 != 0 {
-        return Vec::new();
-    }
-    b[off..off + len]
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .map(|row| std::array::from_fn(|i| read_i32(row, i * 4).unwrap_or(-1)))
-        .collect()
+    QuestRange::parse(raw)
+        .map(|r| r.intervals)
+        .unwrap_or_default()
 }
 
 /// Strip `{c_yellow}`-style markup from localized text.
@@ -258,7 +252,12 @@ pub fn decode(arc: &CascArchive, quest_sno: i32) -> Option<QuestPlan> {
     let raw = arc.read_sno(quest_sno).ok()?;
     let b = body(&raw);
     let name = arc.sno_name(quest_sno)?.to_string();
-    let first_step = ser(b, 0x38).and_then(|(o, _)| read_i32(b, o).ok())?;
+    if Quest::parse(&raw).ok()?.sno_id != quest_sno {
+        return None;
+    }
+    let text = string_map(arc, &format!("Quest_{name}"));
+    let entries = objective_sets(b, 0x38, &text)?;
+    let first_step = entries.first()?.next_step;
     let (soff, ssize) = ser(b, 0x58)?;
     if ssize % STEP_STRIDE != 0 {
         return None;
@@ -273,7 +272,6 @@ pub fn decode(arc: &CascArchive, quest_sno: i32) -> Option<QuestPlan> {
                 .filter_map(|row| read_i32(row, 16).ok())
         })
         .collect();
-    let text = string_map(arc, &format!("Quest_{name}"));
     let mut steps = Vec::new();
     for k in 0..ssize / STEP_STRIDE {
         let w = words(b, soff + k * STEP_STRIDE, STEP_STRIDE / 4);
@@ -316,6 +314,7 @@ pub fn decode(arc: &CascArchive, quest_sno: i32) -> Option<QuestPlan> {
             .unwrap_or_default(),
         name,
         first_step,
+        entries,
         completions,
         steps,
     })
@@ -357,27 +356,37 @@ fn collect_lines(b: &[u8], off: usize, size: usize, depth: u32, out: &mut Vec<(i
     }
 }
 
-// Bank entries concatenate a zero-padded line number and a speaker key.
-// NPC identifiers can include digits and underscores. Matching the whole slot
-// also prevents a longer line number or a class-specific take from leaking in.
-fn voice_rank(suffix: &str, speaker: u8, actor: Option<&str>) -> Option<u8> {
+// After the line number, a hero take names the rig. An NPC take names
+// the complete actor (which can contain digits and underscores) followed
+// by the optional class/gender key of the *listener*. Require the same
+// localized subtitle key before accepting any NPC variant.
+fn voice_selector(
+    suffix: &str,
+    speaker: u8,
+    actor: Option<&str>,
+    texts: &[(String, String)],
+) -> Option<String> {
+    use opend3_sim::skills::HeroClass;
     use opend3_sim::story::{hero_variant_prefix, HERO_GENDER_SUFFIX};
+    let known_class = |s: &str| HeroClass::ALL.iter().any(|&c| s == hero_variant_prefix(c));
     if speaker == 0 {
-        let class = suffix.strip_suffix(['m', 'f'])?;
-        return opend3_sim::skills::HeroClass::ALL
-            .iter()
-            .any(|&c| class == hero_variant_prefix(c))
-            .then_some(0);
+        let class = suffix.strip_suffix(HERO_GENDER_SUFFIX)?;
+        return known_class(class).then(|| suffix.to_owned());
     }
-    let name = actor.filter(|n| !n.is_empty())?;
-    if suffix.eq_ignore_ascii_case(name) {
-        Some(0)
-    } else {
-        suffix
+    let actor = actor.filter(|s| !s.is_empty())?;
+    let (name, key) = suffix.split_at_checked(actor.len())?;
+    if !name.eq_ignore_ascii_case(actor)
+        || !texts.iter().any(|(k, v)| k == key && !v.trim().is_empty())
+    {
+        return None;
+    }
+    (key.is_empty()
+        || key == HERO_GENDER_SUFFIX
+        || known_class(key)
+        || key
             .strip_suffix(HERO_GENDER_SUFFIX)
-            .filter(|s| s.eq_ignore_ascii_case(name))
-            .map(|_| 1)
-    }
+            .is_some_and(known_class))
+    .then(|| format!("@{key}"))
 }
 
 /// Decode a conversation's lines, text variants and voice bank entries.
@@ -432,14 +441,16 @@ pub fn decode_conversation(arc: &CascArchive, conv_sno: i32) -> Option<Conversat
                     continue;
                 };
                 let suffix = rest.to_ascii_lowercase();
-                if voice_rank(&suffix, speaker, actor).is_some()
-                    && e.encoded_bytes > 0
+                let Some(selector) = voice_selector(&suffix, speaker, actor, &texts) else {
+                    continue;
+                };
+                if e.encoded_bytes > 0
                     && arc.has_sub(voice_bank, e.index)
+                    && !voices.iter().any(|(key, _)| key == &selector)
                 {
-                    voices.push((suffix, e.index));
+                    voices.push((selector, e.index));
                 }
             }
-            voices.sort_by_key(|(key, _)| voice_rank(key, speaker, actor));
         }
         if texts.is_empty() && voices.is_empty() {
             continue;
@@ -512,8 +523,13 @@ mod tests {
     #[test]
     fn bank_suffix_must_match_the_line_speaker() {
         let npc = Some("Guard_2_A");
-        assert_eq!(voice_rank("guard_2_a", 2, npc), Some(0));
-        assert_eq!(voice_rank("guard_2_am", 2, npc), Some(1));
+        let texts = ["", "m", "f", "wiz", "wizf", "unknown"].map(|k| (k.into(), "line".into()));
+        let select = |s| voice_selector(s, 2, npc, &texts);
+        assert_eq!(select("guard_2_a").as_deref(), Some("@"));
+        assert_eq!(select("guard_2_am").as_deref(), Some("@m"));
+        assert_eq!(select("guard_2_awiz").as_deref(), Some("@wiz"));
+        assert_eq!(select("guard_2_awizf"), None);
+        assert_eq!(select("guard_2_aunknown"), None);
         for wrong in [
             "guard_2_af",
             "guard_2_abarb",
@@ -521,11 +537,15 @@ mod tests {
             "0guard_2_a",
             "barbm",
         ] {
-            assert_eq!(voice_rank(wrong, 2, npc), None);
+            assert_eq!(select(wrong), None);
         }
-        assert_eq!(voice_rank("barbm", 0, None), Some(0));
-        assert_eq!(voice_rank("otherm", 0, None), None);
-        assert_eq!(voice_rank("guard_2_a", 1, None), None);
+        assert_eq!(
+            voice_selector("barbm", 0, None, &texts).as_deref(),
+            Some("barbm")
+        );
+        assert_eq!(voice_selector("barbf", 0, None, &texts), None);
+        assert_eq!(voice_selector("otherm", 0, None, &texts), None);
+        assert_eq!(voice_selector("guard_2_a", 1, None, &texts), None);
     }
 
     #[test]
@@ -548,6 +568,10 @@ mod tests {
     #[test]
     fn range_reads_the_indirect_table() {
         let mut raw = [0u8; 64];
+        raw[0..4].copy_from_slice(&opend3_formats::SNO_MAGIC.to_le_bytes());
+        raw[4..8]
+            .copy_from_slice(&opend3_formats::quest::EXPECTED_QUEST_RANGE_VERSION.to_le_bytes());
+        raw[28..32].copy_from_slice(&1i32.to_le_bytes());
         for (i, value) in [32i32, 16, 20, 6, 20, 2].iter().enumerate() {
             raw[40 + i * 4..44 + i * 4].copy_from_slice(&value.to_le_bytes());
         }

@@ -7,6 +7,10 @@ use std::collections::HashSet;
 use crate::items::ItemRarity;
 use crate::skills::HeroClass;
 
+/// Reserved representation of the unassigned objective sets. Source step
+/// IDs are nonnegative. This gate does not add another step of rewards.
+pub const ENTRY_STEP: i32 = -4;
+
 /// What an objective asks of the player.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectiveKind {
@@ -28,6 +32,8 @@ pub enum ObjectiveKind {
     Trigger = 7,
     /// Enter the walkable cells of a particular fixed scene within an area.
     EnterScene = 8,
+    /// Entry requirement referencing the exact completed quest ID.
+    QuestCompleted = 9,
 }
 
 impl ObjectiveKind {
@@ -41,6 +47,7 @@ impl ObjectiveKind {
             6 => Self::CollectItem,
             7 => Self::Trigger,
             8 => Self::EnterScene,
+            9 => Self::QuestCompleted,
             _ => Self::Scripted,
         }
     }
@@ -184,8 +191,9 @@ impl Quest {
     }
 }
 
-/// One spoken line with its text and voice variants (`""` = default, else a hero variant
-/// key such as `barbm`, or the NPC voice suffix).
+/// One spoken line. Text keys identify the hero variant (empty = shared).
+/// Hero voices identify the rig. NPC voices use `@` plus the exact subtitle
+/// key so an older, untagged actor name cannot collide with a class name.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConvLine {
     pub line_id: i32,
@@ -233,31 +241,26 @@ pub fn hero_variant_prefix(class: HeroClass) -> &'static str {
 /// Packed heroes use the male rigs.
 pub const HERO_GENDER_SUFFIX: &str = "m";
 
-fn pick<'a>(variants: &'a [(String, String)], keys: &[String]) -> Option<&'a str> {
-    for k in keys {
-        if let Some((_, v)) = variants.iter().find(|(vk, _)| vk == k) {
-            return Some(v);
-        }
-    }
-    variants.first().map(|(_, v)| v.as_str())
-}
-
 impl ConvLine {
-    fn keys(&self, class: HeroClass) -> Vec<String> {
+    /// Both sides of a conversation can have class-specific replies. A line
+    /// restricted to another class must never fall back to the first string.
+    fn subtitle(&self, class: HeroClass) -> Option<&(String, String)> {
         let p = hero_variant_prefix(class);
-        if self.speaker == 0 {
-            vec![
-                format!("{p}{HERO_GENDER_SUFFIX}"),
-                p.to_string(),
-                String::new(),
-            ]
-        } else {
-            vec![String::new()]
+        let rig = format!("{p}{HERO_GENDER_SUFFIX}");
+        for key in [rig.as_str(), p, HERO_GENDER_SUFFIX, ""] {
+            if let Some(pair) = self
+                .texts
+                .iter()
+                .find(|(k, v)| k == key && !v.trim().is_empty())
+            {
+                return Some(pair);
+            }
         }
+        None
     }
 
     pub fn text_for(&self, class: HeroClass) -> &str {
-        pick(&self.texts, &self.keys(class)).unwrap_or("")
+        self.subtitle(class).map_or("", |(_, text)| text.as_str())
     }
 
     pub fn voice_for(&self, class: HeroClass) -> &str {
@@ -270,7 +273,25 @@ impl ConvLine {
                 .find(|(k, _)| *k == want)
                 .map_or("", |(_, v)| v.as_str());
         }
-        self.voices.first().map_or("", |(_, v)| v.as_str())
+        let Some((key, text)) = self.subtitle(class) else {
+            return "";
+        };
+        self.voices
+            .iter()
+            .find_map(|(selector, clip)| {
+                let matches = match selector.strip_prefix('@') {
+                    Some(variant) => variant == key,
+                    // Legacy catalogs kept one shared or gender-specific NPC take.
+                    // Never pair it with a different class-specific subtitle.
+                    None => {
+                        key.is_empty()
+                            || key == HERO_GENDER_SUFFIX
+                            || self.texts.iter().any(|(k, v)| k.is_empty() && v == text)
+                    }
+                };
+                matches.then_some(clip.as_str())
+            })
+            .unwrap_or("")
     }
 }
 
@@ -421,6 +442,67 @@ impl QuestCheckpoint {
         matched.into_iter().all(|m| m).then_some(progress)
     }
 
+    /// Old catalogs used one area-wide counter per source group. Repeated
+    /// IDs now mean distinct named actor counters. Only migrate the exact
+    /// collapsed ID sequence and discard unverifiable kills in that set.
+    fn expand_legacy_groups(&self, quest: &Quest) -> Option<Self> {
+        if quest.first_step != ENTRY_STEP || self.step_id < 0 || self.quest_id != quest.id {
+            return None;
+        }
+        let step = quest.reachable_step(self.step_id)?;
+        if step.sets.len() != self.objectives.len() {
+            return None;
+        }
+        let mut expanded = self.clone();
+        let mut changed = false;
+        for (set, saved) in step.sets.iter().zip(&mut expanded.objectives) {
+            if saved.len() == set.objectives.len() {
+                continue;
+            }
+            if !set.is_live() || saved.len() > set.objectives.len() {
+                return None;
+            }
+            let mut old = saved.iter();
+            let mut rebuilt = Vec::new();
+            let mut seen = HashSet::new();
+            let mut split = false;
+            for group in set.objectives.chunk_by(|a, b| a.id == b.id) {
+                let &(id, done) = old.next()?;
+                if id != group[0].id || !seen.insert(id) {
+                    return None;
+                }
+                if group.len() > 1 {
+                    let mut targets = HashSet::new();
+                    if group.iter().any(|o| {
+                        o.kind != ObjectiveKind::KillActor
+                            || o.optional
+                            || o.target.is_empty()
+                            || !targets.insert(&o.target)
+                    }) {
+                        return None;
+                    }
+                    split = true;
+                }
+                if group[0].kind == ObjectiveKind::KillActor {
+                    // The legacy default wave size was five. Without actor
+                    // identity even a valid partial count cannot be credited.
+                    if done > 5 {
+                        return None;
+                    }
+                    rebuilt.extend(std::iter::repeat_n((id, 0), group.len()));
+                } else {
+                    rebuilt.push((id, done));
+                }
+            }
+            if !split || old.next().is_some() {
+                return None;
+            }
+            *saved = rebuilt;
+            changed = true;
+        }
+        changed.then_some(expanded)
+    }
+
     // An activation can count once per alternative. Items and triggers also have
     // non-gizmo event sources, but every Interact count needs a matching use.
     fn match_gizmos(&self, set: &ObjectiveSet, counts: &[u32], matched: &mut [bool]) -> bool {
@@ -493,6 +575,47 @@ impl QuestLog {
             Some(f) => self.enter_step(f),
             None => self.progress.clear(),
         }
+        self.satisfy_entry(None);
+    }
+
+    /// A prerequisite or the dialogue that just closed the preceding quest
+    /// may independently select the same first step. Never propagate an event
+    /// into an ordinary step, a different target or a partial group.
+    fn satisfy_entry(&mut self, talk: Option<(&str, i32)>) {
+        if self.step_id != ENTRY_STEP {
+            return;
+        }
+        let Some(quest) = self.active_quest() else {
+            return;
+        };
+        let next = self.current_step().and_then(|s| {
+            s.sets.iter().find_map(|set| {
+                let [o] = set.objectives.as_slice() else {
+                    return None;
+                };
+                if set.next_step < 0
+                    || quest.step(set.next_step).is_none()
+                    || o.optional
+                    || o.needed != 1
+                    || o.target.is_empty()
+                {
+                    return None;
+                }
+                let matches = match o.kind {
+                    ObjectiveKind::QuestCompleted => self.is_completed(&o.target),
+                    ObjectiveKind::Talk => {
+                        o.conversation > 0
+                            && o.in_area(&self.current_area)
+                            && talk == Some((o.target.as_str(), o.conversation))
+                    }
+                    _ => false,
+                };
+                matches.then_some(set.next_step)
+            })
+        });
+        if let Some(id) = next {
+            self.enter_step(id);
+        }
     }
 
     fn enter_step(&mut self, id: i32) {
@@ -543,10 +666,17 @@ impl QuestLog {
     /// Call after `restore_completed` and before `on_enter_area`. A stale checkpoint
     /// leaves the first unfinished quest untouched and never emits a quest event.
     pub fn restore_checkpoint(&mut self, checkpoint: &QuestCheckpoint, area_id: &str) -> bool {
-        let Some(progress) = self
-            .active_quest()
-            .and_then(|q| checkpoint.validated_progress(q))
-        else {
+        // restore_completed may already have satisfied an entry prerequisite.
+        if checkpoint.step_id == ENTRY_STEP && self.step_id != ENTRY_STEP {
+            return false;
+        }
+        let Some(progress) = self.active_quest().and_then(|quest| {
+            checkpoint.validated_progress(quest).or_else(|| {
+                checkpoint
+                    .expand_legacy_groups(quest)?
+                    .validated_progress(quest)
+            })
+        }) else {
             return false;
         };
         self.enter_step(checkpoint.step_id);
@@ -819,7 +949,7 @@ impl QuestLog {
             })
         } else {
             self.completed.push(quest.id.clone());
-            let steps = quest.steps.len() as u32;
+            let steps = quest.steps.iter().filter(|s| s.id != ENTRY_STEP).count() as u32;
             let last_of_act = self
                 .story
                 .quests
@@ -846,12 +976,16 @@ impl QuestLog {
     pub fn on_talk_npc(&mut self, npc_id: &str) -> Option<QuestEvent> {
         let area = self.current_area.clone();
         let conv = self.talk_conversation(npc_id);
-        self.bump(1, |o| {
+        let event = self.bump(1, |o| {
             o.kind == ObjectiveKind::Talk
                 && o.in_area(&area)
                 && o.target == npc_id
                 && (o.conversation <= 0 || Some(o.conversation) == conv)
-        })
+        });
+        if matches!(event, Some(QuestEvent::QuestCompleted { .. })) {
+            self.satisfy_entry(conv.map(|id| (npc_id, id)));
+        }
+        event
     }
 
     pub fn on_enter_area(&mut self, area_id: &str) -> Option<QuestEvent> {
@@ -1156,6 +1290,190 @@ mod tests {
             ],
             conversations: Vec::new(),
         }
+    }
+
+    #[test]
+    fn entry_dialogue_crosses_only_an_exact_handoff_and_never_adds_rewards() {
+        fn dialogue(id: i32) -> Objective {
+            let mut o = obj(ObjectiveKind::Talk, "guide", 1);
+            o.area = "camp".into();
+            o.conversation = id;
+            o
+        }
+        for (id, same_area, shared) in [(17, true, true), (18, true, false), (17, false, false)] {
+            let mut story = sample();
+            story.quests[0].steps = vec![step(10, "camp", vec![(-1, vec![dialogue(17)])])];
+            let mut intro = dialogue(id);
+            if !same_area {
+                intro.area = "port".into();
+            }
+            story.quests[1].first_step = ENTRY_STEP;
+            story.quests[1]
+                .steps
+                .insert(0, step(ENTRY_STEP, "camp", vec![(1, vec![intro])]));
+            let mut log = QuestLog::new(story.clone());
+            assert!(log.on_enter_area("camp").is_none());
+            assert!(matches!(
+                log.on_talk_npc("guide"),
+                Some(QuestEvent::QuestCompleted { .. })
+            ));
+            assert_eq!(log.step_id, if shared { 1 } else { ENTRY_STEP });
+            assert_eq!(log.completed, ["q1"]);
+            if !shared {
+                let checkpoint = log.checkpoint().unwrap();
+                let mut reload = QuestLog::new(story);
+                reload.restore_completed(&log.completed);
+                assert!(reload.restore_checkpoint(&checkpoint, "camp"));
+                if !same_area {
+                    assert!(reload.on_talk_npc("guide").is_none());
+                    reload.on_enter_area("port");
+                }
+                assert!(matches!(
+                    reload.on_talk_npc("guide"),
+                    Some(QuestEvent::StepAdvanced { .. })
+                ));
+                log = reload;
+            }
+            assert_eq!(log.step_id, 1);
+            let payout = crate::items::default_drop_policy().quest_rewards;
+            assert!(
+                matches!(log.on_enter_area("x"),Some(QuestEvent::QuestCompleted{xp,gold,..}) if xp==payout.xp_per_step && gold==payout.gold_per_step)
+            );
+            assert!(log.all_done());
+        }
+    }
+
+    #[test]
+    fn localized_lines_require_an_applicable_subtitle_and_matching_voice() {
+        let mut line = ConvLine {
+            line_id: 10,
+            speaker: 0,
+            texts: vec![
+                ("monkf".into(), "other rig".into()),
+                ("monk".into(), "class".into()),
+            ],
+            voices: vec![("monkm".into(), "player".into())],
+        };
+        let monk = HeroClass::Monk;
+        let wizard = HeroClass::Wizard;
+        assert_eq!(line.text_for(wizard), "");
+        assert_eq!(line.voice_for(wizard), "");
+        assert_eq!(line.text_for(monk), "class");
+        assert_eq!(line.voice_for(monk), "player");
+        line.speaker = 1;
+        line.texts.push(("".into(), "shared".into()));
+        line.voices = vec![
+            ("@".into(), "default".into()),
+            ("@monk".into(), "reply".into()),
+        ];
+        assert_eq!(line.text_for(monk), "class");
+        assert_eq!(line.voice_for(monk), "reply");
+        assert_eq!(line.voice_for(wizard), "default");
+        line.voices = vec![("guard".into(), "legacy".into())];
+        assert_eq!(line.voice_for(monk), "");
+        assert_eq!(line.voice_for(wizard), "legacy");
+        line.texts = vec![("f".into(), "other".into()), ("m".into(), "matched".into())];
+        line.voices = vec![("@m".into(), "matched-clip".into())];
+        assert_eq!(line.text_for(wizard), "matched");
+        assert_eq!(line.voice_for(wizard), "matched-clip");
+        line.texts.pop();
+        let conversation = Conversation {
+            sno: 1,
+            id: "example".into(),
+            npcs: vec![],
+            lines: vec![line],
+        };
+        assert!(dialogue_lines(&conversation, wizard, "hero", str::to_owned).is_empty());
+    }
+
+    #[test]
+    fn entry_checks_predecessor_and_keeps_legacy_regular_checkpoints() {
+        let mut data = sample();
+        let mut old = QuestLog::new(data.clone());
+        old.restore_completed(&["q1".into()]);
+        let regular = old.checkpoint().unwrap();
+        let gate = obj(ObjectiveKind::QuestCompleted, "q1", 1);
+        data.quests[1].first_step = ENTRY_STEP;
+        data.quests[1]
+            .steps
+            .insert(0, step(ENTRY_STEP, "", vec![(1, vec![gate])]));
+        let mut log = QuestLog::new(data.clone());
+        log.restore_completed(&["q1".into()]);
+        assert_eq!(log.step_id, 1);
+        assert!(log.restore_checkpoint(&regular, "town"));
+        data.quests.remove(0);
+        let mut missing = QuestLog::new(data.clone());
+        assert_eq!(missing.step_id, ENTRY_STEP);
+        assert!(missing.on_enter_area("x").is_none());
+        assert!(missing.on_trigger("q1").is_none());
+        let stale = missing.checkpoint().unwrap();
+        assert!(!log.restore_checkpoint(&stale, "town"));
+        assert_eq!(log.checkpoint(), Some(regular));
+        data.quests[0].steps[0].sets[0]
+            .objectives
+            .push(obj(ObjectiveKind::Talk, "guide", 1));
+        let mut partial = QuestLog::new(data);
+        partial.restore_completed(&["q1".into()]);
+        assert_eq!(partial.step_id, ENTRY_STEP);
+    }
+
+    #[test]
+    fn legacy_group_migration_restores_the_step_without_crediting_area_kills() {
+        let mut data = sample();
+        let quest = &mut data.quests[0];
+        quest.first_step = ENTRY_STEP;
+        quest.steps.insert(
+            0,
+            step(
+                ENTRY_STEP,
+                "town",
+                vec![(10, vec![obj(ObjectiveKind::Talk, "guide", 1)])],
+            ),
+        );
+        let mut lever = obj(ObjectiveKind::Interact, "lever", 1);
+        lever.id = 8;
+        let mut first = obj(ObjectiveKind::KillActor, "guard", 3);
+        first.id = 6;
+        first.area = "town".into();
+        let other = Objective {
+            target: "archer".into(),
+            needed: 1,
+            ..first.clone()
+        };
+        quest.steps[1] = step(10, "town", vec![(11, vec![first, other, lever])]);
+        let mut log = QuestLog::new(data);
+        let mut legacy = QuestCheckpoint {
+            quest_id: "q1".into(),
+            step_id: 10,
+            objectives: vec![vec![(6, 2), (8, 1)]],
+            activated_gizmos: vec!["lever".into()],
+        };
+        assert!(log.restore_checkpoint(&legacy, "town"));
+        assert_eq!(log.step_id, 10);
+        assert_eq!(
+            log.checkpoint().unwrap().objectives,
+            [vec![(6, 0), (6, 0), (8, 1)]]
+        );
+        assert_eq!(log.take_spawns("town").len(), 4);
+        for bad in [
+            vec![(6, 6), (8, 1)],
+            vec![(6, 2)],
+            vec![(8, 1), (6, 1)],
+            vec![(7, 2), (8, 1)],
+        ] {
+            legacy.objectives[0] = bad;
+            assert!(!log.restore_checkpoint(&legacy, "town"));
+        }
+        assert!(log
+            .on_defeats("town", 2, ["guard", "guard"].into_iter())
+            .is_none());
+        let partial = log.checkpoint().unwrap();
+        assert!(log.restore_checkpoint(&partial, "town"));
+        assert_eq!(log.take_spawns("town").len(), 2);
+        assert!(log
+            .on_defeats("town", 2, ["guard", "archer"].into_iter())
+            .is_some());
+        assert_eq!(log.step_id, 11);
     }
 
     #[test]

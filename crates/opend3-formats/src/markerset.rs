@@ -1,8 +1,7 @@
 //! Parser for SNO `MarkerSet` records (version 115).
 
-use crate::{
-    read_f32, read_fixed_str, read_i32, read_sno_header, read_u32, FormatError, Result, SerData,
-};
+use crate::actor::{scalar_tags, ScalarTag};
+use crate::{read_f32, read_fixed_str, read_i32, read_sno_header, FormatError, Result, SerData};
 
 pub const EXPECTED_MARKERSET_VERSION: u32 = 115;
 const MARKER_STRIDE: usize = 208;
@@ -18,7 +17,7 @@ pub struct Marker {
     pub sno_id: i32,
     pub scale: f32,
     /// Raw tag map entries `(value_type, tag_id, raw_u32)`; `value_type` 1 = f32, 2/7 = SNO/int.
-    pub tags: Vec<(i32, i32, u32)>,
+    pub tags: Vec<ScalarTag>,
 }
 
 /// Destination world SNO of a portal marker.
@@ -56,8 +55,18 @@ impl MarkerSet {
         if buf.len() < 0x24 {
             return Err(FormatError::Invalid("MarkerSet SNO too short".into()));
         }
+        if version != EXPECTED_MARKERSET_VERSION {
+            return Err(FormatError::Unsupported(format!(
+                "MarkerSet version {version}"
+            )));
+        }
         let ser = SerData::read(buf, 0x1C)?;
         let bytes = ser.slice(buf)?;
+        if !bytes.len().is_multiple_of(MARKER_STRIDE)
+            || (!bytes.is_empty() && (ser.offset < 0x14 || !ser.offset.is_multiple_of(4)))
+        {
+            return Err(FormatError::Invalid("invalid MarkerSet table".into()));
+        }
         let count = bytes.len() / MARKER_STRIDE;
         let mut markers = Vec::with_capacity(count);
         for i in 0..count {
@@ -78,26 +87,20 @@ impl MarkerSet {
             let sno_group = read_i32(bytes, p + 0xA0)?;
             let target_sno = read_i32(bytes, p + 0xA4)?;
             let ser_tags = SerData::read(bytes, p + 0xA8)?;
-            let mut scale = 1.0f32;
-            let mut tags = Vec::new();
-            if let Ok(tbytes) = ser_tags.slice(buf) {
-                if tbytes.len() >= 4 {
-                    let tcnt = read_u32(tbytes, 0)? as usize;
-                    let max_t = tcnt.min((tbytes.len() - 4) / 12);
-                    for j in 0..max_t {
-                        let tp = 4 + j * 12;
-                        let tag_type = read_i32(tbytes, tp)?;
-                        let tag_id = read_i32(tbytes, tp + 4)?;
-                        tags.push((tag_type, tag_id, read_u32(tbytes, tp + 8)?));
-                        if tag_type == 1 && tag_id == TAG_MARKER_SCALE {
-                            let s = read_f32(tbytes, tp + 8)?;
-                            if s.is_finite() && s > 0.01 && s < 100.0 {
-                                scale = s;
-                            }
-                        }
-                    }
-                }
+            if ser_tags.offset < ser.offset.saturating_add(ser.size)
+                || !ser_tags.offset.is_multiple_of(4)
+            {
+                return Err(FormatError::Invalid("invalid marker tag offset".into()));
             }
+            let tags = scalar_tags(ser_tags.slice(buf)?)?;
+            let scale = tags
+                .iter()
+                .find_map(|&(ty, id, value)| {
+                    let scale = f32::from_bits(value);
+                    (ty == 1 && id == TAG_MARKER_SCALE && scale > 0.01 && scale < 100.0)
+                        .then_some(scale)
+                })
+                .unwrap_or(1.0);
             markers.push(Marker {
                 name,
                 marker_type,
@@ -114,5 +117,53 @@ impl MarkerSet {
             sno_id,
             markers,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_tags_cannot_drop_a_placement_override() {
+        const ROW: usize = 0x24;
+        const MAP: usize = ROW + MARKER_STRIDE;
+        let mut buf = vec![0u8; MAP];
+        buf[..4].copy_from_slice(&crate::SNO_MAGIC.to_le_bytes());
+        buf[4..8].copy_from_slice(&EXPECTED_MARKERSET_VERSION.to_le_bytes());
+        buf[0x1c] = (ROW - 16) as u8;
+        buf[0x20] = MARKER_STRIDE as u8;
+        buf[ROW + 0xa8] = (MAP - 16) as u8;
+        buf[ROW + 0xac] = 40;
+        for word in [
+            3,
+            1,
+            0x80000,
+            1.5f32.to_bits(),
+            5,
+            0x8020e,
+            7,
+            2,
+            0x82010,
+            41,
+        ] {
+            buf.extend(word.to_le_bytes());
+        }
+        let set = MarkerSet::parse(&buf).unwrap();
+        assert_eq!(set.markers[0].scale, 1.5);
+        assert_eq!(set.markers[0].tag_sno(0x82010), Some(41));
+        assert!(MarkerSet::parse(&buf[..buf.len() - 1]).is_err());
+        for (at, value) in [
+            (MAP, 2),
+            (MAP, 4),
+            (ROW + 0xac, 28),
+            (ROW + 0xa8, 8),
+            (0x20, 207),
+            (4, 0),
+        ] {
+            let mut bad = buf.clone();
+            bad[at] = value;
+            assert!(MarkerSet::parse(&bad).is_err());
+        }
     }
 }
