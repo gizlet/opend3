@@ -235,6 +235,7 @@ impl HeroClass {
                 power_sno: sno,
                 casts: Default::default(),
                 elements: None,
+                hits: [None; 6],
                 name,
                 short_name,
                 resource_delta: res_delta,
@@ -828,6 +829,7 @@ impl HeroClass {
                 power_sno: sno,
                 casts: Default::default(),
                 elements: None,
+                hits: [None; 6],
                 name,
                 short_name,
                 resource_delta: res_delta,
@@ -1158,6 +1160,16 @@ pub enum SkillEffect {
 }
 
 impl SkillEffect {
+    pub fn single_hit(self) -> bool {
+        matches!(
+            self,
+            Self::MeleeCone { .. }
+                | Self::Dash { .. }
+                | Self::CrowdControl { .. }
+                | Self::Projectile { count: 1, .. }
+        )
+    }
+
     pub const fn kind_label_zh(self) -> &'static str {
         match self {
             Self::MeleeCone { .. } => "近战扇形",
@@ -1204,6 +1216,21 @@ pub struct CastValues {
     pub cooldown: Option<f32>,
 }
 
+/// Coefficient of one direct weapon hit. Do not apply this to a tick or
+/// individual members of a volley. Keep the original formula index for audit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeaponHit {
+    pub formula: u8,
+    pub coefficient: f32,
+}
+
+impl WeaponHit {
+    pub fn valid(self) -> bool {
+        // Same supported numeric interval as the existing formula evaluator.
+        self.formula < 64 && (0.25..=12.).contains(&self.coefficient)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SkillSpec {
     pub power_sno: i32,
@@ -1211,6 +1238,7 @@ pub struct SkillSpec {
     pub casts: [CastValues; 6],
     /// Physical, fire, lightning, cold, poison, arcane or holy, by variant.
     pub elements: Option<[u8; 6]>,
+    pub hits: [Option<WeaponHit>; 6],
     pub name: String,
     pub short_name: String,
     /// Positive generates resource on cast/hit; negative consumes resource on cast.
@@ -1233,6 +1261,17 @@ pub struct SkillSpec {
 }
 
 impl SkillSpec {
+    pub fn weapon_hit(&self, rune: u8) -> Option<WeaponHit> {
+        if !self.effect.single_hit() {
+            return None;
+        }
+        self.hits
+            .get(usize::from(rune))
+            .copied()
+            .flatten()
+            .filter(|v| v.valid())
+    }
+
     pub fn element(&self, rune: u8) -> Option<usize> {
         if let Some(row) = self.elements {
             let code = usize::from(*row.get(usize::from(rune)).unwrap_or(&row[0]));
@@ -1783,6 +1822,7 @@ pub fn synthesize_skill_spec(
         power_sno,
         casts: Default::default(),
         elements: None,
+        hits: [None; 6],
         name,
         short_name,
         resource_delta: res_delta,

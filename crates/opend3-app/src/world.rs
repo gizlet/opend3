@@ -854,6 +854,7 @@ pub(crate) fn run_session(
     let monster_stats = monster_table(pack);
     let (cast_inputs, discipline) = pack.catalog.cast_data()?;
     let elements = pack.catalog.skill_elements()?;
+    let hits = pack.catalog.weapon_hits()?;
     let mut resource_limits = [0.; 7];
     if !cast_inputs.is_empty() {
         for h in pack.catalog.heroes() {
@@ -885,7 +886,17 @@ pub(crate) fn run_session(
                 .into_iter()
                 .map(|p| (p.sno_id, p.display_name))
                 .collect();
-            let pools = build_hero_skill_pools(pack, &pnames, &cast_inputs, &elements);
+            let pools = build_hero_skill_pools(pack, &pnames, &cast_inputs, &elements, &hits);
+            let mut installed_hits = HashSet::new();
+            for skill in pools.values().flat_map(|(active, _)| active) {
+                if skill.hits.iter().any(Option::is_some) && !installed_hits.insert(skill.power_sno)
+                {
+                    return Err("WHIT references an ambiguous active skill".into());
+                }
+            }
+            if installed_hits.len() != hits.len() {
+                return Err("WHIT references an unknown or incompatible active skill".into());
+            }
             if pools
                 .values()
                 .flat_map(|(active, _)| active)
@@ -1283,13 +1294,14 @@ pub(crate) fn run_session(
             .filter(|s| !s.dmg_formula.is_empty())
             .count();
         println!(
-            "PASS --test-skills-all | classes=7 active_skills={skills_tested} passives={passives_seen} rune_swaps={rune_swaps} formulas={formulas_present} max_dmg={max_dmg:.0} cast_inputs={} costs={} first_hits={} cooldowns={} secondary_skills={} element_rows={}",
+            "PASS --test-skills-all | classes=7 active_skills={skills_tested} passives={passives_seen} rune_swaps={rune_swaps} formulas={formulas_present} max_dmg={max_dmg:.0} cast_inputs={} costs={} first_hits={} cooldowns={} secondary_skills={} element_rows={} direct_hit_variants={}",
             cast_inputs.len(),
             cast_inputs.values().filter(|v| v[0].cost.is_some()).count(),
             cast_inputs.values().filter(|v| v[0].first_hit.is_some()).count(),
             cast_inputs.values().filter(|v| v[0].cooldown.is_some()).count(),
             discipline.as_ref().map_or(0, |d| d.powers.len()),
             elements.len(),
+            hits.values().flatten().flatten().count(),
         );
         return Ok(());
     }
@@ -6776,6 +6788,7 @@ fn build_hero_skill_pools(
     power_names: &HashMap<i32, String>,
     cast_inputs: &opend3_pack::model::casts::CastTable,
     elements: &opend3_pack::model::runes::Elements,
+    hits: &opend3_pack::model::hits::HitTable,
 ) -> HashMap<HeroClass, (Vec<SkillSpec>, Vec<PassiveSpec>)> {
     let entries = pack.catalog.skill_catalog();
     let mut out = HashMap::new();
@@ -6812,6 +6825,11 @@ fn build_hero_skill_pools(
                     e.sf_scalars,
                 );
                 skill.elements = elements.get(&e.power_sno).copied();
+                if skill.effect.single_hit() {
+                    if let Some(row) = hits.get(&e.power_sno) {
+                        skill.hits = *row;
+                    }
+                }
                 if let Some(values) = cast_inputs.get(&e.power_sno) {
                     skill.casts = *values;
                 }

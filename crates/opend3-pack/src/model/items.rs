@@ -118,6 +118,7 @@ pub struct Economy {
     /// Identical cast inputs are used for modifier eligibility and gameplay.
     pub cast_inputs: super::casts::CastTable,
     pub runes: super::runes::RuneData,
+    pub hits: super::hits::HitTable,
     pub discipline: Option<opend3_sim::combat::Discipline>,
     pub affixes: Vec<AffixData>,
     pub recipes: Vec<RecipeData>,
@@ -522,13 +523,11 @@ pub fn build_economy_with_recipe_rules(
     let mut seen_hunter = false;
     let mut active_refs = BTreeSet::new();
     let mut runes = super::runes::RuneData::default();
-    let rune_names = super::runes::names(arc);
-    let power_strings = arc
-        .read_sno(crate::catalog::POWERS_STRINGLIST_SNO)
-        .ok()
-        .and_then(|raw| StringList::parse(&raw).ok())
-        .map(|sl| sl.to_map())
-        .unwrap_or_default();
+    let rune_text = super::runes::attributes(arc);
+    let power_strings = super::runes::texts(arc, crate::catalog::POWERS_STRINGLIST_SNO);
+    let zh_cn = arc
+        .active_locale()
+        .is_some_and(|v| v.eq_ignore_ascii_case("zhCN"));
     let mut recipe_rows: Vec<(RecipeRow, u8)> = Vec::new();
     let mut socket_rows: Vec<SocketedEffectRow> = Vec::new();
     let mut excluded = Category::new("excluded_recipes");
@@ -618,7 +617,7 @@ pub fn build_economy_with_recipe_rules(
                         else {
                             continue;
                         };
-                        runes.add(&power, a.power_sno, &e.name, &rune_names);
+                        runes.add(&power, a.power_sno, &e.name, &rune_text);
                         let name = if power.name.is_empty() {
                             &e.name
                         } else {
@@ -654,12 +653,17 @@ pub fn build_economy_with_recipe_rules(
                         {
                             continue;
                         }
-                        spec.casts = super::casts::compile(
-                            &power,
-                            cls,
-                            &spec,
-                            power_strings.get(&key).map_or("", String::as_str),
-                        );
+                        let description = power_strings.get(&key).map_or("", String::as_str);
+                        spec.casts = super::casts::compile(&power, cls, &spec, description);
+                        if zh_cn {
+                            spec.hits = super::hits::compile(
+                                &power,
+                                &spec,
+                                &e.name,
+                                description,
+                                &rune_text,
+                            );
+                        }
                         active_skills.insert(a.power_sno, spec);
                     }
                 }
@@ -1196,6 +1200,7 @@ pub fn build_economy_with_recipe_rules(
     let discipline = discipline.filter(|d| !d.powers.is_empty());
     let [casts, costs, gains, cooldowns] = super::casts::coverage(&active_refs, &active_skills);
     let [elements, names] = runes.coverage(&active_refs);
+    let (hits, hit_coverage) = super::hits::coverage(&active_refs, &active_skills);
     let cast_inputs = active_skills
         .iter()
         .filter(|(_, s)| s.casts[0] != Default::default())
@@ -1206,6 +1211,7 @@ pub fn build_economy_with_recipe_rules(
         sets,
         cast_inputs,
         runes,
+        hits,
         discipline,
         affixes,
         recipes,
@@ -1239,6 +1245,7 @@ pub fn build_economy_with_recipe_rules(
             cooldowns,
             elements,
             names,
+            hit_coverage,
             excluded_sets,
             excluded_items,
             excluded_affixes,

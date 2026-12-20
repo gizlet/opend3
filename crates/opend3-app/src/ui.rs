@@ -1465,12 +1465,23 @@ pub fn draw_modal_panel(
                 [242, 206, 98, 255],
             );
             iy += 13.0 * scale;
-            if !sk.dmg_formula.is_empty() {
+            let source = if let Some(hit) = sk.weapon_hit(active_rune) {
+                Some(format!(
+                    "武器伤害 {:.1}% · SF_{}",
+                    hit.coefficient * 100.,
+                    hit.formula
+                ))
+            } else if !sk.dmg_formula.is_empty() {
+                Some(format!("估算 · {}", truncate_chars(&sk.dmg_formula, 26)))
+            } else {
+                None
+            };
+            if let Some(source) = source {
                 hud.text(
                     right_x + 8.0 * scale,
                     iy,
                     sc * 0.64,
-                    &format!("公式: {}", truncate_chars(&sk.dmg_formula, 26)),
+                    &source,
                     [146, 204, 232, 235],
                 );
                 iy += 11.5 * scale;
