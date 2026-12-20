@@ -57,6 +57,8 @@ pub struct ObjectivePlan {
     pub sno2: i32,
     /// Signed GameBalance ID. Only -1 is the empty sentinel.
     pub gbid: i32,
+    /// Signed item reference in the final condition fields, if present.
+    pub condition_item: i32,
     pub trigger: String,
     pub text: String,
 }
@@ -187,6 +189,7 @@ fn objective_record(b: &[u8], at: usize, text: &HashMap<String, String>) -> Opti
         group2: o[6],
         sno2: o[7],
         gbid: o[8],
+        condition_item: read_i32(b, at + 80).ok()?,
         trigger,
         text: text
             .get(&format!("objective{}desc", o[0]))
@@ -575,11 +578,15 @@ mod tests {
     fn signed_item_and_bounded_event_name() {
         let mut b = [0u8; 96];
         b[32..36].copy_from_slice(&(-42i32).to_le_bytes());
+        b[80..84].copy_from_slice(&(-123i32).to_le_bytes());
         b[48..52].copy_from_slice(&88i32.to_le_bytes());
         b[52..56].copy_from_slice(&8i32.to_le_bytes());
         b[88..].copy_from_slice(b"switch\0x");
         let o = objective_record(&b, 0, &HashMap::new()).unwrap();
-        assert_eq!((o.gbid, o.trigger.as_str()), (-42, "switch"));
+        assert_eq!(
+            (o.gbid, o.condition_item, o.trigger.as_str()),
+            (-42, -123, "switch")
+        );
         b[52] = 9;
         assert!(objective_record(&b, 0, &HashMap::new())
             .unwrap()

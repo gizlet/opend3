@@ -103,15 +103,30 @@ fn walk_to(
             }
             let speed = opend3_sim::combat::HERO_BASE_SPEED
                 * (hero.move_speed_mult + hero.buff_speed_bonus).clamp(0.8, 2.05);
+            let before = hero.pos;
+            let dt = (d / speed).min(1. / 30.);
             world.step(CombatInput {
                 move_x: (waypoint[0] - hero.pos[0]) / d,
                 move_y: (waypoint[1] - hero.pos[1]) / d,
-                dt: (d / speed).min(1. / 30.),
+                dt,
                 ..Default::default()
             });
             ticks += 1;
             if stop(world) {
                 return Ok(ticks);
+            }
+            // A sub-frame approach can start during hit stop, attack recovery
+            // or immobilization. If no movement occurred, let the rest of the
+            // frame elapse with neutral input. Keep the same waypoint and bounds.
+            if before == world.hero.pos && dt < 1. / 30. {
+                world.step(CombatInput {
+                    dt: 1. / 30. - dt,
+                    ..Default::default()
+                });
+                ticks += 1;
+                if stop(world) {
+                    return Ok(ticks);
+                }
             }
         }
         if distance(world.hero.pos, waypoint) >= 0.05
@@ -479,6 +494,11 @@ impl Driver<'_> {
                         Some(self.world.hero.clone()),
                     );
                     next.set_safe(crate::areas::dir().flags(area).safe);
+                    if let Err(e) =
+                        crate::world::load_quest_props(&mut next, &qlog.story, &self.gizmos)
+                    {
+                        self.t.problems.push(e);
+                    }
                     next.monster_loadouts = crate::areas::dir().loadouts(self.pack);
                     next.drop_policy = self.world.drop_policy.clone();
                     next.exp_table = std::mem::take(&mut self.world.exp_table);
@@ -686,6 +706,57 @@ impl Driver<'_> {
                 ))
             }
         }
+    }
+
+    fn destroy_target(&mut self, log: &mut QuestLog) -> Result<Option<QuestEvent>, String> {
+        let world = &mut self.world;
+        world.sync_quest_props(log);
+        let target = world
+            .interact_props
+            .iter()
+            .find(|p| !p.opened && p.quest_marker.is_some())
+            .ok_or("missing active destructible")?;
+        let pos = target.pos;
+        let key = target.quest_marker.clone().unwrap();
+        if log.wants_gizmo(&key)
+            || !self
+                .pack
+                .world
+                .read_appearance(target.app_sno)
+                .is_ok_and(|a| !a.submeshes.is_empty())
+        {
+            return Err(format!("invalid destructible {key}"));
+        }
+        let ticks = walk_to(world, pos, |w| {
+            !w.destroyed_markers.is_empty() || distance(w.hero.pos, pos) < 5.
+        })?;
+        *self.t.actions.entry("walk_ticks").or_default() += ticks;
+        for _ in 0..300 {
+            if !world.destroyed_markers.is_empty() {
+                break;
+            }
+            world.step(CombatInput {
+                cleave_pressed: true,
+                cleave_held: true,
+                dt: 1. / 30.,
+                ..Default::default()
+            });
+        }
+        let hits = std::mem::take(&mut world.destroyed_markers);
+        if hits.is_empty()
+            || !world.hero.is_alive()
+            || !hits.iter().all(|id| log.wants_destruction(&self.area, id))
+        {
+            return Err(format!("missing damage event for {key}"));
+        }
+        *self.t.actions.entry("destroyed_props").or_default() += hits.len();
+        println!(
+            "  break {} @ {} hits={} ticks={ticks}",
+            hits.join(","),
+            self.area,
+            hits.len()
+        );
+        Ok(log.on_destroyed(&self.area, hits.iter().map(String::as_str)))
     }
 
     /// Act on the first open objective of the active step; returns the event it caused.
@@ -898,6 +969,13 @@ impl Driver<'_> {
                 *self.t.actions.entry(action).or_default() += 1;
                 qlog.on_interact_gizmo(&gid)
             }
+            ObjectiveKind::DestroyProp => match self.destroy_target(qlog) {
+                Ok(event) => event,
+                Err(e) => {
+                    self.t.problems.push(e);
+                    None
+                }
+            },
             ObjectiveKind::KillActor | ObjectiveKind::KillCount => {
                 self.spawns.extend(qlog.take_spawns(&area));
                 let i = self.spawns.iter().position(|req| match req {
@@ -1326,6 +1404,99 @@ mod tests {
         h.shield_hp = 0.;
         h.skill_cds[4] = 2.;
         assert!(!use_support(h, 4, true));
+    }
+
+    #[test]
+    fn short_final_approach_advances_time_while_movement_is_locked() {
+        let mut world = encounter(0, 1.);
+        let [x, y, z] = world.hero.pos;
+        world.hero.pos = [x + 0.056, y, z];
+        world.hero.root_timer = 0.60;
+        let ticks = walk_to(&mut world, [x, y, z], |_| false).unwrap();
+        assert!(ticks >= 18);
+        assert_eq!(world.hero.root_timer, 0.);
+        assert!(distance(world.hero.pos, [x, y, z]) < 0.05);
+        world.hero.pos = [x + 0.056, y, z];
+        world.hero.root_timer = 10.;
+        assert!(walk_to(&mut world, [x, y, z], |_| false).is_err());
+    }
+
+    #[test]
+    fn combat_breaks_only_active_markers_and_resume_keeps_the_survivor() {
+        use crate::world::load_quest_props;
+        use opend3_sim::story::{Objective, ObjectiveSet, Quest, Step};
+        let story = Story {
+            quests: vec![Quest {
+                id: "q".into(),
+                sno: 1,
+                act: 1,
+                title: String::new(),
+                description: String::new(),
+                first_step: 1,
+                steps: vec![Step {
+                    id: 1,
+                    title: String::new(),
+                    area: "test".into(),
+                    sets: vec![ObjectiveSet {
+                        next_step: -1,
+                        objectives: vec![Objective {
+                            id: 2,
+                            kind: ObjectiveKind::DestroyProp,
+                            scene: None,
+                            area: "test".into(),
+                            target: "target".into(),
+                            needed: 2,
+                            optional: false,
+                            approximation: String::new(),
+                            conversation: -1,
+                            text: String::new(),
+                        }],
+                    }],
+                }],
+            }],
+            conversations: vec![],
+        };
+        let mut world = encounter(0, 1.);
+        let [x, y, z] = world.hero.pos;
+        let marker = |index, pos| PackedGizmo {
+            id: format!("target#{index}"),
+            area_id: "test".into(),
+            name: String::new(),
+            pos,
+            app_sno: 42,
+            volumes: vec![],
+        };
+        let props = [marker(1, [x - 41., y, z]), marker(2, [x + 5., y, z])];
+        assert!(load_quest_props(&mut encounter(0, 1.), &story, &props[..1]).is_err());
+        let duplicate = [props[0].clone(), props[1].clone(), props[1].clone()];
+        assert!(load_quest_props(&mut encounter(0, 1.), &story, &duplicate).is_err());
+        load_quest_props(&mut world, &story, &props).unwrap();
+        let mut log = QuestLog::new(story.clone());
+        world.sync_quest_props(&log);
+        assert!(world.interact_props.iter().all(|p| p.opened));
+        log.on_enter_area("test");
+        world.sync_quest_props(&log);
+        for _ in 0..60 {
+            world.step(CombatInput {
+                cleave_held: true,
+                cleave_pressed: true,
+                dt: 1. / 30.,
+                ..Default::default()
+            });
+            if !world.destroyed_markers.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(world.destroyed_markers, ["target#2"]);
+        assert!(log
+            .on_destroyed("test", world.destroyed_markers.iter().map(String::as_str))
+            .is_none());
+        let saved = log.checkpoint().unwrap();
+        let mut resumed = QuestLog::new(story);
+        assert!(resumed.restore_checkpoint(&saved, "test"));
+        world.sync_quest_props(&resumed);
+        assert!(!world.interact_props[0].opened && world.interact_props[1].opened);
+        assert!(world.drops.is_empty() && world.recent_kills == 0);
     }
 
     #[test]
