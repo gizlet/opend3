@@ -85,6 +85,8 @@ pub enum WorldSource {
 }
 
 struct PropInstance {
+    /// Index in the current area's stable NPC list for step-only speakers.
+    step_speaker: Option<usize>,
     app_sno: i32,
     model: Mat4,
     pos: [f32; 3],
@@ -170,6 +172,7 @@ pub(crate) fn prepare_area_with_seed(
                     .iter()
                     .enumerate()
                     .map(|(i, p)| PropInstance {
+                        step_speaker: None,
                         app_sno: p.app_sno,
                         model: from_quat_pos_scale(p.quat_xyzw, p.pos, p.scale),
                         pos: p.pos,
@@ -282,6 +285,7 @@ fn prepare_drlg_area(
             for (i, p) in tile_props.iter().enumerate() {
                 let wp = [p.pos[0] + ox, p.pos[1] + oy, p.pos[2]];
                 props.push(PropInstance {
+                    step_speaker: None,
                     app_sno: p.app_sno,
                     model: from_quat_pos_scale(p.quat_xyzw, wp, p.scale),
                     pos: wp,
@@ -609,6 +613,7 @@ fn load_area_from_meta(
         for (ni, npc) in npcs.iter().enumerate() {
             if npc.area_id == world.area_id && npc.app_sno > 0 && !npc.placed_at_runtime() {
                 meta.props.push(PropInstance {
+                    step_speaker: (npc.role == npc_role::STEP_SPEAKER).then_some(ni),
                     app_sno: npc.app_sno,
                     model: from_quat_pos_scale(rotation_z(npc.yaw), npc.pos, 1.0),
                     pos: npc.pos,
@@ -625,6 +630,7 @@ fn load_area_from_meta(
                 && !story.is_breakable(&gz.area_id, &gz.id)
             {
                 meta.props.push(PropInstance {
+                    step_speaker: None,
                     app_sno: gz.app_sno,
                     model: from_quat_pos_scale(rotation_z(0.0), gz.pos, 1.0),
                     pos: gz.pos,
@@ -4058,6 +4064,11 @@ fn render_frame(
     }
 
     for (pi, p) in area_gpu.props.iter().enumerate() {
+        if p.step_speaker
+            .is_some_and(|i| !town_npcs.get(i).is_some_and(|n| npc_visible(n, qlog)))
+        {
+            continue;
+        }
         if let Some(inst) = area_gpu.npc_skins.get(&pi) {
             draws.push(DrawCall {
                 appearance: &inst.appearance,
@@ -4460,7 +4471,7 @@ fn render_frame(
         }
     }
     for npc in town_npcs {
-        if npc.area_id == world.area_id {
+        if npc.area_id == world.area_id && npc_visible(npc, qlog) {
             let col = if npc.role == npc_role::BLACKSMITH {
                 [1.0, 0.72, 0.25, 0.42 + pulse * 0.16]
             } else if npc.role == npc_role::QUEST_GIVER {
@@ -5915,6 +5926,10 @@ pub(crate) enum Interaction<'a> {
 }
 
 /// The same target must win in the client and the headless input driver.
+pub(crate) fn npc_visible(npc: &PackedTownNpc, log: &QuestLog) -> bool {
+    npc.role != npc_role::STEP_SPEAKER || log.talk_conversation(&npc.id).is_some()
+}
+
 /// Give active objectives priority, then use actual distance, not catalog order.
 pub(crate) fn interaction_at<'a>(
     npcs: &'a [PackedTownNpc],
@@ -5926,7 +5941,12 @@ pub(crate) fn interaction_at<'a>(
     let dist = |p: [f32; 3]| (p[0] - pos[0]).powi(2) + (p[1] - pos[1]).powi(2);
     let active = npcs
         .iter()
-        .filter(|n| n.area_id == area && dist(n.pos) < 18. * 18. && log.npc_marker(&n.id).is_some())
+        .filter(|n| {
+            n.area_id == area
+                && dist(n.pos) < 18. * 18.
+                && log.npc_marker(&n.id).is_some()
+                && npc_visible(n, log)
+        })
         .min_by(|a, b| dist(a.pos).total_cmp(&dist(b.pos)));
     let gizmo = find_nearby_gizmo(gizmos, area, pos, 18., log);
     match (active, gizmo) {
@@ -5946,7 +5966,7 @@ fn find_nearby_npc<'a>(
     let mut best = None;
     let mut best_d2 = max_dist * max_dist;
     for n in npcs {
-        if n.area_id != area_id {
+        if n.area_id != area_id || n.role == npc_role::STEP_SPEAKER {
             continue;
         }
         let d2 = (n.pos[0] - pos[0]).powi(2) + (n.pos[1] - pos[1]).powi(2);

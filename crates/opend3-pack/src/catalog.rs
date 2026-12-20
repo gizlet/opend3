@@ -102,6 +102,8 @@ pub mod npc_role {
     pub const QUEST_GIVER: u8 = 3;
     pub const JEWELER: u8 = 4;
     pub const MYSTIC: u8 = 5;
+    /// A placed speaker only available during the matching talk objective.
+    pub const STEP_SPEAKER: u8 = 6;
 }
 
 #[derive(Clone, Debug, PartialEq)]
