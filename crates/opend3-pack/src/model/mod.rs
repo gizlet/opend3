@@ -20,6 +20,7 @@ pub mod powers;
 mod quest_grid;
 pub mod quests;
 pub mod resolve;
+pub mod runes;
 pub mod scenes;
 pub mod story;
 

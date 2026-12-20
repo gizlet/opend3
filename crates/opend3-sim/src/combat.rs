@@ -603,14 +603,9 @@ impl HeroSim {
         let env = self.formula_env(spec, rune);
         let f_mult = eval_power_damage_mult(&spec.dmg_formula, &env, fallback);
         let (_, r_dmg, _, _, _) = rune_modifier(rune, spec.color);
-        // Only the first three rune_modifier entries specify a single element.
-        // Snapshot the skill bonus at cast time, before the target is known.
-        let element = match rune {
-            1 => Some(FIRE),
-            2 => Some(COLD),
-            3 => Some(LIGHTNING),
-            _ => None,
-        };
+        // Resolve the element against this power and the paid rune, including
+        // an explicit physical base. The target's elite multiplier applies later.
+        let element = spec.element(rune);
         (f_mult * r_dmg).clamp(0.4, 6.0)
             * self.stats.damage_multiplier(false, element)
             * (1. + self.bonuses(spec).damage_pct * 0.01).max(0.)
@@ -620,7 +615,7 @@ impl HeroSim {
         let Some(sk) = self.skills.get(slot) else {
             return self.class.accent_rgba();
         };
-        rune_modifier(self.skill_runes[slot], sk.color).0
+        sk.rune_style(self.skill_runes[slot]).0
     }
 
     /// Compute Switch-style green/red comparison percentages (`伤害 / 坚韧 / 恢复`) if `item`
@@ -1109,7 +1104,6 @@ pub struct FxRing {
 
 // GameBalance indices used by DerivedStats.
 const FIRE: usize = 1;
-const LIGHTNING: usize = 2;
 const COLD: usize = 3;
 const ARCANE: usize = 5;
 
@@ -2843,7 +2837,7 @@ impl CombatWorld {
                 self.hero.discounted_base(channel, HERO_WW_MIN_FURY)
             };
             let rune = self.hero.skill_runes[1];
-            let (color, _, _, r_rad, _) = rune_modifier(rune, self.hero.skills[1].color);
+            let (color, _, _, r_rad, _) = self.hero.skills[1].rune_style(rune);
             let can_ch =
                 input.whirlwind_held && self.hero.fury >= self.hero.stats.resource_cost(minimum);
             if can_ch {
@@ -3126,7 +3120,7 @@ impl CombatWorld {
         let hpos = self.hero.pos;
         let fx = self.hero.yaw.cos();
         let fy = self.hero.yaw.sin();
-        let (c, _, _, r_rad, _) = rune_modifier(rune, spec.color);
+        let (c, _, _, r_rad, _) = spec.rune_style(rune);
         match spec.effect {
             SkillEffect::MeleeCone {
                 range,
@@ -7111,6 +7105,24 @@ mod damage_tests {
         assert_eq!(w.procs_fired, 1);
         assert!((180.0..=220.0).contains(&(1000. - w.monsters[0].hp)));
         assert!((90.0..=110.0).contains(&(1000. - w.monsters[1].hp)));
+    }
+
+    #[test]
+    fn elemental_gear_tracks_the_source_variant_even_for_base_and_late_runes() {
+        let mut hero = HeroSim::new([0.; 3]);
+        let mut skill = hero.skills[0].clone();
+        skill.elements = Some([0, 4, 1, 5, 6, 2]);
+        let labels = ["物理", "毒素", "火焰", "奥术", "神圣", "闪电"];
+        for (rune, expected) in [0, 4, 1, 5, 6, 2].into_iter().enumerate() {
+            assert_eq!(skill.rune_style(rune as u8).4, labels[rune]);
+            for i in 0..7 {
+                hero.stats.element_damage = [0.; 7];
+                hero.stats.element_damage[i] = 50.;
+                let scale = rune_modifier(rune as u8, skill.color).1;
+                let actual = hero.skill_damage_mult(&skill, rune as u8, 1.);
+                assert!((actual - scale * if i == expected { 1.5 } else { 1. }).abs() < 1e-5);
+            }
+        }
     }
 
     #[test]

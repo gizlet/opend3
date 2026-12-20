@@ -12,7 +12,7 @@ use opend3_sim::items::{
     EQUIP_SLOT_COUNT,
 };
 use opend3_sim::quest::{LoreEntry, QuestLog};
-use opend3_sim::skills::{rune_modifier, HeroClass, PassiveSpec, ACTIVE_SKILL_SLOTS};
+use opend3_sim::skills::{HeroClass, PassiveSpec, ACTIVE_SKILL_SLOTS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiPanel {
@@ -1398,7 +1398,7 @@ pub fn draw_modal_panel(
             .or_else(|| world.hero.skills.get(ui.skill_slot));
         if let Some(sk) = sk_opt {
             let active_rune = world.hero.skill_runes[ui.skill_slot.min(ACTIVE_SKILL_SLOTS - 1)];
-            let (rcol, _, _, _, rel) = rune_modifier(active_rune, sk.color);
+            let (rcol, _, _, _, rel) = sk.rune_style(active_rune);
             let icon_r = 16.0 * scale;
             let has_ic = draw_round_skill_icon(
                 hud,
@@ -1496,7 +1496,7 @@ pub fn draw_modal_panel(
             const LETTERS: [&str; 5] = ["A", "B", "C", "D", "E"];
             for (ri, rname) in sk.rune_names.iter().enumerate() {
                 let is_act = active_rune as usize == ri + 1;
-                let (rc, _, _, _, rtag) = rune_modifier((ri + 1) as u8, sk.color);
+                let (rc, _, _, _, rtag) = sk.rune_style((ri + 1) as u8);
                 let col = if is_act {
                     [255, 244, 176, 255]
                 } else {
