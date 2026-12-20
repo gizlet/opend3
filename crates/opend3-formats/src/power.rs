@@ -30,9 +30,22 @@ pub struct Power {
     pub icon_normal: i32,
     pub icon_mouseover: i32,
     pub icon_inactive: i32,
+    /// Inferred v1712 resource selector. The fixed field precedes variable tag data.
+    pub secondary_resource: Option<bool>,
     pub general_tags: Vec<TagEntry>,
     pub rune_tags: [Vec<TagEntry>; 5],
     pub extra_tag_count: usize,
+}
+
+fn resource_selector(buf: &[u8], version: u32, tags: usize) -> Option<bool> {
+    if version != EXPECTED_POWER_VERSION || tags < 0x330 {
+        return None;
+    }
+    match read_i32(buf, 0x10 + 0x32c).ok()? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
 }
 
 impl Power {
@@ -42,7 +55,9 @@ impl Power {
             return Err(FormatError::Invalid("Power SNO too short".into()));
         }
         let name = read_fixed_str(buf, 0x10 + 0x0C, 64)?;
-        let general_slice = SerData::read(buf, 0x10 + 0x60)?.slice(buf)?;
+        let general = SerData::read(buf, 0x10 + 0x60)?;
+        let secondary_resource = resource_selector(buf, version, general.offset as usize);
+        let general_slice = general.slice(buf)?;
         let general_tags = parse_tagmap(general_slice)?;
 
         let mut extra_tag_count = 0usize;
@@ -78,6 +93,7 @@ impl Power {
             icon_normal,
             icon_mouseover,
             icon_inactive,
+            secondary_resource,
             general_tags,
             rune_tags,
             extra_tag_count,
@@ -242,6 +258,20 @@ pub fn parse_tagmap(sub: &[u8]) -> Result<Vec<TagEntry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selector_requires_a_known_header_and_boolean_word() {
+        let mut buf = [0u8; 0x340];
+        let v = EXPECTED_POWER_VERSION;
+        assert_eq!(resource_selector(&buf, v, 0x464), Some(false));
+        buf[0x33c] = 1;
+        assert_eq!(resource_selector(&buf, v, 0x464), Some(true));
+        assert_eq!(resource_selector(&buf, v, 0x32c), None);
+        assert_eq!(resource_selector(&buf[..0x33f], v, 0x464), None);
+        assert_eq!(resource_selector(&buf, v + 1, 0x464), None);
+        buf[0x33c] = 2;
+        assert_eq!(resource_selector(&buf, v, 0x464), None);
+    }
 
     #[test]
     fn rejects_partial_counts_and_truncated_tag_values() {

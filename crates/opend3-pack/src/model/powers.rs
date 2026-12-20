@@ -370,6 +370,7 @@ mod tests {
 
     fn power(tags: Vec<(u32, TagValue)>) -> Power {
         Power {
+            secondary_resource: None,
             version: 0,
             sno_id: 1,
             name: String::new(),

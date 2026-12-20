@@ -2767,7 +2767,7 @@ pub fn collect_game_catalog(
     catalog.set_skillkits(&skillkits);
     catalog.set_powers(&powers);
     catalog.set_skill_catalog(&skill_catalog);
-    catalog.set_cast_inputs(&economy.cast_inputs);
+    catalog.set_cast_inputs(&economy.cast_inputs, economy.discipline.as_ref());
     catalog.set_monster_affixes(&monster_affixes);
     catalog.set_lore(&lore);
     catalog.set_bosses(&bosses);
