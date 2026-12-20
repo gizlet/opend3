@@ -1659,6 +1659,7 @@ mod tests {
         use opend3_sim::story::{Objective, ObjectiveKind, ObjectiveSet, Quest, Step};
         let obj = |id, kind, target: &str, approximation: &str| Objective {
             scene: None,
+            sites: Vec::new(),
             id,
             kind,
             target: target.into(),
