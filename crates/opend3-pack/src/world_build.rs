@@ -5,7 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use opend3_formats::casc::CascArchive;
 use opend3_formats::scene::Scene;
-use opend3_sim::drlg::{generate_connected_dungeon, ConnectedDungeon, DrlgTileDef};
+use opend3_sim::drlg::{generate_with_exits, ConnectedDungeon, DrlgTileDef};
+
+mod quest_rooms;
+pub use quest_rooms::quest_exits;
+pub(crate) use quest_rooms::{pack_quest_rooms, verify_quest_rooms};
 
 use crate::archive::{PackedArea, PackedProp, PackedTile};
 use crate::catalog::{portal_kind, PackedDrlgPoolTile, PackedPortal, PackedWorldNode};
@@ -40,7 +44,18 @@ pub fn generate_packed_dungeon(
     seed: u64,
     rooms: usize,
 ) -> Result<ConnectedDungeon, String> {
-    generate_connected_dungeon(pool, seed, rooms, |def| {
+    generate_area_dungeon(world, pool, &[], seed, rooms)
+}
+
+/// Additional exits are scoped to a single area, outside the shared family pool.
+pub fn generate_area_dungeon(
+    world: &crate::WorldPack,
+    pool: &[DrlgTileDef],
+    exits: &[DrlgTileDef],
+    seed: u64,
+    rooms: usize,
+) -> Result<ConnectedDungeon, String> {
+    generate_with_exits(pool, exits, seed, rooms, |def| {
         let area = world.read_area(&def.area_key).map_err(|e| e.to_string())?;
         let tile = area
             .tiles
@@ -65,7 +80,7 @@ pub fn build_world(
     needed_apps: &mut BTreeMap<i32, (bool, bool)>,
     needed_clips: &mut BTreeSet<(i32, i32)>,
 ) -> Result<BuiltWorld, String> {
-    let graph = model.area_graph(acts);
+    let graph = model.campaign_graph(arc, acts);
     let mut areas = Vec::new();
     let mut pools = Vec::new();
     let mut packed_pools: BTreeSet<String> = BTreeSet::new();
@@ -138,37 +153,8 @@ fn pack_pool(
     for t in chosen {
         let raw = arc.read_sno(t.scene_sno).map_err(|e| e.to_string())?;
         let sc = Scene::parse(&raw).map_err(|e| e.to_string())?;
-        if sc.appearance_sno > 0 {
-            needed_apps.insert(sc.appearance_sno, (true, false));
-        }
-        let area_key = format!("__drlg_{pool_id}_{}", t.scene_sno);
-        let tile = PackedTile {
-            origin_x: 0.0,
-            origin_y: 0.0,
-            app_sno: sc.appearance_sno,
-            squares_x: sc.squares_x.min(u16::MAX as usize) as u16,
-            squares_y: sc.squares_y.min(u16::MAX as usize) as u16,
-            squares: sc.nav_squares.clone(),
-        };
-        let props = to_props(
-            collect_scene_props(arc, &[(sc, 0.0, 0.0)])
-                .into_iter()
-                .take(POOL_TILE_PROPS)
-                .collect(),
-            needed_apps,
-            needed_clips,
-        );
-        areas.push(PackedArea {
-            id: area_key.clone(),
-            title: area_key.clone(),
-            clear_rgba: DEFAULT_CLEAR,
-            spawn_hint: None,
-            default_yaw: 45.0,
-            default_pitch: 48.0,
-            default_dist: 42.0,
-            tiles: vec![tile],
-            props,
-        });
+        let area_key = tile_key(pool_id, t.scene_sno);
+        areas.push(pack_tile(arc, &area_key, sc, needed_apps, needed_clips));
         pools.push(PackedDrlgPoolTile {
             pool_id: pool_id.to_string(),
             area_key,
@@ -178,6 +164,49 @@ fn pack_pool(
         });
     }
     Ok(())
+}
+
+fn tile_key(pool: &str, scene: i32) -> String {
+    format!("__drlg_{pool}_{scene}")
+}
+
+fn pack_tile(
+    arc: &CascArchive,
+    area_key: &str,
+    sc: Scene,
+    needed_apps: &mut BTreeMap<i32, (bool, bool)>,
+    needed_clips: &mut BTreeSet<(i32, i32)>,
+) -> PackedArea {
+    if sc.appearance_sno > 0 {
+        needed_apps.insert(sc.appearance_sno, (true, false));
+    }
+    let tile = PackedTile {
+        origin_x: 0.0,
+        origin_y: 0.0,
+        app_sno: sc.appearance_sno,
+        squares_x: sc.squares_x.min(u16::MAX as usize) as u16,
+        squares_y: sc.squares_y.min(u16::MAX as usize) as u16,
+        squares: sc.nav_squares.clone(),
+    };
+    let props = to_props(
+        collect_scene_props(arc, &[(sc, 0.0, 0.0)])
+            .into_iter()
+            .take(POOL_TILE_PROPS)
+            .collect(),
+        needed_apps,
+        needed_clips,
+    );
+    PackedArea {
+        id: area_key.to_owned(),
+        title: area_key.to_owned(),
+        clear_rgba: DEFAULT_CLEAR,
+        spawn_hint: None,
+        default_yaw: 45.0,
+        default_pitch: 48.0,
+        default_dist: 42.0,
+        tiles: vec![tile],
+        props,
+    }
 }
 
 fn to_props(
@@ -206,6 +235,9 @@ fn to_props(
 
 /// Arrival hint shared by fixed-area packing and scene objective validation.
 fn fixed_spawn(model: &DataModel, node: &AreaNode) -> Option<[f32; 2]> {
+    if let Some(grid) = &node.quest_grid {
+        return Some(grid.start);
+    }
     let plan = &node.plan;
     let wanted: BTreeSet<i32> = model
         .scenes
@@ -350,6 +382,25 @@ fn pack_fixed_area(
                 kind,
             });
         }
+    }
+    if let Some(grid) = &node.quest_grid {
+        let parent = graph.get(&grid.parent).ok_or("missing quest grid parent")?;
+        portals.push(PackedPortal {
+            from_area: plan.id.clone(),
+            to_area: parent.plan.id.clone(),
+            pos: grid.return_point,
+            label: parent.plan.title.clone(),
+            kind: portal_kind::STAIRS_UP,
+        });
+        // The parent is generated at load time. Its outgoing position is
+        // chosen from the seeded layout, never copied from a different map.
+        portals.push(PackedPortal {
+            from_area: parent.plan.id.clone(),
+            to_area: plan.id.clone(),
+            pos: [f32::NAN; 3],
+            label: plan.title.clone(),
+            kind: portal_kind::STAIRS_DOWN,
+        });
     }
     let area = PackedArea {
         id: plan.id.clone(),

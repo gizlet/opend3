@@ -772,9 +772,10 @@ impl Builder<'_> {
                 n.act == act
                     && match o.kind {
                         ot::ENTER_LEVEL_AREA => {
-                            n.plan.level_area_sno == id || n.aliases.contains(&id)
+                            n.quest_grid.is_none()
+                                && (n.plan.level_area_sno == id || n.aliases.contains(&id))
                         }
-                        ot::ENTER_WORLD => n.plan.world_sno == id,
+                        ot::ENTER_WORLD => n.quest_grid.is_none() && n.plan.world_sno == id,
                         ot::ENTER_SCENE => self
                             .places
                             .by_scene
@@ -989,7 +990,12 @@ impl Builder<'_> {
                 .clone()
                 .filter(|(a, pos, _, _)| {
                     (pos.is_some() || a == context)
-                        && self.graph.get(a).is_some_and(|n| n.act == act)
+                        && self.graph.get(a).is_some_and(|n| {
+                            n.act == act
+                                && n.quest_grid
+                                    .as_ref()
+                                    .is_none_or(|grid| grid.matches(q, sp.id, &o.trigger))
+                        })
                         && self.places.distance(context, a) != u32::MAX
                 })
                 // A current theme pool is weaker evidence than any reachable
@@ -1001,6 +1007,8 @@ impl Builder<'_> {
                 obj.area = area.clone();
                 if pos.is_none() {
                     obj.approximation = format!("unanchored scene trigger for {}", o.trigger);
+                } else if self.graph.get(area).is_some_and(|n| n.quest_grid.is_some()) {
+                    obj.approximation = format!("inferred grid connection for {}", o.trigger);
                 }
                 if !self
                     .out
@@ -1200,6 +1208,7 @@ impl Builder<'_> {
             sets: Vec::new(),
         };
         let sp = StepPlan {
+            area_hint: None,
             id: ENTRY_STEP,
             name: String::new(),
             title: plan.title.clone(),
@@ -1633,6 +1642,7 @@ mod tests {
     #[test]
     fn only_typed_complete_auxiliary_sets_supply_containers() {
         let mut step = StepPlan {
+            area_hint: None,
             id: 1,
             name: String::new(),
             title: String::new(),

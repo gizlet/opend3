@@ -253,6 +253,11 @@ impl TileConnectivity {
         out
     }
 
+    /// A walkable point in the exact component used by `joins`, when nonempty.
+    pub fn center(&self) -> [f32; 3] {
+        self.center
+    }
+
     pub fn exit_mask(&self) -> u8 {
         self.edges.iter().enumerate().fold(0, |mask, (i, edge)| {
             if edge.is_empty() {
@@ -281,8 +286,22 @@ pub fn generate_connected_dungeon<S: AsRef<[NavGridSquare]>>(
     target_rooms: usize,
     lookup: impl Fn(&DrlgTileDef) -> Result<(usize, usize, S), String>,
 ) -> Result<ConnectedDungeon, String> {
-    let mut defs = pool.to_vec();
-    let mut profiles = Vec::with_capacity(pool.len());
+    generate_with_exits(pool, &[], seed, target_rooms, lookup)
+}
+
+/// The optional tiles are alternatives for the **same** quest exit. Build the
+/// normal layout first. An alternative can only replace its farthest room if
+/// every existing connection survives. It can never be a start or a filler.
+/// If no attempt fits, return the original seeded layout for manual interaction.
+pub fn generate_with_exits<S: AsRef<[NavGridSquare]>>(
+    pool: &[DrlgTileDef],
+    exits: &[DrlgTileDef],
+    seed: u64,
+    target_rooms: usize,
+    lookup: impl Fn(&DrlgTileDef) -> Result<(usize, usize, S), String>,
+) -> Result<ConnectedDungeon, String> {
+    let mut defs: Vec<_> = pool.iter().chain(exits).cloned().collect();
+    let mut profiles = Vec::with_capacity(defs.len());
     let mut side = 0;
     for t in &mut defs {
         let (w, h, squares) = lookup(t)?;
@@ -310,25 +329,32 @@ pub fn generate_connected_dungeon<S: AsRef<[NavGridSquare]>>(
             }
         }
     }
-    if !defs.iter().any(|t| t.exit_mask != 0) {
+    let ordinary = &defs[..pool.len()];
+    if !ordinary.iter().any(|t| t.exit_mask != 0) {
         return Err("no matching walkable DRLG borders".into());
     }
     let want = target_rooms.clamp(1, 16);
     let mut best = None;
     for attempt in 0..32u64 {
         let derived = seed.wrapping_add(attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        if let Some(layout) = try_generate(&defs, derived, want, &profiles) {
-            let count = layout.placements.len();
-            if count >= want.min(2)
-                && best
-                    .as_ref()
-                    .is_none_or(|b: &DrlgLayout| count > b.placements.len())
-            {
-                best = Some(layout);
-                if count == want {
-                    break;
-                }
-            }
+        let Some(mut layout) = try_generate(ordinary, derived, want, &profiles) else {
+            continue;
+        };
+        let count = layout.placements.len();
+        if count < want.min(2) {
+            continue;
+        }
+        if count == want
+            && (exits.is_empty() || fit_exit(&mut layout, &defs, &profiles, pool.len()))
+        {
+            best = Some(layout);
+            break;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|b: &DrlgLayout| count > b.placements.len())
+        {
+            best = Some(layout);
         }
     }
     let layout = best
@@ -343,6 +369,50 @@ pub fn generate_connected_dungeon<S: AsRef<[NavGridSquare]>>(
         })
         .collect();
     Ok(ConnectedDungeon { layout, centers })
+}
+
+fn fit_exit(
+    layout: &mut DrlgLayout,
+    defs: &[DrlgTileDef],
+    profiles: &[TileConnectivity],
+    first: usize,
+) -> bool {
+    if layout.entrance_idx == layout.exit_idx {
+        return false;
+    }
+    let old = &layout.placements[layout.exit_idx];
+    let candidates: Vec<_> = (first..defs.len())
+        .filter(|&idx| {
+            let t = &defs[idx];
+            t.role == SceneRole::Exit
+                && t.exit_mask != 0
+                && !layout.placements.iter().any(|p| p.scene_sno == t.scene_sno)
+                && CARDINALS.into_iter().all(|bit| {
+                    let (dx, dy) = exit_delta(bit);
+                    let Some(other) = layout
+                        .placements
+                        .iter()
+                        .find(|p| p.gx == old.gx + dx && p.gy == old.gy + dy)
+                    else {
+                        return true;
+                    };
+                    let j = other.pool_idx;
+                    if defs[j].exit_mask & opposite_exit(bit) == 0 {
+                        return t.exit_mask & bit == 0;
+                    }
+                    t.exit_mask & bit != 0 && profiles[idx].joins(bit, &profiles[j])
+                })
+        })
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    let idx = candidates[Rng::new(layout.seed).usize(candidates.len())];
+    let target = &mut layout.placements[layout.exit_idx];
+    target.pool_idx = idx;
+    target.scene_sno = defs[idx].scene_sno;
+    target.area_key.clone_from(&defs[idx].area_key);
+    true
 }
 
 fn try_generate(
@@ -773,6 +843,65 @@ mod tests {
                 role: SceneRole::DeadEnd,
             },
         ]
+    }
+
+    #[test]
+    fn quest_exit_preserves_the_ordinary_route_and_checks_the_actual_border() {
+        let mut tiles = sample_pool();
+        tiles[0].exit_mask = EXIT_S;
+        tiles[1].exit_mask = EXIT_N;
+        let pool = &tiles[..2];
+        let mut exit = tiles[6].clone();
+        exit.exit_mask = EXIT_N;
+        let floor = cells(&["####", "....", "####", "####"]);
+        let wall = cells(&["####", "####", "....", "####"]);
+        let generate = |options: &[DrlgTileDef], last: &[NavGridSquare]| {
+            generate_with_exits(pool, options, 7, 2, |t| {
+                Ok((4, 4, if t.scene_sno == 7 { last } else { &floor }))
+            })
+        };
+        let original = generate(&[], &floor).unwrap();
+        let one = std::slice::from_ref(&exit);
+        let dungeon = generate(one, &floor).unwrap();
+        let layout = &dungeon.layout;
+        assert_eq!(layout.placements[layout.exit_idx].scene_sno, 7);
+        assert_eq!(layout.placements[layout.entrance_idx].scene_sno, 1);
+        assert_eq!(dungeon.centers, original.centers);
+        assert_eq!(
+            layout.signature(),
+            generate(one, &floor).unwrap().layout.signature()
+        );
+        assert_eq!(
+            original.layout.signature(),
+            generate(one, &wall).unwrap().layout.signature()
+        );
+        assert!(generate(one, &wall[..5]).is_err());
+        exit.role = SceneRole::Entrance;
+        assert_eq!(
+            original.layout.signature(),
+            generate(&[exit], &floor).unwrap().layout.signature()
+        );
+    }
+
+    #[test]
+    fn quest_exit_cannot_cut_off_a_branch_or_replace_the_entrance() {
+        let mut defs = sample_pool();
+        defs[0].exit_mask = EXIT_E;
+        defs[1].exit_mask = EXIT_E | EXIT_W;
+        defs[2].exit_mask = EXIT_W;
+        defs[2].role = SceneRole::DeadEnd;
+        defs[6].exit_mask = EXIT_W;
+        let floor = cells(&["..", ".."]);
+        let p: Vec<_> = defs
+            .iter()
+            .map(|_| TileConnectivity::from_squares(2, 2, &floor))
+            .collect();
+        let mut layout = try_generate(&defs[..3], 1, 3, &p).unwrap();
+        assert_eq!(layout.placements.len(), 3);
+        layout.exit_idx = 1;
+        assert!(!fit_exit(&mut layout, &defs[..7], &p, 6));
+        layout.exit_idx = layout.entrance_idx;
+        assert!(!fit_exit(&mut layout, &defs[..7], &p, 6));
     }
 
     #[test]

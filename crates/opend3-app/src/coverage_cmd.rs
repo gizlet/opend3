@@ -37,7 +37,7 @@ pub(crate) fn run_coverage(arc: &CascArchive, opts: &Opts) -> Result<(), String>
     {
         return Err("unknown campaign act".into());
     }
-    let selected = model.area_graph(&acts);
+    let selected = model.campaign_graph(arc, &acts);
     let mut map = map_coverage(arc, &model, &selected, opts.json && opts.verbose);
     let cap = PackOptions::for_profile(PackProfile::Rk3326).monsters_per_area;
     let mut rows = Vec::new();
@@ -48,7 +48,7 @@ pub(crate) fn run_coverage(arc: &CascArchive, opts: &Opts) -> Result<(), String>
         let g = if acts.len() == 1 {
             &selected
         } else {
-            per_act = model.area_graph(&[a]);
+            per_act = model.campaign_graph(arc, &[a]);
             &per_act
         };
         let c = opend3_pack::model::content::build_content(arc, &model, g, cap);

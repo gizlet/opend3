@@ -404,6 +404,11 @@ impl WorldPack {
         self.areas.len()
     }
 
+    /// Check for optional geometry without reading its compressed payload.
+    pub fn has_area(&self, name: &str) -> bool {
+        self.areas.contains_key(&name.to_ascii_lowercase())
+    }
+
     /// Loads just the requested area or DRLG tile. The caller owns the decoded data,
     /// so dropping a zone also releases its navigation grid and props.
     pub fn read_area(&self, name: &str) -> Result<PackedArea> {

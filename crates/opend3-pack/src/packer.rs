@@ -390,7 +390,7 @@ pub fn refresh_story<P: AsRef<Path>>(
             "story refresh requires the same installed acts, data version and locale".into(),
         );
     }
-    let graph = model.area_graph(&opts.acts);
+    let graph = model.campaign_graph(&arc, &opts.acts);
     if crate::world_build::world_nodes(&graph) != pack.catalog.world_nodes() {
         return Err(
             "story refresh would change the world graph, run a full pack without --story-only"
@@ -400,6 +400,7 @@ pub fn refresh_story<P: AsRef<Path>>(
     let content =
         crate::model::content::build_content(&arc, &model, &graph, opts.monsters_per_area);
     let mut story = crate::model::story::build_story(&arc, &model, &graph, &content, &opts.acts);
+    crate::world_build::verify_quest_rooms(&arc, &model, &graph, &story, &pack.world)?;
     crate::model::items::merge_services(
         &mut story.npcs,
         crate::model::items::town_services(&arc, &model, &graph),
@@ -619,7 +620,7 @@ pub fn build_pack<P: AsRef<Path>>(
             opts.acts
         ));
     }
-    let areas = built.areas;
+    let mut areas = built.areas;
     let drlg_pool_tiles = built.pools;
 
     let mut aset_cache = HashMap::new();
@@ -805,6 +806,15 @@ pub fn build_pack<P: AsRef<Path>>(
     let t_story = Instant::now();
     let mut story =
         crate::model::story::build_story(&arc, &model, &built.graph, &content, &opts.acts);
+    crate::world_build::pack_quest_rooms(
+        &arc,
+        &model,
+        &built.graph,
+        &story,
+        &mut areas,
+        &mut needed_apps,
+        &mut needed_clips,
+    )?;
     crate::model::items::merge_services(
         &mut story.npcs,
         crate::model::items::town_services(&arc, &model, &built.graph),

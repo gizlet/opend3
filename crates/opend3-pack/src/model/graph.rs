@@ -19,6 +19,8 @@ pub struct AreaNode {
     pub links: Vec<String>,
     /// Level areas laid out on the same tiles, merged into this node.
     pub aliases: Vec<i32>,
+    /// A separate named encounter grid within an existing level area.
+    pub(crate) quest_grid: Option<super::quest_grid::QuestGrid>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -242,6 +244,7 @@ impl DataModel {
                     depth: depth[i],
                     links: nb.iter().map(|&j| plans[j].0.id.clone()).collect(),
                     aliases: aliases[i].clone(),
+                    quest_grid: None,
                 }
             })
             .collect();

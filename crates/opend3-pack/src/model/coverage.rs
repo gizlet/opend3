@@ -1616,6 +1616,7 @@ mod tests {
         use crate::model::{graph::AreaNode, AreaPlan, PlanTile, ThemeMatch};
         use opend3_formats::world_data::SceneRole;
         let node = |world_sno, scene_sno| AreaNode {
+            quest_grid: None,
             act: 1,
             depth: 0,
             links: vec![],

@@ -17,6 +17,7 @@ pub mod coverage;
 pub mod graph;
 pub mod items;
 pub mod powers;
+mod quest_grid;
 pub mod quests;
 pub mod resolve;
 pub mod scenes;

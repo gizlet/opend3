@@ -36,6 +36,10 @@ For each compiled objective the scanner distinguishes a direct source reference,
 
 On fixed maps, paired return portals and distinct arrival IDs can identify a single room within a shared tileset. Named sphere and box triggers with explicit dimensions activate on movement. The offline geometry model uses the navigation plane, a radius for circles and rotated half-extents for boxes. Procedural markers activate only when their own tile is present and the bounds contain a reachable point. Missing geometry and older packs retain the interaction prompt. `--test-world-graph` reports reachable trigger targets over targets with bounds. `--test-quest` counts movement activations as `entered_trigger`.
 
+The packer stores single-border quest exits under the owning area and scene ID in the world index. A matching name, typed bounds, theme, dimensions and a walkable cell inside the connected exit region are required. The shared pool keeps its original cap and order. The generator tries up to 32 seeded layouts and replaces the farthest room only when the measured border cells still line up with every connected neighbour. Failure keeps the ordinary layout. `--test-drlg` checks these exits separately with the default seed and ten other seeds.
+
+Some encounters occupy a separate grid of several scenes. The packer looks for the exact trigger together with a subsequent named kill on a single quest path. The first level-area hint on that step identifies a possible parent. The grid needs a unique entrance portal and a start marker on the same tile. All walkable tiles, including narrow connecting strips, must be reachable from that start. The new map uses the original grid coordinates and a separate streamed area. The link from the parent is inferred and uses a reachable room in its generated layout. These connections remain in `inferred_bindings`. A grid adds a map node while retaining its parent's world and level-area references.
+
 ## Build local packs
 
 This example builds only Act II using a compact texture budget for RK3326 devices.
@@ -68,7 +72,7 @@ Each quest starts from its unassigned objective sets. The compiler uses verifiab
 
 For both speakers, the dialogue box selects a localized subtitle for the current class and rig, class, rig or shared line, in that order. It skips a line when none applies. NPC recordings must match the conversation's speaker slot and the selected subtitle variant. The current rigs are male. The compiler still takes the first child of a random group and does not interpret arbitrary conditional scripts.
 
-Use `--story-only` with the original source, locale, act selection and output to update the story, area pools, monster roles and economy in the catalog. It cannot supply missing models, change the world graph or add voices. If the inputs are incompatible, rebuild without that flag. `--split-gzla` creates optional staging directories with `asset.json` and `CHECKSUMS` under each output's `gzla` directory. Repeat the flag when refreshing staged content. These directories are for local verification and are separate from the launcher's local data slot.
+Use `--story-only` with the original source, locale, act selection and output to update the story, area pools, monster roles and economy in the catalog. It cannot supply missing models, change the world graph or add voices. The refresh also checks required quest exits and fixed encounter grids against the stored scene appearances and navigation cells before writing the catalog. If the inputs are incompatible, rebuild without that flag. `--split-gzla` creates optional staging directories with `asset.json` and `CHECKSUMS` under each output's `gzla` directory. Repeat the flag when refreshing staged content. These directories are for local verification and are separate from the launcher's local data slot.
 
 ### Active skill costs and cooldowns
 
