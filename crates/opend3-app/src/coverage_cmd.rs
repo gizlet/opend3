@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use opend3_formats::casc::CascArchive;
 use opend3_pack::model::coverage::{
-    act_coverage, client_record_categories, map_coverage, objective_categories, render_map_text,
-    render_report_json, render_text, CoverageSpec,
+    act_coverage, client_record_categories, entry_categories, map_coverage, objective_categories,
+    render_map_text, render_report_json, render_text, CoverageSpec,
 };
 use opend3_pack::model::DataModel;
 use opend3_pack::{PackOptions, PackProfile};
@@ -54,6 +54,13 @@ pub(crate) fn run_coverage(arc: &CascArchive, opts: &Opts) -> Result<(), String>
         let c = opend3_pack::model::content::build_content(arc, &model, g, cap);
         let st = opend3_pack::model::story::build_story(arc, &model, g, &c, &[a]);
         row.categories.extend(objective_categories(&st.story));
+        let source = model
+            .acts
+            .iter()
+            .find(|act| act.number == a)
+            .ok_or("unknown campaign act")?;
+        row.categories
+            .extend(entry_categories(arc, &source.quests, &st.story));
         row.categories.push(row.rk3326_selected(&c));
         row.categories.push(row.rk3326_catalog(&c));
         rows.push(row);

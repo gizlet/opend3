@@ -652,6 +652,16 @@ impl Driver<'_> {
             .min_by_key(|(o, _)| (!o.kind.is_concrete(), !o.approximation.is_empty()))
             .map(|(o, d)| (o.clone(), d))?;
         let target = &o.target;
+        if qlog.step_id == opend3_sim::story::ENTRY_STEP {
+            println!(
+                "  quest entry {} {:?} objective={} conversation={} area={}",
+                qlog.active_quest()?.sno,
+                o.kind,
+                o.id,
+                o.conversation,
+                o.area
+            );
+        }
         if !o.approximation.is_empty() {
             self.t.approximate += 1;
             println!("  ≈ {:?} {} ({})", o.kind, target, o.approximation);
@@ -790,6 +800,9 @@ impl Driver<'_> {
                 }
                 let npc = qlog.pending_talk_npc.take()?;
                 *self.t.actions.entry("talk").or_default() += 1;
+                if qlog.step_id == opend3_sim::story::ENTRY_STEP {
+                    *self.t.actions.entry("entry_talk").or_default() += 1;
+                }
                 qlog.on_talk_npc(&npc)
             }
             ObjectiveKind::EnterArea => None, // travel already dispatched the event once
@@ -861,7 +874,7 @@ impl Driver<'_> {
                     }
                 }
             }
-            ObjectiveKind::Scripted => None,
+            ObjectiveKind::Scripted | ObjectiveKind::QuestCompleted => None,
         }
     }
 }

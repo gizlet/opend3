@@ -5,7 +5,7 @@ use opend3_sim::story::{
     ConvLine, Conversation, Objective, ObjectiveKind, ObjectiveSet, Quest, SceneTarget, Step, Story,
 };
 
-const STORY_VERSION: u32 = 3;
+const STORY_VERSION: u32 = 4;
 
 fn write_pairs(w: &mut BinWriter, v: &[(String, String)]) {
     w.write_u32(v.len() as u32);
@@ -32,7 +32,18 @@ pub fn encode_story(s: &Story) -> Vec<u8> {
         .flat_map(|s| &s.sets)
         .flat_map(|set| &set.objectives)
         .any(|o| o.kind == ObjectiveKind::EnterScene);
-    encode_version(s, if scene_entry { STORY_VERSION } else { 2 })
+    let version = if s
+        .quests
+        .iter()
+        .any(|q| q.first_step == opend3_sim::story::ENTRY_STEP)
+    {
+        STORY_VERSION
+    } else if scene_entry {
+        3
+    } else {
+        2
+    };
+    encode_version(s, version)
 }
 
 fn encode_version(s: &Story, version: u32) -> Vec<u8> {
@@ -149,6 +160,16 @@ pub fn decode_story(buf: &[u8]) -> Option<Story> {
                             "legacy binding".into()
                         },
                     };
+                    if objective.kind == ObjectiveKind::QuestCompleted
+                        && (version < 4
+                            || sid != opend3_sim::story::ENTRY_STEP
+                            || objective.needed != 1
+                            || objective.optional
+                            || objective.target.is_empty()
+                            || no != 1)
+                    {
+                        return None;
+                    }
                     if objective.kind == ObjectiveKind::EnterScene {
                         if version < 3 || objective.needed != 1 || objective.area.is_empty() {
                             return None;
@@ -189,6 +210,38 @@ pub fn decode_story(buf: &[u8]) -> Option<Story> {
                     }
                 }
             }
+        }
+        if first_step == opend3_sim::story::ENTRY_STEP {
+            // An entry must lead to an authored step and cannot be a shortcut
+            // to the quest payout, even in a damaged or stale catalog.
+            let entry = steps.first()?;
+            if version < 4
+                || entry.id != first_step
+                || entry.sets.is_empty()
+                || steps.iter().skip(1).any(|s| s.id < 0)
+                || entry.sets.iter().any(|set| {
+                    set.next_step != entry.sets[0].next_step
+                        || set.next_step < 0
+                        || !steps.iter().any(|s| s.id == set.next_step)
+                        || set.objectives.len() != 1
+                        || set.objectives.iter().any(|o| {
+                            o.optional
+                                || o.needed != 1
+                                || o.target.is_empty()
+                                || !matches!(
+                                    o.kind,
+                                    ObjectiveKind::Talk
+                                        | ObjectiveKind::EnterArea
+                                        | ObjectiveKind::QuestCompleted
+                                )
+                                || (o.kind == ObjectiveKind::Talk && o.conversation <= 0)
+                        })
+                })
+            {
+                return None;
+            }
+        } else if steps.iter().any(|s| s.id == opend3_sim::story::ENTRY_STEP) {
+            return None;
         }
         quests.push(Quest {
             sno,
@@ -287,6 +340,21 @@ mod tests {
         assert!(obj.area.is_empty());
         assert!(!obj.approximation.is_empty());
         assert_eq!(encode_story(&s), encode_version(&s, 2));
+        let mut gated = s.clone();
+        let quest = &mut gated.quests[0];
+        let mut gate = quest.steps[0].clone();
+        gate.id = opend3_sim::story::ENTRY_STEP;
+        gate.sets[0].next_step = quest.first_step;
+        let o = &mut gate.sets[0].objectives[0];
+        o.needed = 1;
+        o.kind = ObjectiveKind::QuestCompleted;
+        o.target = "previous".into();
+        quest.first_step = gate.id;
+        quest.steps.insert(0, gate);
+        assert_eq!(decode_story(&encode_story(&gated)), Some(gated.clone()));
+        assert!(decode_story(&encode_version(&gated, 3)).is_none());
+        gated.quests[0].steps[0].sets[0].next_step = -1;
+        assert!(decode_story(&encode_story(&gated)).is_none());
         let mut scenes = s;
         let obj = &mut scenes.quests[0].steps[0].sets[0].objectives[0];
         obj.kind = ObjectiveKind::EnterScene;

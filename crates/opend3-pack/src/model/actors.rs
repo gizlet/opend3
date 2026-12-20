@@ -6,10 +6,11 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use opend3_formats::actor::Actor;
+use opend3_formats::actor::{Actor, ScalarTag};
 use opend3_formats::animset::AnimSet;
 use opend3_formats::casc::CascArchive;
-use opend3_formats::monster::Monster;
+use opend3_formats::markerset::Marker;
+use opend3_formats::monster::{Monster, EXPECTED_MONSTER_VERSION};
 use opend3_formats::world_data::EncounterRecord;
 use opend3_formats::{read_i32, SnoGroup};
 
@@ -18,6 +19,146 @@ use crate::anim::{
     ANIM_ATTACK1, ANIM_ATTACK2, ANIM_DEATH, ANIM_IDLE, ANIM_RUN, ANIM_SLOT_COUNT, ANIM_WHIRLWIND,
 };
 use crate::preset::resolve_actor_combat_anims;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct FixedSpawn {
+    pub actor_sno: i32,
+    /// Spawner limits describe a configured wave. Activation is still inferred.
+    pub count: Option<u32>,
+    pub from_spawner: bool,
+}
+
+#[derive(Default)]
+struct SpawnTags {
+    gizmo: Option<i32>,
+    target: Option<i32>,
+    limits: [Option<i32>; 2],
+    batch: Option<i32>,
+}
+
+impl SpawnTags {
+    // The actor defaults and the placement overrides use separate tag IDs.
+    // A wrong type or duplicate must not masquerade as an absent override.
+    fn read(tags: &[ScalarTag], marker: bool) -> Option<Self> {
+        let mut out = Self::default();
+        for &(ty, key, raw) in tags {
+            let value = raw as i32;
+            let (field, expected) = match (marker, key) {
+                (false, 0x10301) => (&mut out.gizmo, 0),
+                (false, 0x1ff30) | (true, 0x82010) => (&mut out.target, 2),
+                (false, 0x10035) | (true, 0x82004) => (&mut out.limits[0], 0),
+                (false, 0x1003e) | (true, 0x82005) => (&mut out.limits[1], 0),
+                (false, 0x10039) | (true, 0x82006) => (&mut out.batch, 0),
+                // A Monster or Encounter override could change the target or
+                // its stats. Only the explicit unset sentinel is harmless.
+                (false, 0x1ff34 | 0x1ff35) | (true, 0x82013 | 0x82014)
+                    if (ty, value) != (2, -1) =>
+                {
+                    return None
+                }
+                _ => continue,
+            };
+            if ty != expected || field.replace(value).is_some() {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
+    fn count(&self, placement: &Self) -> Option<u32> {
+        // Both limits follow the independently numbered Max1..Max4 variants.
+        // They can also differ, be open-ended or be overridden individually.
+        // Do not mix two scopes or multiply by the per-batch setting.
+        let [left, right] = match placement.limits {
+            [None, None] => self.limits,
+            pair => pair,
+        };
+        let n = left?;
+        if n <= 0
+            || n != right?
+            || placement
+                .batch
+                .or(self.batch)
+                .is_some_and(|v| v <= 0 || v > n)
+        {
+            return None;
+        }
+        Some(n as u32)
+    }
+}
+
+/// Resolve one fixed placement. Callers must still apply the combat checks
+/// to every member before binding the group. Never follow a chain of spawns.
+pub(super) fn fixed_spawn(
+    arc: &CascArchive,
+    model: &DataModel,
+    marker: &Marker,
+) -> Option<FixedSpawn> {
+    resolve_spawn(marker, |sno, group| {
+        if sno <= 0 || model.group_of(sno) != Some(group as i32) {
+            return None;
+        }
+        arc.read_sno(sno).ok()
+    })
+}
+
+fn resolve_spawn(
+    marker: &Marker,
+    read: impl Fn(i32, SnoGroup) -> Option<Vec<u8>>,
+) -> Option<FixedSpawn> {
+    const SPAWNER: i32 = 28;
+    if marker.marker_type != 0 || marker.sno_group != SnoGroup::Actor as i32 {
+        return None;
+    }
+    let load_actor = |id| {
+        let (actor, tags) = Actor::parse_with_tags(&read(id, SnoGroup::Actor)?).ok()?;
+        if actor.sno_id != id {
+            return None;
+        }
+        Some((actor, SpawnTags::read(&tags, false)?))
+    };
+    let (source, defaults) = load_actor(marker.sno_id)?;
+    let placement = SpawnTags::read(&marker.tags, true)?;
+    let direct = |actor: &Actor, tags: &SpawnTags| {
+        actor.is_monster()
+            && actor.monster_sno > 0
+            && tags.gizmo != Some(SPAWNER)
+            && tags.target.is_none()
+    };
+    if direct(&source, &defaults)
+        && !marker
+            .tags
+            .iter()
+            .any(|t| (0x82000..0x82100).contains(&t.1))
+    {
+        return Some(FixedSpawn {
+            actor_sno: source.sno_id,
+            count: Some(1),
+            from_spawner: false,
+        });
+    }
+    if !source.is_gizmo() || source.monster_sno != -1 || defaults.gizmo != Some(SPAWNER) {
+        return None;
+    }
+    let base = defaults.target.filter(|&id| id > 0)?;
+    let actor_sno = placement.target.unwrap_or(base);
+    let (target, tags) = load_actor(actor_sno)?;
+    if !direct(&target, &tags) {
+        return None;
+    }
+    let monster = Monster::parse(&read(target.monster_sno, SnoGroup::Monster)?).ok()?;
+    if monster.version != EXPECTED_MONSTER_VERSION
+        || monster.sno_id != target.monster_sno
+        || monster.actor_sno != actor_sno
+    {
+        return None;
+    }
+    Some(FixedSpawn {
+        actor_sno,
+        count: defaults.count(&placement),
+        from_spawner: true,
+    })
+}
 
 /// Monster v1492 has eight (Power SNO, flags) pairs before the targeting parameters.
 /// Keep slot zero distinct even if empty. Later slots can follow holes and include AI jobs.
@@ -280,6 +421,139 @@ pub fn act_monsters(arc: &CascArchive, model: &DataModel, act_number: u8) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spawn_record(id: i32, group: SnoGroup) -> Option<Vec<u8>> {
+        use opend3_formats::actor::{actor_type, EXPECTED_ACTOR_VERSION};
+        let mut b = vec![0u8; 0xb8];
+        b[..4].copy_from_slice(&opend3_formats::SNO_MAGIC.to_le_bytes());
+        b[0x10..0x14].copy_from_slice(&id.to_le_bytes());
+        match (id, group) {
+            (1..=3, SnoGroup::Actor) => {
+                b[4..8].copy_from_slice(&EXPECTED_ACTOR_VERSION.to_le_bytes());
+                let (kind, monster, tags): (_, _, &[ScalarTag]) = if id == 1 {
+                    (
+                        actor_type::GIZMO,
+                        -1,
+                        &[
+                            (0, 0x10301, 28),
+                            (2, 0x1ff30, 2),
+                            (0, 0x10035, 3),
+                            (0, 0x1003e, 3),
+                        ],
+                    )
+                } else {
+                    (actor_type::MONSTER, id + 10, &[])
+                };
+                b[0x20..0x24].copy_from_slice(&kind.to_le_bytes());
+                b[0x7c..0x80].copy_from_slice(&monster.to_le_bytes());
+                b[0x68] = 0xa8;
+                b[0x6c] = (4 + tags.len() * 12) as u8;
+                b.extend((tags.len() as u32).to_le_bytes());
+                for (ty, key, value) in tags {
+                    b.extend(ty.to_le_bytes());
+                    b.extend(key.to_le_bytes());
+                    b.extend(value.to_le_bytes());
+                }
+            }
+            (12 | 13, SnoGroup::Monster) => {
+                b[4..8].copy_from_slice(&EXPECTED_MONSTER_VERSION.to_le_bytes());
+                b[0x20..0x24].copy_from_slice(&(id - 10).to_le_bytes());
+            }
+            _ => return None,
+        }
+        Some(b)
+    }
+
+    #[test]
+    fn fixed_spawns_require_one_typed_reciprocal_monster() {
+        let mut marker = Marker {
+            name: String::new(),
+            marker_type: 0,
+            quat_xyzw: [0.; 4],
+            pos: [0.; 3],
+            sno_group: SnoGroup::Actor as i32,
+            sno_id: 2,
+            scale: 1.,
+            tags: vec![],
+        };
+        let resolve = |m: &Marker| resolve_spawn(m, spawn_record);
+        assert_eq!(
+            resolve(&marker),
+            Some(FixedSpawn {
+                actor_sno: 2,
+                count: Some(1),
+                from_spawner: false
+            })
+        );
+        marker.sno_id = 1;
+        assert_eq!(
+            resolve(&marker),
+            Some(FixedSpawn {
+                actor_sno: 2,
+                count: Some(3),
+                from_spawner: true
+            })
+        );
+        marker.tags = vec![
+            (2, 0x82010, 3),
+            (0, 0x82004, 4),
+            (0, 0x82005, 4),
+            (0, 0x82006, 2),
+        ];
+        assert_eq!(
+            resolve(&marker),
+            Some(FixedSpawn {
+                actor_sno: 3,
+                count: Some(4),
+                from_spawner: true
+            })
+        );
+        assert_eq!(
+            resolve_spawn(&marker, |id, group| {
+                let mut raw = spawn_record(id, group)?;
+                if id == 13 {
+                    raw[0x20] = 2;
+                }
+                Some(raw)
+            }),
+            None
+        );
+        for tags in [
+            vec![(2, 0x82010, 1)],  // recursive
+            vec![(2, 0x82010, 13)], // Monster instead of Actor
+            vec![(2, 0x82010, u32::MAX)],
+            vec![(0, 0x82010, 3)],
+            vec![(2, 0x82010, 3), (2, 0x82010, 2)],
+            vec![(2, 0x82013, 13)],
+            vec![(2, 0x82014, 45)],
+            vec![(1, 0x82004, 3)],
+        ] {
+            marker.tags = tags;
+            assert_eq!(resolve(&marker), None);
+        }
+        marker.tags.clear();
+        marker.marker_type = 10;
+        assert_eq!(resolve(&marker), None);
+    }
+
+    #[test]
+    fn fixed_limits_never_mix_defaults_and_placement_or_infer_one() {
+        let defaults = SpawnTags::read(&[(0, 0x10035, 2), (0, 0x1003e, 2)], false).unwrap();
+        for tags in [
+            vec![(0, 0x82004, 2)],
+            vec![(0, 0x82005, 2)],
+            vec![(0, 0x82004, 2), (0, 0x82005, 3)],
+            vec![(0, 0x82004, 0), (0, 0x82005, 0)],
+            vec![(0, 0x82004, u32::MAX), (0, 0x82005, u32::MAX)],
+            vec![(0, 0x82006, 3)],
+        ] {
+            assert_eq!(defaults.count(&SpawnTags::read(&tags, true).unwrap()), None);
+        }
+        assert_eq!(SpawnTags::default().count(&SpawnTags::default()), None);
+        assert!(SpawnTags::read(&[(1, 0x10035, 2)], false).is_none());
+        assert!(SpawnTags::read(&[(0, 0x1ff30, 3)], false).is_none());
+        assert!(SpawnTags::read(&[(2, 0x1ff35, 40)], false).is_none());
+    }
 
     #[test]
     fn special_actions_stay_in_the_actors_inheritance_chain() {

@@ -65,11 +65,12 @@ pub struct AreaContent {
 #[derive(Clone, Debug, Default)]
 pub struct WorldContent {
     pub monsters: Vec<MonsterData>,
-    /// Placed variants available by explicit actor ID only. Never sample these
-    /// as random waves or infer an event's activation from its name.
+    /// Placed variants and quest spawns available by explicit actor ID only.
+    /// Never sample these as random waves or infer activation from a name.
     pub conditional: std::collections::BTreeSet<i32>,
     pub bosses: Vec<BossData>,
     pub areas: Vec<AreaContent>,
+    pub(super) fixed_groups: super::story::FixedGroups,
 }
 
 fn node_scenes(model: &DataModel, node: &AreaNode) -> Vec<i32> {
@@ -464,13 +465,26 @@ pub fn build_content(
         }
     }
     all_actors.extend(&named);
+    // Only extend the reserve. Spawn targets have no ambient placement
+    // weight and cannot stand in for a named quest actor in a boss fight.
+    let fixed_groups = super::story::fixed_groups(arc, model, graph);
+    all_actors.extend(
+        fixed_groups
+            .values()
+            .flat_map(|areas| areas.values())
+            .filter(|g| g.complete() && g.uses_spawner)
+            .flat_map(|g| g.members.iter().copied()),
+    );
     let infos: HashMap<i32, MonsterInfo> = monster_infos(arc, model, &all_actors)
         .into_iter()
         .map(|m| (m.actor_sno, m))
         .collect();
 
     // Bosses: attach each encounter to the node of its arena world, else of its level area.
-    let mut content = WorldContent::default();
+    let mut content = WorldContent {
+        fixed_groups,
+        ..WorldContent::default()
+    };
     let mut boss_actors = std::collections::BTreeSet::new();
     for encounter in boss_encounters(arc, model) {
         let actor = encounter.actor_sno;

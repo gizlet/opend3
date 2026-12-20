@@ -1,13 +1,13 @@
 //! Resolve quest references to packed world targets. Missing script behavior can
 //! use a labeled substitute action. An unbound objective remains unsatisfied.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use opend3_formats::casc::CascArchive;
 use opend3_formats::gamebalance::{GameBalance, GameBalanceTable};
 use opend3_formats::SnoGroup;
 use opend3_sim::story::{
-    ConvLine, Conversation, Objective, ObjectiveKind, ObjectiveSet, Quest, Step, Story,
+    ConvLine, Conversation, Objective, ObjectiveKind, ObjectiveSet, Quest, Step, Story, ENTRY_STEP,
 };
 
 use super::content::WorldContent;
@@ -87,7 +87,6 @@ struct Places {
     /// area id → neighbour ids.
     links: HashMap<String, Vec<String>>,
     triggers: HashMap<String, Vec<TriggerPlacement>>,
-    groups: HashMap<i32, BTreeMap<String, Vec<i32>>>,
     enemies: std::collections::HashSet<i32>,
 }
 
@@ -107,11 +106,114 @@ fn group_tags(marker: &opend3_formats::markerset::Marker) -> impl Iterator<Item 
         .chain(tag(0x8020f).filter(move |v| Some(*v) != first))
 }
 
+/// Keep the whole group unresolved if even one source cannot be quantified.
+/// The spawn runner can dispatch at most 256 actors per counter.
+#[derive(Clone, Debug, Default)]
+pub(super) struct FixedGroup {
+    pub(super) members: Vec<i32>,
+    pub(super) uses_spawner: bool,
+    unresolved: bool,
+}
+
+impl FixedGroup {
+    fn add(&mut self, source: Option<super::actors::FixedSpawn>) {
+        let Some((actor, count, spawner)) =
+            source.and_then(|s| Some((s.actor_sno, s.count?, s.from_spawner)))
+        else {
+            self.unresolved = true;
+            return;
+        };
+        if actor <= 0 || count == 0 || count as usize > 256 - self.members.len() {
+            self.unresolved = true;
+            return;
+        }
+        self.uses_spawner |= spawner;
+        self.members
+            .extend(std::iter::repeat_n(actor, count as usize));
+    }
+
+    pub(super) fn complete(&self) -> bool {
+        !self.unresolved && !self.members.is_empty()
+    }
+}
+
+pub(super) type FixedGroups = HashMap<i32, BTreeMap<String, FixedGroup>>;
+
+/// Share the exact same membership between the reserve and quest compiler.
+/// A candidate dungeon pool is never a live wave. If a marker set is
+/// unreadable, do not bind a subset of a potentially larger group.
+pub(super) fn fixed_groups(arc: &CascArchive, model: &DataModel, graph: &AreaGraph) -> FixedGroups {
+    use opend3_formats::markerset::MarkerSet;
+    let mut groups = FixedGroups::new();
+    for act in model
+        .acts
+        .iter()
+        .filter(|a| graph.nodes.iter().any(|n| n.act == a.number))
+    {
+        let mut hashes = BTreeSet::new();
+        for plan in act.quests.iter().filter_map(|q| quests::decode(arc, *q)) {
+            for o in plan
+                .chain()
+                .iter()
+                .flat_map(|s| &s.sets)
+                .filter(|set| set.next_step != -2)
+                .flat_map(|s| &s.objectives)
+            {
+                if o.kind == ot::KILL_GROUP && !o.trigger.is_empty() && o.count == 1 {
+                    hashes.insert(opend3_formats::gamebalance::gbid_hash(&o.trigger));
+                }
+            }
+        }
+        if hashes.is_empty() {
+            continue;
+        }
+        for node in graph.nodes.iter().filter(|n| {
+            n.act == act.number && !matches!(n.plan.kind, AreaLayoutKind::Stitched { .. })
+        }) {
+            let mut area = BTreeMap::<i32, FixedGroup>::new();
+            let complete = node.plan.tiles.iter().all(|t| {
+                let Some(sc) = model.scenes.get(t.scene_sno) else {
+                    return false;
+                };
+                sc.marker_sets.iter().filter(|&&id| id > 0).all(|&id| {
+                    let Ok(ms) = arc.read_sno(id).and_then(|b| MarkerSet::parse(&b)) else {
+                        return false;
+                    };
+                    if ms.sno_id != id {
+                        return false;
+                    }
+                    for marker in &ms.markers {
+                        for hash in group_tags(marker).filter(|h| hashes.contains(h)) {
+                            area.entry(hash)
+                                .or_default()
+                                .add(super::actors::fixed_spawn(arc, model, marker));
+                        }
+                    }
+                    true
+                })
+            });
+            if complete {
+                for (hash, group) in area {
+                    groups
+                        .entry(hash)
+                        .or_default()
+                        .insert(node.plan.id.clone(), group);
+                }
+            }
+        }
+    }
+    groups
+}
+
 impl Places {
-    fn build(arc: &CascArchive, model: &DataModel, graph: &AreaGraph) -> Self {
+    fn build(
+        arc: &CascArchive,
+        model: &DataModel,
+        graph: &AreaGraph,
+        groups: &FixedGroups,
+    ) -> Self {
         use opend3_formats::markerset::MarkerSet;
         let mut triggers: HashMap<String, Vec<TriggerPlacement>> = HashMap::new();
-        let mut groups: HashMap<i32, BTreeMap<String, Vec<i32>>> = HashMap::new();
         let names: std::collections::HashSet<_> = model
             .acts
             .iter()
@@ -123,10 +225,6 @@ impl Places {
             .flat_map(|s| s.objectives)
             .filter(|o| !o.trigger.is_empty())
             .map(|o| o.trigger.to_ascii_lowercase())
-            .collect();
-        let hashes: std::collections::HashSet<_> = names
-            .iter()
-            .map(|key| opend3_formats::gamebalance::gbid_hash(key))
             .collect();
         let mut by_actor: HashMap<i32, Vec<Placement>> = HashMap::new();
         let mut by_scene: HashMap<i32, Vec<String>> = HashMap::new();
@@ -221,14 +319,6 @@ impl Places {
                                 }
                             }
                         }
-                        for hash in group_tags(marker).filter(|h| hashes.contains(h)) {
-                            groups
-                                .entry(hash)
-                                .or_default()
-                                .entry(n.plan.id.clone())
-                                .or_default()
-                                .push(marker.sno_id);
-                        }
                     }
                 }
                 for p in s.placements.iter().filter(|p| !p.is_encounter) {
@@ -246,7 +336,12 @@ impl Places {
         }
         let ids = groups
             .values()
-            .flat_map(|areas| areas.values().flatten().copied())
+            .flat_map(|areas| {
+                areas
+                    .values()
+                    .filter(|g| g.complete())
+                    .flat_map(|g| g.members.iter().copied())
+            })
             .collect();
         let enemies = super::actors::monster_infos(arc, model, &ids)
             .iter()
@@ -256,7 +351,6 @@ impl Places {
         Self {
             enemies,
             triggers,
-            groups,
             by_actor,
             by_step,
             ending,
@@ -947,8 +1041,8 @@ impl Builder<'_> {
         if o.kind == ot::KILL_GROUP && !trigger.is_empty() && obj.needed == 1 {
             let hash = opend3_formats::gamebalance::gbid_hash(&trigger);
             let mut found = self
-                .places
-                .groups
+                .content
+                .fixed_groups
                 .get(&hash)
                 .into_iter()
                 .flatten()
@@ -968,8 +1062,13 @@ impl Builder<'_> {
                 obj.kind = ObjectiveKind::KillCount;
                 obj.area = area.clone();
                 obj.target = area.clone();
-                if members.iter().all(|id| self.places.enemies.contains(id)) {
-                    obj.needed = members.len() as u32;
+                if members.complete()
+                    && members
+                        .members
+                        .iter()
+                        .all(|id| self.places.enemies.contains(id))
+                {
+                    obj.needed = members.members.len() as u32;
                     obj.approximation = format!("area kills for marked group {}", o.trigger);
                 } else {
                     obj.needed = WAVE_SIZE;
@@ -1083,6 +1182,110 @@ impl Builder<'_> {
         obj
     }
 
+    /// The unassigned block encodes alternative start conditions. Only paths
+    /// to the canonical first step belong to a fresh campaign. Never let an
+    /// optional resume shortcut jump past gameplay, or invent an interaction
+    /// for a missing server flag. Each supported entry is a singleton set.
+    fn entry(&mut self, plan: &QuestPlan, act: u8, context: &str) -> Option<Step> {
+        if plan.first_step < 0
+            || plan.step(plan.first_step).is_none()
+            || plan.step(ENTRY_STEP).is_some()
+        {
+            return None;
+        }
+        let mut entry = Step {
+            id: ENTRY_STEP,
+            title: plan.title.clone(),
+            area: String::new(),
+            sets: Vec::new(),
+        };
+        let sp = StepPlan {
+            id: ENTRY_STEP,
+            name: String::new(),
+            title: plan.title.clone(),
+            sets: Vec::new(),
+        };
+        for set in plan
+            .entries
+            .iter()
+            .filter(|s| s.next_step == plan.first_step)
+        {
+            let [o] = set.objectives.as_slice() else {
+                continue;
+            };
+            let obj = match o.kind {
+                ot::CONVERSATION | ot::ENTER_WORLD if (0..=1).contains(&o.count) => {
+                    let mut objective =
+                        self.objective(plan.sno, &sp, o, false, context, act, &[], plan.first_step);
+                    if !matches!(
+                        objective.kind,
+                        ObjectiveKind::Talk | ObjectiveKind::EnterArea
+                    ) || objective.target.is_empty()
+                    {
+                        continue;
+                    }
+                    if o.count == 0 {
+                        // A sole zero-count conversation can open this path. Its
+                        // use as a required action on the offline route is inferred.
+                        if !objective.approximation.is_empty() {
+                            objective.approximation.push_str(", ");
+                        }
+                        objective.approximation.push_str("zero-count entry");
+                    }
+                    objective
+                }
+                ot::QUEST_COMPLETED if o.count == 1 && o.group1 == SnoGroup::Quest as i32 => {
+                    let Some(previous) = self
+                        .out
+                        .story
+                        .quests
+                        .last()
+                        .filter(|p| p.act == act && p.sno == o.sno1 && p.sno != plan.sno)
+                    else {
+                        continue;
+                    };
+                    Objective {
+                        id: o.id,
+                        kind: ObjectiveKind::QuestCompleted,
+                        scene: None,
+                        needed: 1,
+                        optional: false,
+                        target: previous.id.clone(),
+                        area: String::new(),
+                        approximation: String::new(),
+                        conversation: -1,
+                        text: o.text.clone(),
+                    }
+                }
+                _ => continue,
+            };
+            if entry.area.is_empty() && !obj.area.is_empty() {
+                entry.area.clone_from(&obj.area);
+            }
+            entry.sets.push(ObjectiveSet {
+                next_step: plan.first_step,
+                objectives: vec![obj],
+            });
+        }
+        if entry.sets.is_empty() {
+            return None;
+        }
+        self.record_objectives(&entry.sets);
+        Some(entry)
+    }
+
+    fn record_objectives(&mut self, sets: &[ObjectiveSet]) {
+        for obj in sets.iter().flat_map(|s| &s.objectives) {
+            self.out.stats.objectives += 1;
+            if obj.kind.is_concrete() {
+                self.out.stats.concrete += 1;
+                self.out.stats.approximate += usize::from(!obj.approximation.is_empty());
+            } else {
+                self.out.stats.scripted += 1;
+            }
+        }
+    }
+
     fn quest(&mut self, plan: &QuestPlan, act: u8, context: &mut String) -> Quest {
         // Some ranges include a post-fight conversation. Bind the immediately
         // preceding death event only when the endpoint itself is not combat.
@@ -1107,6 +1310,7 @@ impl Builder<'_> {
             }
         }
         let mut steps = Vec::new();
+        let entry_context = context.clone();
         let mut incoming = HashMap::new();
         for sp in plan.chain() {
             // Carry forward the predecessor's location, never an unrelated BFS sibling's.
@@ -1133,19 +1337,27 @@ impl Builder<'_> {
                         let hash =
                             opend3_formats::gamebalance::gbid_hash(&o.trigger.to_ascii_lowercase());
                         if let Some(counters) = self
-                            .places
-                            .groups
+                            .content
+                            .fixed_groups
                             .get(&hash)
                             .and_then(|areas| areas.get(&obj.area))
-                            .and_then(|members| {
-                                group_counters(&obj, members, |actor| {
+                            .filter(|g| g.complete())
+                            .and_then(|group| {
+                                let mut counters = group_counters(&obj, &group.members, |actor| {
                                     self.places.enemies.contains(&actor).then_some(())?;
                                     self.content
                                         .monsters
                                         .iter()
                                         .find(|m| m.info.actor_sno == actor)
                                         .map(|m| m.id.as_str())
-                                })
+                                })?;
+                                if group.uses_spawner {
+                                    for c in &mut counters {
+                                        c.approximation =
+                                            format!("configured spawner count for {}", o.trigger);
+                                    }
+                                }
+                                Some(counters)
                             })
                         {
                             objectives.extend(counters);
@@ -1188,15 +1400,7 @@ impl Builder<'_> {
             // Keep a server alternative visible without allowing a substitute
             // confirmation to bypass a real objective to the same destination.
             order_alternatives(&mut sets);
-            for obj in sets.iter().flat_map(|s| &s.objectives) {
-                self.out.stats.objectives += 1;
-                if obj.kind.is_concrete() {
-                    self.out.stats.concrete += 1;
-                    self.out.stats.approximate += usize::from(!obj.approximation.is_empty());
-                } else {
-                    self.out.stats.scripted += 1;
-                }
-            }
+            self.record_objectives(&sets);
             let area = sets
                 .iter()
                 .flat_map(|s| &s.objectives)
@@ -1231,6 +1435,13 @@ impl Builder<'_> {
                 sets,
             });
         }
+        // Resolve entry placements after ordinary steps so they do not
+        // displace the regular actor anchors or change branch context.
+        let mut first_step = plan.first_step;
+        if let Some(entry) = self.entry(plan, act, &entry_context) {
+            first_step = ENTRY_STEP;
+            steps.insert(0, entry);
+        }
         self.out.stats.steps += steps.len();
         Quest {
             sno: plan.sno,
@@ -1238,7 +1449,7 @@ impl Builder<'_> {
             act,
             title: plan.title.clone(),
             description: plan.description.clone(),
-            first_step: plan.first_step,
+            first_step,
             steps,
         }
     }
@@ -1276,13 +1487,9 @@ impl Builder<'_> {
             for l in &c.lines {
                 let mut voices = Vec::new();
                 for (variant, idx) in &l.voices {
-                    // Player lines: male heroes only; NPC lines: the first take.
-                    let keep = if l.speaker == 0 {
-                        variant.ends_with(opend3_sim::story::HERO_GENDER_SUFFIX)
-                    } else {
-                        voices.is_empty()
-                    };
-                    if keep && c.voice_bank > 0 {
+                    // The decoder validates both speaker and subtitle variants.
+                    // Keep all applicable replies until the player's class is known.
+                    if c.voice_bank > 0 {
                         let key = format!("vo_{}_{}", c.sno, idx);
                         self.out.voices.push((key.clone(), c.voice_bank, *idx));
                         voices.push((variant.clone(), key));
@@ -1354,7 +1561,7 @@ pub fn build_story(
         model,
         graph,
         content,
-        places: Places::build(arc, model, graph),
+        places: Places::build(arc, model, graph, &content.fixed_groups),
         conv_cache: BTreeMap::new(),
         out: StoryBuild::default(),
     };
@@ -1596,6 +1803,40 @@ mod tests {
             && o.approximation.is_empty()));
         assert!(group_counters(&objective, &[2, 3, 2], resolve).is_none());
         assert!(group_counters(&objective, &[1, 2], resolve).is_none());
+    }
+
+    #[test]
+    fn group_needs_known_counts_on_every_marker_and_fits_dispatch_limit() {
+        let spawn = |id, n, from_spawner| {
+            Some(super::super::actors::FixedSpawn {
+                actor_sno: id,
+                count: n,
+                from_spawner,
+            })
+        };
+        let mut mixed = FixedGroup::default();
+        assert!(!mixed.complete());
+        mixed.add(spawn(1, Some(1), false));
+        mixed.add(spawn(2, Some(3), true));
+        assert_eq!(mixed.members, [1, 2, 2, 2]);
+        assert!(mixed.complete() && mixed.uses_spawner);
+        mixed.add(spawn(1, Some(252), true));
+        assert!(mixed.complete());
+        mixed.add(spawn(1, Some(1), false));
+        assert!(!mixed.complete());
+        assert_eq!(mixed.members.len(), 256);
+        for bad in [
+            None,
+            spawn(1, None, true),
+            spawn(-1, Some(1), false),
+            spawn(2, Some(0), true),
+            spawn(1, Some(u32::MAX), true),
+        ] {
+            let mut group = FixedGroup::default();
+            group.add(bad);
+            group.add(spawn(1, Some(1), false));
+            assert!(!group.complete());
+        }
     }
 
     #[test]
