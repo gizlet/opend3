@@ -16,15 +16,134 @@ pub(crate) struct QuestGrid {
     quest: i32,
     step: i32,
     trigger: String,
+    breakables: Option<Breakables>,
     pub parent: String,
     pub start: [f32; 2],
     pub return_point: [f32; 3],
 }
 
+#[derive(Clone, Debug)]
+struct Breakables {
+    step: i32,
+    objective: i32,
+    actor: i32,
+    positions: Vec<[f32; 3]>,
+}
+
 impl QuestGrid {
+    pub(super) fn breakables(
+        &self,
+        quest: i32,
+        step: i32,
+        objective: i32,
+    ) -> Option<(i32, &[[f32; 3]])> {
+        let b = self.breakables.as_ref()?;
+        (self.quest == quest && b.step == step && b.objective == objective)
+            .then_some((b.actor, &b.positions))
+    }
+
     pub fn matches(&self, quest: i32, step: i32, trigger: &str) -> bool {
         self.quest == quest && self.step == step && self.trigger == trigger
     }
+}
+
+fn range_id(marker: &Marker) -> Option<i32> {
+    let mut tags = marker.tags.iter().filter(|t| t.1 == TAG_QUEST_RANGE);
+    let &(ty, _, id) = tags.next()?;
+    (ty == 2 && (id as i32) > 0 && tags.next().is_none()).then_some(id as i32)
+}
+
+/// The helper's count can be a large script parameter. Only the primary
+/// condition supplies a count and all named placements must agree with it.
+fn fixed_breakables(
+    arc: &CascArchive,
+    model: &DataModel,
+    q: &QuestPlan,
+    step: &StepPlan,
+    entry: &SceneEntry,
+    trigger: &str,
+    origin: [f32; 2],
+) -> Option<Breakables> {
+    use opend3_formats::{actor::Actor, appearance::Appearance, monster::Monster};
+    let [a, b] = step.sets.as_slice() else {
+        return None;
+    };
+    let (main, aux) = if a.next_step == -2 { (b, a) } else { (a, b) };
+    let ([o], [hint]) = (main.objectives.as_slice(), aux.objectives.as_slice()) else {
+        return None;
+    };
+    if aux.next_step != -2
+        || main.next_step < 0
+        || o.kind != ot::CONDITION
+        || !(2..=256).contains(&o.count)
+        || hint.kind != ot::KILL_ACTOR
+        || hint.group1 != SnoGroup::Actor as i32
+        || hint.count <= 0
+        || model.group_of(hint.sno1) != Some(hint.group1)
+    {
+        return None;
+    }
+    let markers = actors(arc, entry)?;
+    let start = markers
+        .iter()
+        .find(|m| m.name.eq_ignore_ascii_case(trigger))?;
+    let range = range_id(start)?;
+    if !quests::encounter_ranges(&arc.read_sno(range).ok()?)
+        .into_iter()
+        .any(|r| within_range(q, step.id, r))
+    {
+        return None;
+    }
+    let actor = Actor::parse(&arc.read_sno(hint.sno1).ok()?).ok()?;
+    if actor.sno_id != hint.sno1 || !actor.is_monster() || actor.appearance_sno <= 0 {
+        return None;
+    }
+    // This scenery variant shares a template and mesh with the canonical
+    // actor. Do not import the other actor's powers or animation set.
+    let template = Monster::parse(&arc.read_sno(actor.monster_sno).ok()?).ok()?;
+    let owner = Actor::parse(&arc.read_sno(template.actor_sno).ok()?).ok()?;
+    if template.sno_id != actor.monster_sno
+        || owner.sno_id != template.actor_sno
+        || owner.sno_id == actor.sno_id
+        || owner.monster_sno != actor.monster_sno
+        || owner.appearance_sno != actor.appearance_sno
+        || owner.anim_set_sno != actor.anim_set_sno
+    {
+        return None;
+    }
+    let app = Appearance::parse(&arc.read_sno(actor.appearance_sno).ok()?).ok()?;
+    if app.sno_id != actor.appearance_sno
+        || !app
+            .subobjects
+            .iter()
+            .any(|s| s.vertices.len() >= 3 && s.indices.len() >= 3)
+    {
+        return None;
+    }
+    let scene = Scene::parse(&arc.read_sno(entry.sno).ok()?).ok()?;
+    let nav = NavWorld {
+        tiles: vec![NavTile::from_scene(&scene, 0., 0.)],
+    };
+    let spawn = nav.find_spawn(Some([start.pos[0], start.pos[1]]))?;
+    let region = nav.component(spawn).ok()?;
+    let mut positions = vec![];
+    for m in markers.iter().filter(|m| m.sno_id == hint.sno1) {
+        if range_id(m) != Some(range) || !region.contains(m.pos) {
+            return None;
+        }
+        let [x, y, z] = region.nearest([m.pos[0], m.pos[1]])?;
+        let point = [x + origin[0], y + origin[1], z];
+        if positions.contains(&point) {
+            return None;
+        }
+        positions.push(point);
+    }
+    (positions.len() == o.count as usize).then_some(Breakables {
+        step: step.id,
+        objective: o.id,
+        actor: hint.sno1,
+        positions,
+    })
 }
 
 /// Corroborate a trigger with the next named fight. A single intermediate
@@ -294,7 +413,12 @@ impl DataModel {
         } else {
             obj.text.clone()
         };
+        let breakables = q.step(set.next_step).and_then(|next| {
+            let origin = tiles.iter().find(|t| t.scene_sno == entry.sno)?.origin;
+            fixed_breakables(arc, self, q, next, entry, &obj.trigger, origin)
+        });
         let grid = QuestGrid {
+            breakables,
             quest: q.sno,
             step: sp.id,
             trigger: obj.trigger.clone(),
@@ -443,6 +567,7 @@ mod tests {
                     group2: -1,
                     sno2: -1,
                     gbid: -1,
+                    condition_item: -1,
                     trigger: String::new(),
                     text: String::new(),
                 }],

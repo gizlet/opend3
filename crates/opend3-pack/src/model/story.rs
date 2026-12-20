@@ -19,6 +19,8 @@ use super::quests::{
 use super::{AreaLayoutKind, DataModel};
 use crate::trigger::TriggerVolume;
 
+mod discovery;
+
 /// Monsters per "kill the group" objective.
 pub const WAVE_SIZE: u32 = 5;
 
@@ -75,6 +77,12 @@ pub fn actor_id(model: &DataModel, actor_sno: i32) -> String {
 type Placement = (String, Option<[f32; 3]>);
 type TriggerPlacement = (String, Option<[f32; 3]>, i32, Option<TriggerVolume>);
 
+struct ItemMarker {
+    area: String,
+    pos: [f32; 3],
+    actor: i32,
+}
+
 struct Places {
     /// actor sno → (area id, position when the area has a fixed layout).
     by_actor: HashMap<i32, Vec<Placement>>,
@@ -82,6 +90,8 @@ struct Places {
     by_step: HashMap<(i32, i32, i32), Vec<Placement>>,
     /// Fixed markers whose quest range ends at this exact step.
     ending: HashMap<(i32, i32), Vec<(i32, String)>>,
+    /// Fixed named markers with a quest-range endpoint, for item pickups.
+    item_markers: HashMap<(i32, i32, String), Option<ItemMarker>>,
     /// scene sno → area id.
     by_scene: HashMap<i32, Vec<String>>,
     /// area id → neighbour ids.
@@ -230,6 +240,7 @@ impl Places {
         let mut by_scene: HashMap<i32, Vec<String>> = HashMap::new();
         let mut by_step: HashMap<_, Vec<Placement>> = HashMap::new();
         let mut ending: HashMap<_, Vec<_>> = HashMap::new();
+        let mut item_markers = HashMap::new();
         let mut ranges = HashMap::new();
         let mut links = HashMap::new();
         for n in &graph.nodes {
@@ -306,6 +317,20 @@ impl Places {
                             });
                             for &[q, step, end_q, end_step] in rows.iter() {
                                 if q > 0 && q == end_q && end_step >= 0 {
+                                    if !marker.name.is_empty()
+                                        && pos.into_iter().all(f32::is_finite)
+                                    {
+                                        item_markers
+                                            .entry((q, end_step, marker.name.to_ascii_lowercase()))
+                                            .and_modify(|m| *m = None)
+                                            .or_insert_with(|| {
+                                                Some(ItemMarker {
+                                                    area: n.plan.id.clone(),
+                                                    pos,
+                                                    actor: marker.sno_id,
+                                                })
+                                            });
+                                    }
                                     ending
                                         .entry((q, end_step))
                                         .or_default()
@@ -351,6 +376,7 @@ impl Places {
         Self {
             enemies,
             triggers,
+            item_markers,
             by_actor,
             by_step,
             ending,
@@ -449,6 +475,25 @@ fn interaction_sources<'a>(
         return &sources[i..=i];
     }
     &[]
+}
+
+fn condition_item(o: &ObjectivePlan, step: &StepPlan, items: &HashMap<i32, i32>) -> Option<i32> {
+    let id = o.condition_item;
+    (o.kind == ot::CONDITION
+        && o.count == 1
+        && o.sno1 == -1
+        && o.sno2 == -1
+        && id != -1
+        && (o.gbid == -1 || o.gbid == id)
+        && items.contains_key(&id)
+        && step
+            .sets
+            .iter()
+            .filter(|s| s.next_step != -2)
+            .flat_map(|s| &s.objectives)
+            .count()
+            == 1)
+        .then_some(id)
 }
 
 fn death_condition(o: &ObjectivePlan) -> bool {
@@ -886,7 +931,72 @@ impl Builder<'_> {
             }
             return obj;
         }
+        if let Some(gbid) = condition_item(o, sp, &self.items) {
+            let item = self.items[&gbid];
+            let named = self
+                .model
+                .name(item)
+                .and_then(|name| {
+                    self.places
+                        .item_markers
+                        .get(&(q, sp.id, name.to_ascii_lowercase()))
+                })
+                .and_then(Option::as_ref);
+            if let Some(marker) =
+                named.filter(|m| m.area == context && sources.is_empty() && sp.sets.len() == 1)
+            {
+                obj.kind = ObjectiveKind::CollectItem;
+                obj.target = format!("item:{gbid}");
+                obj.approximation = "quest item at matching range endpoint".into();
+                self.out.gizmos.push(StoryActor {
+                    id: obj.target.clone(),
+                    area_id: context.to_owned(),
+                    actor_sno: marker.actor,
+                    pos: Some(marker.pos),
+                    label: label.clone(),
+                    role: 0,
+                });
+                return obj;
+            } else if let [container] = sources {
+                obj.kind = ObjectiveKind::CollectItem;
+                obj.target = format!("item:{gbid}");
+                obj.approximation = "quest condition item at auxiliary container".into();
+                self.place(&mut obj, container.sno1, context, label, (q, sp.id));
+                return obj;
+            }
+        }
         let death = death_condition(o);
+        if death && !optional && obj.needed > 1 {
+            if let Some((actor, positions)) = self
+                .graph
+                .get(context)
+                .and_then(|node| node.quest_grid.as_ref())
+                .and_then(|grid| grid.breakables(q, sp.id, o.id))
+                .filter(|(id, points)| {
+                    points.len() == obj.needed as usize
+                        && !self
+                            .content
+                            .monsters
+                            .iter()
+                            .any(|m| m.info.actor_sno == *id)
+                })
+            {
+                obj.kind = ObjectiveKind::DestroyProp;
+                obj.target = format!("prop:{q}:{}:{actor}", sp.id);
+                obj.approximation = format!("fixed damageable markers for {}", o.trigger);
+                for (i, &pos) in positions.iter().enumerate() {
+                    self.out.gizmos.push(StoryActor {
+                        id: obj.gizmo_id(i as u32),
+                        area_id: context.to_owned(),
+                        actor_sno: actor,
+                        pos: Some(pos),
+                        label: label.clone(),
+                        role: 0,
+                    });
+                }
+                return obj;
+            }
+        }
         // A single matching auxiliary kill supplies an actor, not permission
         // to replace the main count with the helper's (sometimes very large) count.
         if death
@@ -1329,7 +1439,7 @@ impl Builder<'_> {
                 let counted = set.objectives.iter().any(|o| o.count > 0);
                 let mut objectives = Vec::new();
                 for (i, o) in set.objectives.iter().enumerate() {
-                    let obj = self.objective(
+                    let mut obj = self.objective(
                         plan.sno,
                         sp,
                         o,
@@ -1339,6 +1449,19 @@ impl Builder<'_> {
                         interaction_sources(sp, set, i),
                         set.next_step,
                     );
+                    if o.kind == ot::CONDITION
+                        && obj.kind == ObjectiveKind::Trigger
+                        && obj.conversation < 0
+                        && !obj.approximation.is_empty()
+                    {
+                        if let Some(area) = self.discovery_room(plan, sp, &here, act) {
+                            obj.kind = ObjectiveKind::EnterArea;
+                            obj.target = area.clone();
+                            obj.area = area;
+                            obj.approximation =
+                                format!("arrival at marked encounter for {}", o.trigger);
+                        }
+                    }
                     if o.kind == ot::KILL_GROUP
                         && o.count.max(1) == 1
                         && obj.kind == ObjectiveKind::KillCount
@@ -1541,14 +1664,13 @@ pub fn build_story(
         .and_then(|raw| GameBalance::parse(&raw).ok())
     {
         if let GameBalanceTable::Items(rows) = rows.table {
-            items.extend(
-                rows.into_iter()
-                    .filter(|r| {
-                        r.actor_sno > 0
-                            && model.group_of(r.actor_sno) == Some(SnoGroup::Actor as i32)
-                    })
-                    .map(|r| (r.hash, r.actor_sno)),
-            );
+            for r in rows {
+                items
+                    .entry(r.hash)
+                    .and_modify(|id| *id = -1)
+                    .or_insert(r.actor_sno);
+            }
+            items.retain(|_, id| *id > 0 && model.group_of(*id) == Some(SnoGroup::Actor as i32));
         }
     }
     let mut fights = HashMap::new();
@@ -1607,7 +1729,10 @@ pub fn build_story(
         .filter(|o| {
             matches!(
                 o.kind,
-                ObjectiveKind::Trigger | ObjectiveKind::CollectItem | ObjectiveKind::Interact
+                ObjectiveKind::Trigger
+                    | ObjectiveKind::CollectItem
+                    | ObjectiveKind::Interact
+                    | ObjectiveKind::DestroyProp
             )
         })
         .flat_map(|o| (0..o.needed.min(256)).map(move |i| (o.area.as_str(), o.gizmo_id(i))))
@@ -1634,9 +1759,35 @@ mod tests {
             group2: -1,
             sno2: -1,
             gbid: -1,
+            condition_item: -1,
             trigger: String::new(),
             text: String::new(),
         }
+    }
+
+    #[test]
+    fn condition_items_require_a_single_unambiguous_signed_table_reference() {
+        let mut o = source(ot::CONDITION, 1, 1);
+        o.sno1 = -1;
+        o.condition_item = -654;
+        let items = HashMap::from([(-654, 91)]);
+        let mut step = StepPlan {
+            id: 5,
+            name: String::new(),
+            area_hint: None,
+            title: String::new(),
+            sets: vec![ObjectiveSetPlan {
+                next_step: 6,
+                objectives: vec![o.clone()],
+            }],
+        };
+        assert_eq!(condition_item(&o, &step, &items), Some(-654));
+        assert_eq!(condition_item(&o, &step, &HashMap::new()), None);
+        o.gbid = 654;
+        assert_eq!(condition_item(&o, &step, &items), None);
+        o.gbid = -654;
+        step.sets[0].objectives.push(o.clone());
+        assert_eq!(condition_item(&o, &step, &items), None);
     }
 
     #[test]

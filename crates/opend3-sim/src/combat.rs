@@ -185,6 +185,8 @@ pub enum WorldPropKind {
 #[derive(Clone, Debug)]
 pub struct WorldPropSim {
     pub id: u32,
+    /// Only named, authored objectives carry a persistent instance key.
+    pub quest_marker: Option<String>,
     pub pos: [f32; 3],
     pub radius: f32,
     pub hp: f32,
@@ -1196,6 +1198,7 @@ pub struct CombatWorld {
     pub summons: Vec<SummonSim>,
     pub interact_props: Vec<WorldPropSim>,
     pub props_broken: u32,
+    pub destroyed_markers: Vec<String>,
     pub chests_opened: u32,
     pub shrines_used: u32,
     pub drops: Vec<GroundDrop>,
@@ -1285,6 +1288,7 @@ impl CombatWorld {
             summons: Vec::new(),
             interact_props: Vec::new(),
             props_broken: 0,
+            destroyed_markers: vec![],
             chests_opened: 0,
             shrines_used: 0,
             drops: Vec::new(),
@@ -2219,6 +2223,7 @@ impl CombatWorld {
             let _ = sub;
             let id = self.alloc_id();
             self.interact_props.push(WorldPropSim {
+                quest_marker: None,
                 id,
                 pos,
                 radius: match kind {
@@ -2235,22 +2240,70 @@ impl CombatWorld {
         }
     }
 
+    pub fn add_quest_prop(&mut self, key: &str, pos: [f32; 3], app_sno: i32) -> bool {
+        if key.is_empty()
+            || app_sno <= 0
+            || !pos.into_iter().all(f32::is_finite)
+            || !self.nav.is_walkable(pos[0], pos[1])
+            || self
+                .interact_props
+                .iter()
+                .any(|p| p.quest_marker.as_deref() == Some(key))
+        {
+            return false;
+        }
+        let id = self.alloc_id();
+        self.interact_props.push(WorldPropSim {
+            id,
+            pos,
+            radius: 2.2,
+            hp: 1.,
+            opened: true,
+            kind: WorldPropKind::Destructible { subtype: 0 },
+            label: String::new(),
+            app_sno,
+            quest_marker: Some(key.to_owned()),
+        });
+        true
+    }
+
+    /// Quest state owns these objects. Ordinary chests and breakables keep
+    /// their existing state when the hero leaves a step or loads a checkpoint.
+    pub fn sync_quest_props(&mut self, log: &crate::story::QuestLog) {
+        for prop in &mut self.interact_props {
+            if let Some(id) = &prop.quest_marker {
+                prop.opened = !log.wants_destruction(&self.area_id, id);
+                prop.hp = if prop.opened { 0. } else { 1. };
+            }
+        }
+    }
+
     pub fn damage_props_in_radius(&mut self, origin: [f32; 3], radius: f32) -> u32 {
+        self.damage_props(origin, radius, false)
+    }
+
+    fn damage_props(&mut self, origin: [f32; 3], radius: f32, quest_only: bool) -> u32 {
         let mut broken = Vec::new();
         for p in &mut self.interact_props {
-            if p.opened || !matches!(p.kind, WorldPropKind::Destructible { .. }) {
+            if p.opened
+                || (quest_only && p.quest_marker.is_none())
+                || !matches!(p.kind, WorldPropKind::Destructible { .. })
+            {
                 continue;
             }
             let r = radius + p.radius;
             if dist2_xy([origin[0], origin[1]], [p.pos[0], p.pos[1]]) <= r * r {
                 p.hp = 0.0;
                 p.opened = true;
-                broken.push(p.pos);
+                if let Some(key) = &p.quest_marker {
+                    self.destroyed_markers.push(key.clone());
+                }
+                broken.push((p.pos, p.quest_marker.is_some()));
             }
         }
         let n = broken.len() as u32;
         self.props_broken = self.props_broken.saturating_add(n);
-        for pos in broken {
+        for (pos, quest) in broken {
             self.spawn_ring(pos, 0.8, 5.8, [0.76, 0.56, 0.30, 0.82], 0.24);
             self.hit_bursts.push(HitBurst {
                 pos,
@@ -2258,6 +2311,9 @@ impl CombatWorld {
                 is_crit: false,
             });
             self.spawn_decal(pos, 2.2, [0.22, 0.16, 0.10, 0.45], 12.0);
+            if quest {
+                continue;
+            }
             let roll = self.next_f32();
             if roll < 0.72 {
                 let gold = (8 + (self.next_u32() % 18)) * self.hero.level.max(1);
@@ -2863,12 +2919,26 @@ impl CombatWorld {
         self.hero.damage_base * (1.0 + self.hero.buff_dmg_bonus + shrine_dmg)
     }
 
+    fn nearby_quest_prop(&self, range: f32) -> Option<[f32; 3]> {
+        let at = self.hero.pos;
+        self.interact_props
+            .iter()
+            .filter(|p| p.quest_marker.is_some() && !p.opened)
+            .map(|p| (dist2_xy([at[0], at[1]], [p.pos[0], p.pos[1]]), p.pos))
+            .filter(|(d, _)| *d <= range * range)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, p)| p)
+    }
+
     fn aim_toward_nearest(&mut self, max_range: f32, has_move: bool, mx: f32, my: f32) {
         if has_move {
             self.hero.yaw = my.atan2(mx);
         }
-        if let Some(ti) = self.nearest_alive_monster(self.hero.pos, max_range) {
-            let mp = self.monsters[ti].pos;
+        if let Some(mp) = self
+            .nearest_alive_monster(self.hero.pos, max_range)
+            .map(|ti| self.monsters[ti].pos)
+            .or_else(|| self.nearby_quest_prop(max_range))
+        {
             let (dx, dy) = norm_xy(mp[0] - self.hero.pos[0], mp[1] - self.hero.pos[1]);
             let dot = dx * self.hero.yaw.cos() + dy * self.hero.yaw.sin();
             if !has_move || dot >= -0.25 {
@@ -3117,6 +3187,8 @@ impl CombatWorld {
                             let tz = self.nav.sample(tx, ty).map_or(hpos[2], |s| s.height);
                             [tx, ty, tz]
                         }
+                    } else if let Some(pos) = self.nearby_quest_prop(cast_range) {
+                        pos
                     } else {
                         let tx = hpos[0] + fx * (cast_range * 0.65);
                         let ty = hpos[1] + fy * (cast_range * 0.65);
@@ -3499,6 +3571,9 @@ impl CombatWorld {
                             * stats.resistance_multiplier(element);
                     }
                 } else {
+                    if dmg > 0. {
+                        self.damage_props(hz.pos, hz.radius, true);
+                    }
                     for (i, m) in self.monsters.iter().enumerate() {
                         if m.is_alive()
                             && dist2_xy([m.pos[0], m.pos[1]], [hz.pos[0], hz.pos[1]])
@@ -6290,6 +6365,28 @@ mod damage_tests {
         let hp = w.monsters[0].hp;
         w.step_bleeds(5.);
         assert!((hp - w.monsters[0].hp - total).abs() < 0.001);
+    }
+
+    #[test]
+    fn quest_scenery_breaks_once_without_rewards_or_an_interaction() {
+        let mut w = encounter();
+        w.monsters.clear();
+        let pos = [55., 50., 0.];
+        assert!(w.add_quest_prop("debris", pos, 1));
+        assert!(!w.add_quest_prop("debris", pos, 1));
+        assert!(!w.add_quest_prop("bad", [-5., 50., 0.], 1));
+        assert!(!w.add_quest_prop("no model", pos, -1));
+        assert_eq!(w.damage_props_in_radius(pos, 8.), 0);
+        w.interact_props[0].opened = false;
+        assert_eq!(w.nearby_quest_prop(7.), Some(pos));
+        assert_eq!(w.nearest_interact_prop(pos, 10.), None);
+        assert_eq!(w.damage_props_in_radius(pos, 8.), 1);
+        assert_eq!(w.damage_props_in_radius(pos, 8.), 0);
+        assert_eq!(w.destroyed_markers, ["debris"]);
+        assert_eq!(w.nearby_quest_prop(7.), None);
+        assert!(w.drops.is_empty() && w.defeated_kinds.is_empty());
+        assert_eq!(w.hero.kills, 0);
+        assert_eq!(w.recent_kills, 0);
     }
 
     #[test]

@@ -34,6 +34,8 @@ pub enum ObjectiveKind {
     EnterScene = 8,
     /// Entry requirement referencing the exact completed quest ID.
     QuestCompleted = 9,
+    /// Damage each of the fixed scenery instances in this area.
+    DestroyProp = 10,
 }
 
 impl ObjectiveKind {
@@ -48,6 +50,7 @@ impl ObjectiveKind {
             7 => Self::Trigger,
             8 => Self::EnterScene,
             9 => Self::QuestCompleted,
+            10 => Self::DestroyProp,
             _ => Self::Scripted,
         }
     }
@@ -220,6 +223,17 @@ pub struct Story {
 }
 
 impl Story {
+    /// Used once at map load to keep fixed breakables out of the static
+    /// scenery list. Their visibility follows the current quest checkpoint.
+    pub fn is_breakable(&self, area: &str, id: &str) -> bool {
+        self.quests
+            .iter()
+            .flat_map(|q| &q.steps)
+            .flat_map(|s| &s.sets)
+            .flat_map(|s| &s.objectives)
+            .any(|o| o.kind == ObjectiveKind::DestroyProp && o.area == area && o.accepts_gizmo(id))
+    }
+
     pub fn conversation(&self, sno: i32) -> Option<&Conversation> {
         self.conversations.iter().find(|c| c.sno == sno)
     }
@@ -353,7 +367,10 @@ impl Objective {
     fn accepts_gizmo(&self, id: &str) -> bool {
         if !matches!(
             self.kind,
-            ObjectiveKind::Interact | ObjectiveKind::CollectItem | ObjectiveKind::Trigger
+            ObjectiveKind::Interact
+                | ObjectiveKind::CollectItem
+                | ObjectiveKind::Trigger
+                | ObjectiveKind::DestroyProp
         ) || self.target.is_empty()
         {
             return false;
@@ -363,8 +380,9 @@ impl Objective {
         }
         id.strip_prefix(self.target.as_str())
             .and_then(|n| n.strip_prefix('#'))
+            .filter(|n| !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|n| n.parse::<u32>().ok())
-            .is_some_and(|n| n > 0 && n <= self.needed && self.gizmo_id(n - 1) == id)
+            .is_some_and(|n| n > 0 && n <= self.needed)
     }
 }
 
@@ -433,6 +451,16 @@ impl QuestCheckpoint {
             // A real event would already have taken a valid exit, including rewards.
             if satisfied && (set.next_step == -1 || quest.step(set.next_step).is_some()) {
                 return None;
+            }
+            // Older packs counted anonymous kills for this same single
+            // objective. Retain the step but do not credit unverified objects.
+            if live
+                && step.sets.len() == 1
+                && set.objectives.len() == 1
+                && set.objectives[0].kind == ObjectiveKind::DestroyProp
+                && self.activated_gizmos.is_empty()
+            {
+                counts[0] = 0;
             }
             if live && !self.match_gizmos(set, &counts, &mut matched) {
                 return None;
@@ -523,10 +551,9 @@ impl QuestCheckpoint {
                 *used = true;
             }
         }
-        set.objectives
-            .iter()
-            .zip(remaining)
-            .all(|(o, n)| o.kind != ObjectiveKind::Interact || n == 0)
+        set.objectives.iter().zip(remaining).all(|(o, n)| {
+            !matches!(o.kind, ObjectiveKind::Interact | ObjectiveKind::DestroyProp) || n == 0
+        })
     }
 }
 
@@ -796,9 +823,50 @@ impl QuestLog {
         self.wants(ObjectiveKind::Talk, npc_id).then_some('!')
     }
 
+    pub fn wants_destruction(&self, area: &str, id: &str) -> bool {
+        self.current_area == area
+            && !area.is_empty()
+            && !self.activated_gizmos.iter().any(|seen| seen == id)
+            && self.current_step().is_some_and(|step| {
+                step.sets
+                    .iter()
+                    .filter(|s| s.is_live())
+                    .flat_map(|s| &s.objectives)
+                    .any(|o| {
+                        o.kind == ObjectiveKind::DestroyProp
+                            && !o.optional
+                            && o.area == area
+                            && o.accepts_gizmo(id)
+                    })
+            })
+    }
+
+    /// A single impact can destroy several props. Stop at the first step
+    /// transition so the same swing cannot complete a subsequent step.
+    pub fn on_destroyed<'a>(
+        &mut self,
+        area: &str,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Option<QuestEvent> {
+        for id in ids {
+            if !self.wants_destruction(area, id) {
+                continue;
+            }
+            self.activated_gizmos.push(id.to_owned());
+            let event = self.bump(1, |o| {
+                o.kind == ObjectiveKind::DestroyProp && o.area == area && o.accepts_gizmo(id)
+            });
+            if event.is_some() {
+                return event;
+            }
+        }
+        None
+    }
+
     pub fn wants_gizmo(&self, gizmo_id: &str) -> bool {
         self.objectives().into_iter().any(|(o, d)| {
-            o.in_area(&self.current_area)
+            o.kind != ObjectiveKind::DestroyProp
+                && o.in_area(&self.current_area)
                 && o.accepts_gizmo(gizmo_id)
                 && d < o.needed.max(1)
                 && (o.area.is_empty() || !self.activated_gizmos.iter().any(|id| id == gizmo_id))
@@ -1037,7 +1105,9 @@ impl QuestLog {
         }
         self.activated_gizmos.push(gizmo_id.to_owned());
         let area = self.current_area.clone();
-        self.bump(1, |o| o.in_area(&area) && o.accepts_gizmo(gizmo_id))
+        self.bump(1, |o| {
+            o.kind != ObjectiveKind::DestroyProp && o.in_area(&area) && o.accepts_gizmo(gizmo_id)
+        })
     }
 
     /// Inventory pickups and interactive quest items share the same signed GBID.
@@ -1536,6 +1606,39 @@ mod tests {
         story.quests.truncate(1);
         story.quests[0].steps = vec![step(10, "town", vec![(next, os)])];
         QuestLog::new(story)
+    }
+
+    #[test]
+    fn destruction_is_scoped_per_instance_and_preserved_on_resume() {
+        let mut o = obj(ObjectiveKind::DestroyProp, "pile", 3);
+        o.area = "town".into();
+        let mut log = one_step(vec![o], -1);
+        log.on_enter_area("town");
+        assert!(log.story.is_breakable("town", "pile#3"));
+        assert!(log.pending_spawns("town").is_empty());
+        assert!(!log.wants_gizmo("pile#1"));
+        assert!(log.on_interact_gizmo("pile#1").is_none());
+        assert!(log.on_kill_monster("town", 3).is_none());
+        assert!(log.on_destroyed("other", ["pile#1"]).is_none());
+        assert!(log
+            .on_destroyed("town", ["pile#0", "pile#4", "pile#01", "pile#2", "pile#2"])
+            .is_none());
+        assert_eq!(log.progress_total(), 1);
+        let saved = log.checkpoint().unwrap();
+        let mut resumed = QuestLog::new(log.story.clone());
+        assert!(resumed.restore_checkpoint(&saved, "town"));
+        assert!(!resumed.wants_destruction("town", "pile#2"));
+        assert!(resumed.wants_destruction("town", "pile#1"));
+        assert!(resumed.on_destroyed("town", ["pile#3", "pile#1"]).is_some());
+        assert!(resumed.all_done());
+        let mut anonymous = saved.clone();
+        anonymous.activated_gizmos.clear();
+        let mut legacy = QuestLog::new(log.story);
+        assert!(legacy.restore_checkpoint(&anonymous, "town"));
+        assert_eq!(legacy.progress_total(), 0);
+        let mut bad = saved;
+        bad.activated_gizmos.push("pile#2".into());
+        assert!(!legacy.restore_checkpoint(&bad, "town"));
     }
 
     #[test]

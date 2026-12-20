@@ -5,7 +5,7 @@ use opend3_sim::story::{
     ConvLine, Conversation, Objective, ObjectiveKind, ObjectiveSet, Quest, SceneTarget, Step, Story,
 };
 
-const STORY_VERSION: u32 = 4;
+const STORY_VERSION: u32 = 5;
 
 fn write_pairs(w: &mut BinWriter, v: &[(String, String)]) {
     w.write_u32(v.len() as u32);
@@ -25,20 +25,24 @@ fn read_pairs(r: &mut BinReader) -> Option<Vec<(String, String)>> {
 }
 
 pub fn encode_story(s: &Story) -> Vec<u8> {
-    let scene_entry = s
+    let mut objectives = s
         .quests
         .iter()
         .flat_map(|q| &q.steps)
         .flat_map(|s| &s.sets)
-        .flat_map(|set| &set.objectives)
-        .any(|o| o.kind == ObjectiveKind::EnterScene);
-    let version = if s
+        .flat_map(|set| &set.objectives);
+    let version = if objectives
+        .clone()
+        .any(|o| o.kind == ObjectiveKind::DestroyProp)
+    {
+        STORY_VERSION
+    } else if s
         .quests
         .iter()
         .any(|q| q.first_step == opend3_sim::story::ENTRY_STEP)
     {
-        STORY_VERSION
-    } else if scene_entry {
+        4
+    } else if objectives.any(|o| o.kind == ObjectiveKind::EnterScene) {
         3
     } else {
         2
@@ -160,6 +164,18 @@ pub fn decode_story(buf: &[u8]) -> Option<Story> {
                             "legacy binding".into()
                         },
                     };
+                    if objective.kind == ObjectiveKind::DestroyProp
+                        && (version < 5
+                            || sid < 0
+                            || nset != 1
+                            || no != 1
+                            || objective.optional
+                            || objective.area.is_empty()
+                            || objective.target.is_empty()
+                            || !(2..=256).contains(&objective.needed))
+                    {
+                        return None;
+                    }
                     if objective.kind == ObjectiveKind::QuestCompleted
                         && (version < 4
                             || sid != opend3_sim::story::ENTRY_STEP
@@ -355,6 +371,14 @@ mod tests {
         assert!(decode_story(&encode_version(&gated, 3)).is_none());
         gated.quests[0].steps[0].sets[0].next_step = -1;
         assert!(decode_story(&encode_story(&gated)).is_none());
+        let mut targets = s.clone();
+        targets.quests[0].steps[0].sets[0].objectives[0].kind = ObjectiveKind::DestroyProp;
+        assert_eq!(decode_story(&encode_story(&targets)), Some(targets.clone()));
+        assert!(decode_story(&encode_version(&targets, 4)).is_none());
+        for count in [0, 1, 257] {
+            targets.quests[0].steps[0].sets[0].objectives[0].needed = count;
+            assert!(decode_story(&encode_story(&targets)).is_none());
+        }
         let mut scenes = s;
         let obj = &mut scenes.quests[0].steps[0].sets[0].objectives[0];
         obj.kind = ObjectiveKind::EnterScene;

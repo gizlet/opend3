@@ -606,7 +606,7 @@ pub fn draw_world_overlays(
             if gz.area_id != world.area_id {
                 continue;
             }
-            if !qlog.wants_gizmo(&gz.id) {
+            if !qlog.wants_gizmo(&gz.id) && !qlog.wants_destruction(&gz.area_id, &gz.id) {
                 continue;
             }
             if let Some([sx, sy]) = project_to_screen(

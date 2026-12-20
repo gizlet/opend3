@@ -542,6 +542,45 @@ fn populate_area(
     }
 }
 
+/// Fixed quest scenery belongs to the current map and survives only until
+/// its per-instance damage event is recorded in the quest checkpoint.
+pub(crate) fn load_quest_props(
+    world: &mut CombatWorld,
+    story: &Story,
+    gizmos: &[PackedGizmo],
+) -> Result<(), String> {
+    for o in story
+        .quests
+        .iter()
+        .flat_map(|q| &q.steps)
+        .flat_map(|s| &s.sets)
+        .flat_map(|s| &s.objectives)
+        .filter(|o| o.kind == opend3_sim::story::ObjectiveKind::DestroyProp)
+    {
+        if o.area != world.area_id {
+            continue;
+        }
+        let mut sites = HashSet::new();
+        for i in 0..o.needed {
+            let id = o.gizmo_id(i);
+            let mut matching = gizmos.iter().filter(|g| g.area_id == o.area && g.id == id);
+            let g = matching
+                .next()
+                .ok_or_else(|| format!("missing quest object {id} in {}", o.area))?;
+            if matching.next().is_some()
+                || !sites.insert([g.pos[0].to_bits(), g.pos[1].to_bits()])
+                || !world.add_quest_prop(&id, g.pos, g.app_sno)
+            {
+                return Err(format!(
+                    "invalid or duplicate quest object {id} in {}",
+                    o.area
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_area_from_meta(
     source: &WorldSource,
@@ -556,6 +595,7 @@ fn load_area_from_meta(
     allowed_monsters: &[usize],
     npcs: &mut [PackedTownNpc],
     gizmos: &mut [PackedGizmo],
+    story: &Story,
     prop_templates: &[(u8, u8, String, i32)],
 ) -> Result<(CombatWorld, LoadedAreaGpu), String> {
     let spawn = meta
@@ -580,7 +620,11 @@ fn load_area_from_meta(
             }
         }
         for gz in gizmos.iter() {
-            if gz.area_id == world.area_id && gz.app_sno > 0 && !gz.placed_at_runtime() {
+            if gz.area_id == world.area_id
+                && gz.app_sno > 0
+                && !gz.placed_at_runtime()
+                && !story.is_breakable(&gz.area_id, &gz.id)
+            {
                 meta.props.push(PropInstance {
                     app_sno: gz.app_sno,
                     model: from_quat_pos_scale(rotation_z(0.0), gz.pos, 1.0),
@@ -603,6 +647,7 @@ fn load_area_from_meta(
         let pseed = area_prop_seed(&world.area_id, opts.drlg_seed);
         world.spawn_interact_props(prop_templates, pseed, flags.outdoor, flags.dungeon);
     }
+    load_quest_props(&mut world, story, gizmos)?;
 
     let view_max_tex = opts.max_tex.unwrap_or(1024);
     let mut tile_apps = Vec::with_capacity(meta.tile_apps_meta.len());
@@ -637,8 +682,14 @@ fn load_area_from_meta(
     }
     for ip in &world.interact_props {
         if ip.app_sno > 0 && !prop_apps.contains_key(&ip.app_sno) {
-            if let Ok(ga) = upload_static_app(source, renderer, gpu, ip.app_sno, view_max_tex) {
-                prop_apps.insert(ip.app_sno, ga);
+            match upload_static_app(source, renderer, gpu, ip.app_sno, view_max_tex) {
+                Ok(ga) => {
+                    prop_apps.insert(ip.app_sno, ga);
+                }
+                Err(e) if ip.quest_marker.is_some() => {
+                    return Err(format!("missing quest scenery {}: {e}", ip.app_sno))
+                }
+                Err(_) => {}
             }
         }
     }
@@ -1655,6 +1706,7 @@ pub(crate) fn run_session(
         &start_allowed,
         &mut town_npcs,
         &mut gizmos,
+        &story,
         &prop_templates,
     )?;
     world.item_templates = item_templates.clone();
@@ -3000,6 +3052,7 @@ pub(crate) fn run_session(
                             &next_allowed,
                             &mut town_npcs,
                             &mut gizmos,
+                            &story,
                             &prop_templates,
                         ) {
                             Ok((new_world, new_gpu)) => {
@@ -3135,6 +3188,7 @@ pub(crate) fn run_session(
 
         let t_sim0 = Instant::now();
         if !ui.is_open() {
+            world.sync_quest_props(&qlog);
             world.step(CombatInput {
                 move_x: wx,
                 move_y: wy,
@@ -3170,6 +3224,13 @@ pub(crate) fn run_session(
         );
         world.boss_defeated_ids.clear();
         world.defeated_kinds.clear();
+        let ev = ev.or_else(|| {
+            if world.destroyed_markers.is_empty() || !world.hero.is_alive() || ui.is_open() {
+                return None;
+            }
+            qlog.on_destroyed(&here, world.destroyed_markers.iter().map(String::as_str))
+        });
+        world.destroyed_markers.clear();
         // An event can change the step. A second event from that same combat
         // tick must not also complete the next objective.
         let ev = ev.or_else(|| {
@@ -4369,7 +4430,9 @@ fn render_frame(
         }
     }
     for gz in gizmos {
-        if gz.area_id == world.area_id && qlog.wants_gizmo(&gz.id) {
+        if gz.area_id == world.area_id
+            && (qlog.wants_gizmo(&gz.id) || qlog.wants_destruction(&gz.area_id, &gz.id))
+        {
             fx_rings.push((gz.pos, 4.4 + pulse * 0.5, [1.0, 0.88, 0.32, 0.68]));
             fx_beams.push(FxBeam {
                 pos: gz.pos,
