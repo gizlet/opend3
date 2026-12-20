@@ -47,7 +47,7 @@ impl QuestGrid {
     }
 }
 
-fn range_id(marker: &Marker) -> Option<i32> {
+pub(super) fn range_id(marker: &Marker) -> Option<i32> {
     let mut tags = marker.tags.iter().filter(|t| t.1 == TAG_QUEST_RANGE);
     let &(ty, _, id) = tags.next()?;
     (ty == 2 && (id as i32) > 0 && tags.next().is_none()).then_some(id as i32)
@@ -447,6 +447,7 @@ impl DataModel {
             links: vec![parent.plan.id.clone()],
             aliases: vec![],
             quest_grid: Some(grid),
+            quest_floor: None,
         })
     }
 

@@ -1306,7 +1306,18 @@ mod tests {
             }],
             ..Story::default()
         });
+        let observer = PackedTownNpc {
+            id: opend3_pack::npc_role::observer_id("bystander", 1, 2),
+            role: opend3_pack::npc_role::STEP_OBSERVER,
+            ..person.clone()
+        };
         let check = |log: &QuestLog, shown| {
+            assert_eq!(crate::world::npc_visible(&observer, log), shown);
+            assert!(!log.observing_step(2, 2, "town"));
+            assert!(
+                interaction_at(std::slice::from_ref(&observer), &[], "town", [0.; 3], log)
+                    .is_none()
+            );
             assert_eq!(crate::world::npc_visible(&person, log), shown);
             let near =
                 |x| interaction_at(std::slice::from_ref(&person), &[], "town", [x, 0., 0.], log);

@@ -20,6 +20,7 @@ pub mod hits;
 pub mod items;
 pub mod passives;
 pub mod powers;
+mod quest_floor;
 mod quest_grid;
 pub mod quests;
 pub mod resolve;
@@ -55,6 +56,7 @@ pub struct ActInfo {
 /// Everything the packer needs to know about the game's worlds, built from data.
 pub struct DataModel {
     pub acts: Vec<ActInfo>,
+    quest_floors: BTreeMap<(i32, i32), quest_floor::QuestFloor>,
     pub scenes: SceneIndex,
     pub worlds: HashMap<i32, WorldRecord>,
     pub level_areas: HashMap<i32, LevelAreaRecord>,
@@ -217,6 +219,7 @@ impl DataModel {
             worlds,
             area_titles,
             inferred_pairs,
+            quest_floors: BTreeMap::new(),
             names,
             level_areas: HashMap::new(),
             idf: HashMap::new(),
@@ -230,6 +233,7 @@ impl DataModel {
             }
         }
         model.idf = model.token_idf();
+        model.quest_floors = quest_floor::discover(arc, &model);
         model
     }
 

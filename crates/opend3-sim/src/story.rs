@@ -819,6 +819,15 @@ impl QuestLog {
         })
     }
 
+    /// A staged bystander is tied to the active quest, step and map.
+    pub fn observing_step(&self, quest: i32, step: i32, area: &str) -> bool {
+        !area.is_empty()
+            && self.current_area == area
+            && self.step_id == step
+            && self.active_quest().is_some_and(|q| q.sno == quest)
+            && self.current_step().is_some_and(|s| s.area == area)
+    }
+
     pub fn npc_marker(&self, npc_id: &str) -> Option<char> {
         self.wants(ObjectiveKind::Talk, npc_id).then_some('!')
     }

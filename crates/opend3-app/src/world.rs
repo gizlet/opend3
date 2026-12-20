@@ -613,7 +613,11 @@ fn load_area_from_meta(
         for (ni, npc) in npcs.iter().enumerate() {
             if npc.area_id == world.area_id && npc.app_sno > 0 && !npc.placed_at_runtime() {
                 meta.props.push(PropInstance {
-                    step_speaker: (npc.role == npc_role::STEP_SPEAKER).then_some(ni),
+                    step_speaker: matches!(
+                        npc.role,
+                        npc_role::STEP_SPEAKER | npc_role::STEP_OBSERVER
+                    )
+                    .then_some(ni),
                     app_sno: npc.app_sno,
                     model: from_quat_pos_scale(rotation_z(npc.yaw), npc.pos, 1.0),
                     pos: npc.pos,
@@ -5962,7 +5966,12 @@ pub(crate) enum Interaction<'a> {
 
 /// The same target must win in the client and the headless input driver.
 pub(crate) fn npc_visible(npc: &PackedTownNpc, log: &QuestLog) -> bool {
-    npc.role != npc_role::STEP_SPEAKER || log.talk_conversation(&npc.id).is_some()
+    match npc.role {
+        npc_role::STEP_SPEAKER => log.talk_conversation(&npc.id).is_some(),
+        npc_role::STEP_OBSERVER => npc_role::observer_step(&npc.id)
+            .is_some_and(|(_, quest, step)| log.observing_step(quest, step, &npc.area_id)),
+        _ => true,
+    }
 }
 
 /// Give active objectives priority, then use actual distance, not catalog order.
@@ -5979,6 +5988,7 @@ pub(crate) fn interaction_at<'a>(
         .filter(|n| {
             n.area_id == area
                 && dist(n.pos) < 18. * 18.
+                && n.role != npc_role::STEP_OBSERVER
                 && log.npc_marker(&n.id).is_some()
                 && npc_visible(n, log)
         })
@@ -6001,7 +6011,9 @@ fn find_nearby_npc<'a>(
     let mut best = None;
     let mut best_d2 = max_dist * max_dist;
     for n in npcs {
-        if n.area_id != area_id || n.role == npc_role::STEP_SPEAKER {
+        if n.area_id != area_id
+            || matches!(n.role, npc_role::STEP_SPEAKER | npc_role::STEP_OBSERVER)
+        {
             continue;
         }
         let d2 = (n.pos[0] - pos[0]).powi(2) + (n.pos[1] - pos[1]).powi(2);

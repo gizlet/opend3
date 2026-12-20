@@ -21,6 +21,7 @@ use crate::trigger::TriggerVolume;
 
 mod dialogue;
 mod discovery;
+mod floor;
 mod handoff;
 
 /// Monsters per "kill the group" objective.
@@ -106,7 +107,7 @@ struct Places {
 
 // Type 5 stores a group hash. A marker can belong to two groups, but
 // repeating a hash in both slots must not count the same spawn twice.
-fn group_tags(marker: &opend3_formats::markerset::Marker) -> impl Iterator<Item = i32> {
+pub(super) fn group_tags(marker: &opend3_formats::markerset::Marker) -> impl Iterator<Item = i32> {
     let tag = |key| {
         marker
             .tags
@@ -1475,7 +1476,9 @@ impl Builder<'_> {
                         && obj.conversation < 0
                         && !obj.approximation.is_empty()
                     {
-                        if let Some((npc, conv)) = self.revised_talk(plan, sp, &here) {
+                        if let Some(event) = self.floor_event(plan.sno, sp, &obj) {
+                            obj = event;
+                        } else if let Some((npc, conv)) = self.revised_talk(plan, sp, &here) {
                             obj.kind = ObjectiveKind::Talk;
                             obj.target.clone_from(&npc.id);
                             obj.conversation = conv;

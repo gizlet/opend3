@@ -40,6 +40,10 @@ The packer stores single-border quest exits under the owning area and scene ID i
 
 Some encounters occupy a separate grid of several scenes. The packer looks for the exact trigger together with a subsequent named kill on a single quest path. The first level-area hint on that step identifies a possible parent. The grid needs a unique entrance portal and a start marker on the same tile. All walkable tiles, including narrow connecting strips, must be reachable from that start. The new map uses the original grid coordinates and a separate streamed area. The link from the parent is inferred and uses a reachable room in its generated layout. These connections remain in `inferred_bindings`. A grid adds a map node while retaining its parent's world and level-area references.
 
+A named floor between two numbered dungeon levels can use a fixed encounter layout. The compiler checks the flanking worlds, weather, level hints and matching quest intervals on three distinct rooms. It verifies each action against the following step, including the case where a kill flag is attached to an earlier container step. It connects compatible exits, caps unused branches and checks navigation to each landing and actor. Tile order, stairs and the set of guards that gate rescue are inferred. An ambiguous follow-up conversation retains its prompt.
+
+`coverage --verbose --json` adds `area_sources` to each act. Each candidate keeps the original world and level-area IDs, the source used to select it, the owning node or alias, the count of explicit portal markers and any inferred stairs or extra encounter grids. `excluded` and `unresolved` stay visible in the same candidate list. A portal placement alone does not establish a unique map.
+
 ## Build local packs
 
 This example builds only Act II using a compact texture budget for RK3326 devices.

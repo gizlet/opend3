@@ -235,6 +235,9 @@ fn to_props(
 
 /// Arrival hint shared by fixed-area packing and scene objective validation.
 fn fixed_spawn(model: &DataModel, node: &AreaNode) -> Option<[f32; 2]> {
+    if let Some(floor) = &node.quest_floor {
+        return Some([floor.stairs[0][0], floor.stairs[0][1]]);
+    }
     if let Some(grid) = &node.quest_grid {
         return Some(grid.start);
     }
@@ -402,6 +405,54 @@ fn pack_fixed_area(
             kind: portal_kind::STAIRS_DOWN,
         });
     }
+    if let Some(floor) = &node.quest_floor {
+        // The two fixed landing markers have no authored destinations. The
+        // flanking numbered worlds uniquely establish the direction here.
+        for (index, world) in floor.adjacent.into_iter().enumerate() {
+            let target = graph
+                .nodes
+                .iter()
+                .find(|n| {
+                    n.act == node.act
+                        && n.plan.world_sno == world
+                        && node.links.contains(&n.plan.id)
+                        && n.links.contains(&node.plan.id)
+                })
+                .ok_or("missing numbered floor neighbor")?;
+            let up = index == 0;
+            portals.push(PackedPortal {
+                from_area: plan.id.clone(),
+                to_area: target.plan.id.clone(),
+                pos: floor.stairs[index],
+                label: target.plan.title.clone(),
+                kind: if up {
+                    portal_kind::STAIRS_UP
+                } else {
+                    portal_kind::STAIRS_DOWN
+                },
+            });
+            // The loader creates the first two links of a generated level
+            // at its own entrance and exit. Preserve any additional branch.
+            if target
+                .links
+                .iter()
+                .position(|id| *id == plan.id)
+                .is_some_and(|i| i >= 2)
+            {
+                portals.push(PackedPortal {
+                    from_area: target.plan.id.clone(),
+                    to_area: plan.id.clone(),
+                    pos: [f32::NAN; 3],
+                    label: plan.title.clone(),
+                    kind: if up {
+                        portal_kind::STAIRS_DOWN
+                    } else {
+                        portal_kind::STAIRS_UP
+                    },
+                });
+            }
+        }
+    }
     let area = PackedArea {
         id: plan.id.clone(),
         title: plan.title.clone(),
@@ -448,7 +499,7 @@ pub(crate) fn world_nodes(graph: &AreaGraph) -> Vec<PackedWorldNode> {
                 act: n.act,
                 is_town: n.plan.is_safe,
                 is_drlg: stitched,
-                is_outdoor: matches!(n.plan.kind, AreaLayoutKind::Grid),
+                is_outdoor: n.quest_floor.is_none() && matches!(n.plan.kind, AreaLayoutKind::Grid),
                 is_hub: n.plan.is_hub,
                 level_area_sno: n.plan.level_area_sno,
                 world_sno: n.plan.world_sno,

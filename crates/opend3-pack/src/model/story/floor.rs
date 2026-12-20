@@ -1,0 +1,89 @@
+//! Conditions in an inferred encounter floor retain their original IDs and
+//! successor edges. The quest runner only sees scene, battle and use events.
+use super::{actor_id, Builder, Objective, ObjectiveKind, StepPlan, StoryActor};
+use crate::model::quest_floor::Event;
+use crate::npc_role;
+
+impl Builder<'_> {
+    pub(super) fn floor_event(
+        &mut self,
+        quest: i32,
+        step: &StepPlan,
+        raw: &Objective,
+    ) -> Option<Objective> {
+        let node = self.graph.by_level_area(step.area_hint?)?;
+        let floor = node.quest_floor.as_ref()?;
+        if floor.quest != quest
+            || raw.optional
+            || raw.needed != 1
+            || raw.area.is_empty()
+            || self
+                .places
+                .triggers
+                .contains_key(&raw.target.to_ascii_lowercase())
+        {
+            return None;
+        }
+        let mut obj = raw.clone();
+        obj.area.clone_from(&node.plan.id);
+        let action = match floor.events.get(&step.id)? {
+            Event::Arrive { scene } => {
+                obj.kind = ObjectiveKind::EnterScene;
+                obj.scene = Some(crate::world_build::fixed_scene_target(
+                    self.arc, self.model, node, *scene,
+                )?);
+                obj.target = format!("scene:{scene}");
+                "encounter scene"
+            }
+            Event::Battle { actor, sites } => {
+                let m = self
+                    .content
+                    .monsters
+                    .iter()
+                    .find(|m| m.info.actor_sno == *actor)?;
+                if !self.content.conditional.contains(actor) || sites.is_empty() {
+                    return None;
+                }
+                obj.kind = ObjectiveKind::KillActor;
+                obj.target.clone_from(&m.id);
+                obj.needed = sites.len() as u32;
+                let (when, who, pos) = floor.observer;
+                if step.id == when {
+                    self.out.npcs.push(StoryActor {
+                        id: npc_role::observer_id(&actor_id(self.model, who), quest, when),
+                        actor_sno: who,
+                        area_id: obj.area.clone(),
+                        pos: Some(pos),
+                        label: String::new(),
+                        role: npc_role::STEP_OBSERVER,
+                    });
+                }
+                "marked encounter"
+            }
+            Event::Open { actor, point } => {
+                obj.kind = ObjectiveKind::Interact;
+                obj.target = actor_id(self.model, *actor);
+                if obj.target.is_empty()
+                    || self
+                        .out
+                        .gizmos
+                        .iter()
+                        .any(|g| g.area_id == obj.area && g.id == obj.target)
+                {
+                    return None;
+                }
+                self.out.gizmos.push(StoryActor {
+                    id: obj.target.clone(),
+                    actor_sno: *actor,
+                    area_id: obj.area.clone(),
+                    pos: Some(*point),
+                    label: step.title.clone(),
+                    role: 0,
+                });
+                "container with opened replacement"
+            }
+        };
+        obj.approximation = format!("{action} for {}", raw.target);
+        Some(obj)
+    }
+}

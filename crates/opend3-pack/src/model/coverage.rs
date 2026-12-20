@@ -18,6 +18,8 @@ use opend3_sim::story::Story;
 
 use super::{graph::AreaGraph, AreaLayoutKind, DataModel, SceneEntry};
 
+mod areas;
+
 const SAMPLE_LIMIT: usize = 12;
 
 /// Identification and outcome only. A GBID can be absent or duplicated, so an
@@ -723,6 +725,7 @@ pub fn entry_categories(arc: &CascArchive, source_quests: &[i32], story: &Story)
 
 #[derive(Clone, Debug, Default)]
 pub struct ActCoverage {
+    trace: Vec<areas::Candidate>,
     pub act: u8,
     pub categories: Vec<Category>,
     /// `(area id, theme, layout, tiles)` for every resolved area.
@@ -1123,7 +1126,11 @@ fn acts_json(rows: &[ActCoverage], detailed: bool) -> String {
         }
         let _ = write!(s, "{{\"act\":{},\"categories\":{{", r.act);
         category_fields(&mut s, &r.categories, detailed);
-        s.push_str("}}");
+        s.push('}');
+        if detailed {
+            r.write_areas(&mut s);
+        }
+        s.push('}');
     }
     s.push(']');
     s
@@ -1617,6 +1624,7 @@ mod tests {
         use opend3_formats::world_data::SceneRole;
         let node = |world_sno, scene_sno| AreaNode {
             quest_grid: None,
+            quest_floor: None,
             act: 1,
             depth: 0,
             links: vec![],
