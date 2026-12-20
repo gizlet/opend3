@@ -303,6 +303,7 @@ pub fn classify_power(name: &str, p: &Power) -> Option<PowerSpec> {
         "shot",
         "volley",
         "boulder",
+        "cannonball",
         "globe",
         "breath",
         "siphon",

@@ -25,6 +25,8 @@ use opend3_formats::SnoGroup;
 use opend3_pack::{build_pack, PackMode, PackOptions, PackProfile, PackRuntime};
 use opend3_render::math::{look_at_rh, mul_mat4, normalize3, perspective_rh_z01, MAT4_IDENTITY};
 use opend3_render::{DrawCall, FrameParams, Renderer};
+use opend3_sim::save::SaveData;
+use opend3_sim::story::QuestLog;
 
 use crate::world::{run_world, WorldSource};
 
@@ -74,6 +76,7 @@ fn usage() -> ! {
            --screenshot <ppm>    Render one frame offscreen, save PPM, and exit\n\
            --test-walk           Run headless NavMesh walk/collision smoke test and exit\n\
            --test-combat         Run headless combat/AI smoke test on a packed area and exit\n\
+           --test-roster         Fight each packed non-boss archetype in isolation\n\
            --test-economy        Check packed drops, vendors, recipes and gem effects\n\
            --test-loot           Run headless loot/equip/blacksmith/vendor/save smoke test and exit\n\
            --test-skills         Run headless 7-class skill/affix smoke test and exit\n\
@@ -147,6 +150,7 @@ pub(crate) struct Opts {
     pub(crate) test_stream: bool,
     pub(crate) test_walk: bool,
     pub(crate) test_combat: bool,
+    pub(crate) test_roster: bool,
     pub(crate) test_boss: bool,
     pub(crate) test_loot: bool,
     pub(crate) test_economy: bool,
@@ -230,6 +234,7 @@ fn parse_opts(args: &[String]) -> Opts {
             "--test-stream" => o.test_stream = true,
             "--test-walk" => o.test_walk = true,
             "--test-combat" => o.test_combat = true,
+            "--test-roster" => o.test_roster = true,
             "--test-boss" => o.test_boss = true,
             "--test-economy" => o.test_economy = true,
             "--test-loot" => o.test_loot = true,
@@ -331,6 +336,7 @@ impl Opts {
     fn headless(&self) -> bool {
         self.test_walk
             || self.test_combat
+            || self.test_roster
             || self.test_boss
             || self.test_economy
             || self.test_loot
@@ -1040,13 +1046,12 @@ type ActDirs = [(u8, std::path::PathBuf)];
 /// in sessions without a save directory. A missing middle act ends progression.
 fn run_act_packs(acts: &ActDirs, opts: &Opts) -> Result<(), String> {
     let all = opts.headless() && opts.act.is_none() && opts.area.is_empty();
-    let mut act = if all {
-        acts[0].0
-    } else {
-        current_act(acts, opts)?
-    };
     let mut opts = opts.clone();
-    let mut session = world::Transition::default();
+    let (mut act, hero) = split_start(acts, &mut opts)?;
+    let mut session = world::Transition {
+        hero,
+        ..Default::default()
+    };
     loop {
         let (i, (_, dir)) = acts
             .iter()
@@ -1076,7 +1081,7 @@ fn run_act_packs(acts: &ActDirs, opts: &Opts) -> Result<(), String> {
         world::run_session(WorldSource::Pack(Box::new(pack)), &opts, &mut session)?;
         let next = if all {
             following
-        } else if session.hero.is_some() {
+        } else if !opts.headless() && session.hero.is_some() {
             session.next
         } else {
             None
@@ -1090,50 +1095,109 @@ fn run_act_packs(acts: &ActDirs, opts: &Opts) -> Result<(), String> {
     }
 }
 
-fn current_act(acts: &ActDirs, opts: &Opts) -> Result<u8, String> {
-    if let Some(a) = opts.act {
-        return Ok(a);
+/// Keep explicit destinations independent of saved progress. Pass the same snapshot
+/// to the world that we used for selection, even when its save must stay read-only.
+fn split_start(acts: &ActDirs, opts: &mut Opts) -> Result<(u8, Option<SaveData>), String> {
+    let first = acts.first().ok_or("no acts installed")?.0;
+    let mut requested = opts.act;
+    if requested.is_none() && !opts.area.is_empty() {
+        for (act, dir) in acts {
+            if act_catalog(dir)?
+                .world_nodes()
+                .iter()
+                .any(|n| n.id.eq_ignore_ascii_case(&opts.area))
+            {
+                requested = Some(*act);
+                break;
+            }
+        }
+        if requested.is_none() {
+            return Err(format!("unknown packed area `{}`", opts.area));
+        }
     }
-    let save = opts
-        .save_path()
-        .filter(|p| p.is_file())
-        .map(opend3_sim::save::SaveData::read_file)
-        .transpose()?;
-    if opts.area.is_empty() && save.is_none() {
-        return Ok(acts[0].0);
+    let Some(path) = opts.save_path().filter(|p| p.is_file()) else {
+        return Ok((requested.unwrap_or(first), None));
+    };
+    let save = SaveData::read_file(path)?;
+    let (act, can_save) = match (requested, saved_act(acts, &save)) {
+        (Some(act), resume) => (act, resume.is_ok_and(|r| r.act == act && r.can_save)),
+        (None, Ok(resume)) => (resume.act, resume.can_save),
+        (None, Err(err)) => return Err(err),
+    };
+    if !can_save {
+        // An empty override also suppresses GIZLET_SAVE_DIR, including on travel.
+        opts.save_dir = Some(String::new());
+        eprintln!("Save does not match the selected campaign, disabling writes for this session");
     }
-    let mut first_unfinished = None;
+    Ok((act, Some(save)))
+}
+
+struct Resume {
+    act: u8,
+    can_save: bool,
+}
+
+fn saved_act(acts: &ActDirs, save: &SaveData) -> Result<Resume, String> {
+    let checkpoint = save
+        .quest_checkpoint
+        .as_ref()
+        .filter(|cp| !save.completed_quests.contains(&cp.quest_id));
+    let mut candidate = None;
+    let mut latest_completion = None;
+    let mut unmatched_completion = save.completed_quests.last();
     for (idx, (act, dir)) in acts.iter().enumerate() {
         let cat = act_catalog(dir)?;
-        let contains = |name: &str| {
-            cat.world_nodes()
+        let owns_area = save.area_id.is_empty()
+            || cat
+                .world_nodes()
                 .iter()
-                .any(|n| n.id.eq_ignore_ascii_case(name))
-        };
-        if !opts.area.is_empty() {
-            if contains(&opts.area) {
-                return Ok(*act);
-            }
+                .any(|n| n.act == *act && n.id.eq_ignore_ascii_case(&save.area_id));
+        if !owns_area && unmatched_completion.is_none() {
             continue;
         }
-        if let Some(sv) = save.as_ref() {
-            let qs = cat.story().quests;
-            let done = !qs.is_empty() && qs.iter().all(|q| sv.completed_quests.contains(&q.id));
-            if contains(&sv.area_id) {
-                if done && acts.get(idx + 1).is_some_and(|n| n.0 == *act + 1) {
-                    return Ok(*act + 1);
-                }
-                return Ok(*act);
-            }
-            if !done {
-                first_unfinished.get_or_insert(*act);
-            }
+        let story = cat.story();
+        if unmatched_completion.is_some_and(|id| story.quests.iter().any(|q| q.id == *id)) {
+            unmatched_completion = None;
+        }
+        if !owns_area {
+            continue;
+        }
+        let mut log = QuestLog::new(story);
+        log.restore_completed(&save.completed_quests);
+        if checkpoint.is_some_and(|cp| log.restore_checkpoint(cp, &save.area_id)) {
+            return Ok(Resume {
+                act: *act,
+                can_save: true,
+            });
+        }
+        // QuestLog appends completions in play order. A shared map alone is
+        // weaker evidence than progress in one of its owning acts.
+        let completion = save
+            .completed_quests
+            .iter()
+            .rposition(|id| log.story.quests.iter().any(|q| q.id == *id));
+        if candidate.is_none() || completion > latest_completion {
+            latest_completion = completion;
+            let done = !log.story.quests.is_empty() && log.all_done();
+            let adjacent = acts.get(idx + 1).is_some_and(|next| next.0 == *act + 1);
+            candidate = Some(Resume {
+                act: if done && adjacent { *act + 1 } else { *act },
+                // An unknown checkpoint may belong to an uninstalled act sharing this map.
+                can_save: checkpoint
+                    .is_none_or(|cp| log.story.quests.iter().any(|q| q.id == cp.quest_id)),
+            });
         }
     }
-    if !opts.area.is_empty() {
-        return Err(format!("unknown packed area `{}`", opts.area));
-    }
-    Ok(first_unfinished.unwrap_or(acts[acts.len() - 1].0))
+    let mut resume = candidate.ok_or_else(|| {
+        format!(
+            "saved area `{}` is not installed. Check the split packs or --save-dir",
+            save.area_id
+        )
+    })?;
+    // A finished act has no checkpoint. Its last completion may be the only
+    // evidence that the save came from a different installation.
+    resume.can_save &= unmatched_completion.is_none();
+    Ok(resume)
 }
 
 #[cfg(test)]
@@ -1142,48 +1206,63 @@ mod campaign_tests {
     use opend3_pack::{
         CatalogPack, PackedWorldNode, PACK_CATALOG_FILE, PACK_DIR_NAME, PACK_MANIFEST_FILE,
     };
-    use opend3_sim::save::{SaveData, DEFAULT_SAVE_FILE};
-    use opend3_sim::story::{Quest, Story};
+    use opend3_sim::save::DEFAULT_SAVE_FILE;
+    use opend3_sim::story::{Quest, Step, Story};
 
-    #[test]
-    fn discovery_and_resumption_follow_catalogs_without_opening_meshes() {
-        let root = std::env::temp_dir().join(format!("opend3-discovery-{}", std::process::id()));
-        let install = |act: u8| {
-            let dir = root.join(format!("act{act}")).join(PACK_DIR_NAME);
-            let mut c = CatalogPack::default();
-            c.set_world_nodes(&[PackedWorldNode {
-                id: format!("node{act}"),
-                title: String::new(),
-                subtitle: String::new(),
-                act,
-                is_town: true,
-                is_drlg: false,
-                is_hub: true,
-                is_outdoor: true,
-                level_area_sno: 12,
-                world_sno: 15,
-                pool_id: String::new(),
-                rooms: 0,
-                seed: 0,
-                map_x: 0.,
-                map_y: 0.,
-                links: Vec::new(),
-            }]);
-            c.set_story(&Story {
-                quests: vec![Quest {
+    fn current_act(acts: &ActDirs, opts: &Opts) -> Result<u8, String> {
+        split_start(acts, &mut opts.clone()).map(|(act, _)| act)
+    }
+
+    fn install_catalog(root: &std::path::Path, act: u8, area: &str, ids: &[&str]) {
+        let dir = root.join(format!("act{act}")).join(PACK_DIR_NAME);
+        let mut c = CatalogPack::default();
+        c.set_world_nodes(&[PackedWorldNode {
+            id: area.into(),
+            title: String::new(),
+            subtitle: String::new(),
+            act,
+            is_town: true,
+            is_drlg: false,
+            is_hub: true,
+            is_outdoor: true,
+            level_area_sno: 12,
+            world_sno: 15,
+            pool_id: String::new(),
+            rooms: 0,
+            seed: 0,
+            map_x: 0.,
+            map_y: 0.,
+            links: Vec::new(),
+        }]);
+        c.set_story(&Story {
+            quests: ids
+                .iter()
+                .map(|id| Quest {
                     sno: i32::from(act),
-                    id: format!("q{act}"),
+                    id: (*id).into(),
                     act,
                     title: String::new(),
                     description: String::new(),
                     first_step: 1,
-                    steps: Vec::new(),
-                }],
-                conversations: Vec::new(),
-            });
-            c.write_to_file(dir.join(PACK_CATALOG_FILE)).unwrap();
-            std::fs::write(dir.join(PACK_MANIFEST_FILE), "{}").unwrap();
-        };
+                    steps: vec![Step {
+                        id: 1,
+                        title: String::new(),
+                        area: area.into(),
+                        sets: Vec::new(),
+                    }],
+                })
+                .collect(),
+            conversations: Vec::new(),
+        });
+        c.write_to_file(dir.join(PACK_CATALOG_FILE)).unwrap();
+        std::fs::write(dir.join(PACK_MANIFEST_FILE), "{}").unwrap();
+    }
+
+    #[test]
+    fn discovery_and_resumption_follow_catalogs_without_opening_meshes() {
+        let root = std::env::temp_dir().join(format!("opend3-discovery-{}", std::process::id()));
+        let install =
+            |act: u8| install_catalog(&root, act, &format!("node{act}"), &[&format!("q{act}")]);
         install(3);
         install(1);
         install(6);
@@ -1206,5 +1285,138 @@ mod campaign_tests {
         assert_eq!(current_act(&acts, &opts).unwrap(), 1);
         assert!(opts.save_path().is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_area_prefers_a_restorable_active_checkpoint_then_progress() {
+        let root = env::temp_dir().join(format!("opend3-shared-{}", process::id()));
+        install_catalog(&root, 2, "hub", &["start"]);
+        install_catalog(&root, 3, "hub", &["intro", "end"]);
+        install_catalog(&root, 4, "other", &["next"]);
+        let acts = opend3_pack::act_pack_dirs(&root);
+        let mut save = SaveData::from_json(r#"{"area_id":"hub"}"#).unwrap();
+        let mut log = QuestLog::new(act_catalog(&acts[1].1).unwrap().story());
+        save.quest_checkpoint = Some(log.checkpoint().unwrap());
+        assert_eq!(saved_act(&acts, &save).unwrap().act, 3);
+        save.quest_checkpoint.as_mut().unwrap().step_id = 99;
+        assert_eq!(saved_act(&acts, &save).unwrap().act, 2);
+        log.restore_completed(&["intro".into()]);
+        save.quest_checkpoint = Some(log.checkpoint().unwrap());
+        // A quest that exists but isn't active cannot force a jump.
+        assert_eq!(saved_act(&acts, &save).unwrap().act, 2);
+        save.completed_quests = log.completed;
+        assert_eq!(saved_act(&acts, &save).unwrap().act, 3);
+        save.quest_checkpoint = None;
+        assert_eq!(saved_act(&acts, &save).unwrap().act, 3);
+        save.completed_quests.push("end".into());
+        assert_eq!(saved_act(&acts, &save).unwrap().act, 4);
+        assert_eq!(saved_act(&acts[..2], &save).unwrap().act, 3);
+        save.completed_quests.insert(0, "start".into());
+        save.quest_checkpoint =
+            QuestLog::new(act_catalog(&acts[0].1).unwrap().story()).checkpoint();
+        assert_eq!(saved_act(&acts, &save).unwrap().act, 4);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn split_start_respects_explicit_destinations_and_protects_cross_install_saves() {
+        let root = env::temp_dir().join(format!("opend3-cross-{}", process::id()));
+        install_catalog(&root, 1, "hub", &["first"]);
+        install_catalog(&root, 2, "hub", &["second"]);
+        install_catalog(&root, 3, "other", &["third"]);
+        let acts = opend3_pack::act_pack_dirs(&root);
+        let opts = Opts {
+            save_dir: Some(root.display().to_string()),
+            ..Default::default()
+        };
+        let path = root.join(DEFAULT_SAVE_FILE);
+        assert_eq!(split_start(&acts, &mut opts.clone()).unwrap(), (1, None));
+        assert!(!path.exists());
+        let mut save = SaveData::from_json(r#"{"area_id":"hub","level":7}"#).unwrap();
+        save.quest_checkpoint =
+            QuestLog::new(act_catalog(&acts[1].1).unwrap().story()).checkpoint();
+        save.write_atomic(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut automatic = opts.clone();
+        assert_eq!(
+            split_start(&acts, &mut automatic).unwrap(),
+            (2, Some(save.clone()))
+        );
+        assert_eq!(automatic.save_path().as_ref(), Some(&path));
+        for args in ["--test-story", "--test-stream", "--screenshot frame.ppm"] {
+            let mut isolated = parse_opts(
+                &args
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect::<Vec<_>>(),
+            );
+            isolated.save_dir = opts.save_dir.clone();
+            assert_eq!(split_start(&acts, &mut isolated).unwrap(), (1, None));
+            assert!(isolated.save_path().is_none());
+        }
+        for (act, area, expected) in [(Some(1), "", 1), (None, "other", 3), (None, "hub", 1)] {
+            let mut manual = Opts {
+                act,
+                area: area.into(),
+                ..opts.clone()
+            };
+            assert_eq!(split_start(&acts, &mut manual).unwrap().0, expected);
+            assert!(manual.save_path().is_none());
+        }
+        let mut explicit = Opts {
+            act: Some(2),
+            area: "hub".into(),
+            ..opts.clone()
+        };
+        assert_eq!(split_start(&acts, &mut explicit).unwrap().0, 2);
+        assert_eq!(explicit.save_path().as_ref(), Some(&path));
+        let missing = [acts[0].clone(), acts[2].clone()];
+        let mut crossed = opts.clone();
+        assert_eq!(split_start(&missing, &mut crossed).unwrap().0, 1);
+        assert!(crossed.save_path().is_none());
+        assert!(split_start(&acts[2..], &mut opts.clone()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        save.quest_checkpoint = None;
+        save.completed_quests = vec!["first".into(), "second".into()];
+        save.write_atomic(&path).unwrap();
+        let mut crossed = opts.clone();
+        assert_eq!(split_start(&missing, &mut crossed).unwrap().0, 1);
+        assert!(crossed.save_path().is_none());
+        assert_eq!(current_act(&acts, &opts).unwrap(), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires local split catalogs in OPEND3_SPLIT_PACK"]
+    fn installed_shared_areas_resume_each_owning_story() {
+        let acts = opend3_pack::act_pack_dirs(env::var("OPEND3_SPLIT_PACK").unwrap());
+        let mut owners = std::collections::BTreeMap::<String, Vec<u8>>::new();
+        for (act, dir) in &acts {
+            for node in act_catalog(dir).unwrap().world_nodes() {
+                owners.entry(node.id).or_default().push(*act);
+            }
+        }
+        let mut checked = 0;
+        for (area, ids) in owners.iter().filter(|(_, ids)| ids.len() > 1) {
+            for (act, dir) in acts.iter().filter(|(a, _)| ids.contains(a)) {
+                let mut save = SaveData::from_json("{}").unwrap();
+                save.area_id = area.clone();
+                let mut log = QuestLog::new(act_catalog(dir).unwrap().story());
+                let count = log.story.quests.len();
+                assert!(count > 0);
+                for _ in 0..count {
+                    log.restore_completed(&save.completed_quests);
+                    let cp = log.checkpoint().unwrap();
+                    save.quest_checkpoint = Some(cp.clone());
+                    let resume = saved_act(&acts, &save).unwrap();
+                    assert_eq!(resume.act, *act);
+                    assert!(resume.can_save);
+                    save.completed_quests.push(cp.quest_id);
+                    checked += 1;
+                }
+                eprintln!("{area} resumed act {act} at all {count} quest starts");
+            }
+        }
+        assert!(checked > 0, "expected a shared area in these catalogs");
     }
 }

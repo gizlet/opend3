@@ -467,6 +467,36 @@ impl LoadedAreaGpu {
     }
 }
 
+/// Spawn the same background wave for interactive play and graph validation.
+fn populate_area(
+    world: &mut CombatWorld,
+    monster_stats: &[MonsterStats],
+    allowed_monsters: &[usize],
+) {
+    if !allowed_monsters.is_empty() {
+        world.set_minion_pool(monster_stats, allowed_monsters);
+    }
+    let flags = crate::areas::dir().flags(&world.area_id);
+    world.set_safe(flags.safe);
+    world.area_outdoor = flags.outdoor;
+    if !world.is_town && !monster_stats.is_empty() && !allowed_monsters.is_empty() {
+        world.spawn_wave_filtered(monster_stats, allowed_monsters, WAVE_MONSTER_COUNT);
+        if flags.outdoor || flags.dungeon {
+            if let Some(gidx) = allowed_monsters.iter().copied().find(|&i| {
+                monster_stats
+                    .get(i)
+                    .is_some_and(|m| m.behavior == MonsterBehavior::Goblin)
+            }) {
+                if let Some(id) = world.spawn_treasure_goblin(gidx, None) {
+                    if let Some(goblin) = world.monsters.iter_mut().find(|m| m.id == id) {
+                        goblin.monster_type = monster_stats[gidx].monster_type;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_area_from_meta(
     source: &WorldSource,
@@ -522,25 +552,8 @@ fn load_area_from_meta(
         world.monster_loadouts = directory.loadouts(pack);
         world.drop_policy = pack.catalog.drop_policy()?;
     }
-    world.set_minion_pool(monster_stats, allowed_monsters);
+    populate_area(&mut world, monster_stats, allowed_monsters);
     let flags = directory.flags(&world.area_id);
-    world.set_safe(flags.safe);
-    world.area_outdoor = flags.outdoor;
-    if !world.is_town && !monster_stats.is_empty() {
-        world.spawn_wave_filtered(monster_stats, allowed_monsters, WAVE_MONSTER_COUNT);
-        if flags.outdoor || flags.dungeon {
-            if let Some(gidx) = monster_stats
-                .iter()
-                .position(|m| m.behavior == MonsterBehavior::Goblin)
-            {
-                if let Some(id) = world.spawn_treasure_goblin(gidx, None) {
-                    if let Some(goblin) = world.monsters.iter_mut().find(|m| m.id == id) {
-                        goblin.monster_type = monster_stats[gidx].monster_type;
-                    }
-                }
-            }
-        }
-    }
     if !world.is_town && !prop_templates.is_empty() {
         let pseed = area_prop_seed(&world.area_id, opts.drlg_seed);
         world.spawn_interact_props(prop_templates, pseed, flags.outdoor, flags.dungeon);
@@ -736,6 +749,7 @@ pub(crate) fn run_session(
         }
         .to_string()
     };
+    directory.set_seed(&start_area, opts.drlg_seed);
     let initial_meta = prepare_area_with_seed(
         &source,
         &canonical_area(&start_area),
@@ -921,6 +935,10 @@ pub(crate) fn run_session(
         }
         let mut total_portals = 0usize;
         let mut total_actors = 0usize;
+        let mut waves = 0usize;
+        let mut spawns = 0usize;
+        let mut borrowed = 0usize;
+        let mut kinds = HashSet::new();
         for n in &nodes {
             let meta = prepare_area_with_seed(&source, &n.id, true, opts.drlg_seed)?;
             let (sp, _, _, _) = meta
@@ -950,6 +968,13 @@ pub(crate) fn run_session(
                 }
             }
             total_portals += meta.portals.len();
+            directory.set_seed(&n.id, opts.drlg_seed);
+            let pool = area_monster_pool(pack, &n.id);
+            if pool.iter().any(|&i| i >= monster_stats.len())
+                || pool.iter().collect::<HashSet<_>>().len() > crate::areas::RESIDENT
+            {
+                return Err(format!("{}: invalid resident pool", n.id));
+            }
             println!(
                 "  node `{}` ({}) | drlg={} tiles={} walkable={} portals={} spawn=({:.1},{:.1})",
                 n.id,
@@ -961,10 +986,35 @@ pub(crate) fn run_session(
                 sp[0],
                 sp[1]
             );
+            drop(component);
+            let mut world = CombatWorld::new(meta.nav, n.id.clone(), sp, None);
+            world.monster_loadouts = directory.loadouts(pack);
+            populate_area(&mut world, &monster_stats, &pool);
+            if n.is_town && !world.monsters.is_empty() {
+                return Err(format!("{}: ambient wave in a safe area", n.id));
+            }
+            if !n.is_town && !pool.is_empty() {
+                if world.monsters.is_empty() {
+                    return Err(format!("{}: no reachable monster spawns", n.id));
+                }
+                let component = world.nav.component(sp)?;
+                for m in &world.monsters {
+                    if !pool.contains(&m.kind_idx) || !component.contains(m.pos) || !m.is_alive() {
+                        return Err(format!(
+                            "{}: invalid spawn {} at {:?}",
+                            n.id, m.kind_idx, m.pos
+                        ));
+                    }
+                    kinds.insert(m.kind_idx);
+                }
+                borrowed += usize::from(directory.allowed_monsters(&n.id, &n.id).is_empty());
+                waves += 1;
+                spawns += world.monsters.len();
+            }
         }
         println!(
-            "PASS --test-world-graph | walked={} portals={total_portals} actors={total_actors}",
-            nodes.len()
+            "PASS --test-world-graph | walked={} portals={total_portals} actors={total_actors} ambient_waves={waves} borrowed={borrowed} spawned={spawns} kinds={}",
+            nodes.len(), kinds.len()
         );
         return Ok(());
     }
@@ -1042,22 +1092,26 @@ pub(crate) fn run_session(
     }
 
     if opts.test_story || opts.test_quest {
-        let mut rewards = if opts.test_quest {
-            let spawn = initial_meta
-                .nav
-                .find_spawn(initial_meta.spawn_hint)
-                .ok_or("no walkable spawn for reward verification")?;
-            let mut w = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
-            w.item_templates = item_templates;
-            w.affix_defs = affix_defs;
-            w.exp_table = exp_table;
-            w.drop_policy = drop_policy;
-            w.hero.recompute_stats(&w.exp_table);
-            Some(w)
-        } else {
-            None
-        };
-        crate::story_test::run_story_test(
+        let spawn = initial_meta
+            .nav
+            .find_spawn(initial_meta.spawn_hint)
+            .ok_or("no walkable campaign start")?;
+        let mut campaign = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
+        campaign.item_templates = item_templates;
+        campaign.affix_defs = affix_defs;
+        campaign.gem_defs = gem_defs;
+        campaign.drop_policy = drop_policy;
+        campaign.exp_table = exp_table;
+        restore_hero(
+            &mut campaign,
+            opts,
+            loaded_save.as_ref(),
+            &power_names,
+            &hero_skill_pools,
+        );
+        campaign.hero.recompute_stats(&campaign.exp_table);
+        campaign.hero.hp = campaign.hero.max_hp;
+        let verified = crate::story_test::run_story_test(
             &source,
             &story,
             &all_bosses,
@@ -1066,8 +1120,13 @@ pub(crate) fn run_session(
             opts.act,
             opts.drlg_seed,
             &canonical_area(&start_area),
-            rewards.as_mut(),
+            campaign,
+            opts.test_quest,
+            loaded_save.as_ref(),
         )?;
+        if opts.test_quest && transition.next.is_some() {
+            transition.hero = Some(verified);
+        }
         return Ok(());
     }
 
@@ -1187,6 +1246,7 @@ pub(crate) fn run_session(
         let dir = crate::areas::dir();
         let mut fights = 0usize;
         let mut wins = 0usize;
+        let mut fallback = 0usize;
         for node in dir
             .nodes
             .iter()
@@ -1201,7 +1261,11 @@ pub(crate) fn run_session(
                 .find_spawn(meta.spawn_hint)
                 .ok_or_else(|| format!("{}: no walkable spawn", node.id))?;
             let mut world = CombatWorld::new(meta.nav, node.id.clone(), spawn, None);
-            world.set_minion_pool(&monster_stats, &directory.allowed_monsters(&node.id));
+            dir.set_seed(&node.id, opts.drlg_seed);
+            let allowed = area_monster_pool(pack, &node.id);
+            if !allowed.is_empty() {
+                world.set_minion_pool(&monster_stats, &allowed);
+            }
             world.hero.level = 12;
             world.hero.recompute_stats(&exp_table);
             spawn_configured_boss(&mut world, Some(bd));
@@ -1222,6 +1286,7 @@ pub(crate) fn run_session(
                 ticks as f32 / 30.0
             );
             fights += 1;
+            fallback += usize::from(skills.is_empty());
             if killed && (skills.is_empty() || kinds != 0) {
                 wins += 1;
             }
@@ -1234,8 +1299,20 @@ pub(crate) fn run_session(
                 "--test-boss: {wins}/{fights} bosses fought and used their skills"
             ));
         }
-        println!("PASS --test-boss | {wins}/{fights} data bosses fought with their data skills");
+        println!(
+            "PASS --test-boss | {wins}/{fights} defeated, data_loadouts={} fallback={fallback}",
+            fights - fallback
+        );
         return Ok(());
+    }
+
+    if opts.test_roster {
+        let spawn = initial_meta
+            .nav
+            .find_spawn(initial_meta.spawn_hint)
+            .ok_or("no walkable encounter start")?;
+        let world = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
+        return crate::story_test::test_roster(pack, world, &monster_stats);
     }
 
     if opts.test_combat {
@@ -1381,7 +1458,7 @@ pub(crate) fn run_session(
         let start_canon = canonical_area(&start_area);
         let start_is_town = crate::areas::dir().flags(&start_canon).safe;
         if !start_is_town || opts.spawn_boss {
-            let allowed = crate::areas::dir().allowed_monsters(&start_canon);
+            let allowed = area_monster_pool(pack, &start_canon);
             let subset = filter_archetypes(pack.world.monsters(), &allowed);
             ensure_combat_skins_loaded(
                 pack,
@@ -1408,7 +1485,7 @@ pub(crate) fn run_session(
         )?);
     }
 
-    let start_allowed = crate::areas::dir().allowed_monsters(&canonical_area(&start_area));
+    let start_allowed = area_monster_pool(pack, &canonical_area(&start_area));
     let (mut world, mut area_gpu) = load_area_from_meta(
         &source,
         &mut renderer,
@@ -1431,38 +1508,13 @@ pub(crate) fn run_session(
     world.gem_recipes = gem_recipes.clone();
     world.exp_table = exp_table.clone();
     world.hero.default_weapon_app_sno = hero_weapon_sno;
-    let mut desired_class = opts
-        .hero_class
-        .as_deref()
-        .and_then(HeroClass::from_str_loose)
-        .unwrap_or(HeroClass::Barbarian);
-    if let Some(ref sv) = loaded_save {
-        world.hero.level = sv.level.max(1);
-        world.hero.xp = sv.xp;
-        world.hero.kills = sv.kills;
-        world.hero.inventory = sv.inventory.clone();
-        if opts.hero_class.is_none() {
-            if let Some(saved_cls) = HeroClass::from_str_loose(&sv.hero_class) {
-                desired_class = saved_cls;
-            }
-        }
-    }
-    world
-        .hero
-        .set_class(desired_class, &power_names, &world.exp_table.clone());
-    apply_hero_skill_pools(&mut world.hero, &hero_skill_pools);
-    if let Some(ref sv) = loaded_save {
-        if opts.hero_class.is_none()
-            || HeroClass::from_str_loose(&sv.hero_class) == Some(desired_class)
-        {
-            for (slot, &sno) in sv.skill_snos.iter().take(ACTIVE_SKILL_SLOTS).enumerate() {
-                let _ = world.hero.equip_skill_by_sno(slot, sno as i32);
-            }
-            for (slot, &rn) in sv.skill_runes.iter().take(ACTIVE_SKILL_SLOTS).enumerate() {
-                world.hero.skill_runes[slot] = rn.min(5);
-            }
-        }
-    }
+    let desired_class = restore_hero(
+        &mut world,
+        opts,
+        loaded_save.as_ref(),
+        &power_names,
+        &hero_skill_pools,
+    );
     switch_hero_visuals(
         &source,
         &hero_anims_map,
@@ -2360,7 +2412,10 @@ pub(crate) fn run_session(
             prev_stick_dir = (0, 0);
             if edge(Button::Start, prev_start) {
                 if !world.hero.is_alive()
-                    || (!world.is_town && world.alive_monsters() == 0 && !monster_stats.is_empty())
+                    || (qlog.all_done()
+                        && !world.is_town
+                        && world.alive_monsters() == 0
+                        && !monster_stats.is_empty())
                 {
                     respawn_pressed = true;
                 } else {
@@ -2371,17 +2426,13 @@ pub(crate) fn run_session(
                 toggle_quests = true;
             }
             if edge(Button::A, prev_a) {
-                let near_npc = find_nearby_npc(&town_npcs, &world.area_id, world.hero.pos, 18.0)
-                    .is_some()
-                    || find_nearby_gizmo(&gizmos, &world.area_id, world.hero.pos, 18.0, &qlog)
+                let near_npc =
+                    interaction_at(&town_npcs, &gizmos, &world.area_id, world.hero.pos, &qlog)
                         .is_some()
-                    || world.nearest_interact_prop(world.hero.pos, 15.5).is_some()
-                    || find_nearby_portal(&area_gpu.portals, world.hero.pos, 17.5).is_some();
+                        || world.nearest_interact_prop(world.hero.pos, 15.5).is_some()
+                        || find_nearby_portal(&area_gpu.portals, world.hero.pos, 17.5).is_some();
                 let near_drop = world.nearest_item_drop(world.hero.pos, 14.0).is_some();
-                let near_enemy = world
-                    .nearest_alive_monster(world.hero.pos, HERO_CLEAVE_RANGE + 2.0)
-                    .is_some();
-                if (near_npc || near_drop) && !near_enemy {
+                if (near_npc || near_drop) && can_interact(&world) {
                     interact_pressed = true;
                 } else {
                     cleave_pressed = true;
@@ -2642,9 +2693,8 @@ pub(crate) fn run_session(
             }
         }
         if interact_pressed && !ui.is_open() && !world.try_pickup_nearest_item(14.0) {
-            if let Some(gz) =
-                find_nearby_gizmo(&gizmos, &world.area_id, world.hero.pos, 18.0, &qlog)
-            {
+            let target = interaction_at(&town_npcs, &gizmos, &world.area_id, world.hero.pos, &qlog);
+            if let Some(Interaction::Gizmo(gz)) = target {
                 let gid = gz.id.clone();
                 let gname = gz.name.clone();
                 world.spawn_ring(gz.pos, 1.5, 14.0, [1.0, 0.88, 0.36, 0.92], 0.55);
@@ -2654,15 +2704,7 @@ pub(crate) fn run_session(
                         silent_save = true;
                     }
                 }
-            } else if let Some(npc) = town_npcs
-                .iter()
-                .find(|n| {
-                    n.area_id == world.area_id
-                        && qlog.npc_marker(&n.id).is_some()
-                        && (world.hero.pos[0] - n.pos[0]).hypot(world.hero.pos[1] - n.pos[1]) < 18.0
-                })
-                .or_else(|| find_nearby_npc(&town_npcs, &world.area_id, world.hero.pos, 18.0))
-            {
+            } else if let Some(Interaction::Npc(npc)) = target {
                 let aud_pack = match &source {
                     WorldSource::Pack(pack) => pack.audio.as_ref(),
                     WorldSource::Casc(_) => None,
@@ -2763,12 +2805,13 @@ pub(crate) fn run_session(
                         boss_def = quest_b.or_else(|| {
                             crate::areas::dir().boss(&all_bosses, &next_canon).cloned()
                         });
-                        let next_allowed = crate::areas::dir().allowed_monsters(&next_canon);
+                        directory.set_seed(&next_canon, seed_ov);
+                        let next_allowed = area_monster_pool(pack, &next_canon);
                         let quest_wave = !qlog.pending_spawns(&next_canon).is_empty();
                         if let WorldSource::Pack(pack) = &source {
                             if !next_is_town || need_boss || quest_wave {
-                                let pool = area_monster_pool(pack, &next_canon);
-                                let subset = filter_archetypes(pack.world.monsters(), &pool);
+                                let subset =
+                                    filter_archetypes(pack.world.monsters(), &next_allowed);
                                 ensure_combat_skins_loaded(
                                     pack,
                                     &source,
@@ -2870,13 +2913,13 @@ pub(crate) fn run_session(
         }
 
         if respawn_pressed {
-            let allowed = crate::areas::dir().allowed_monsters(&world.area_id);
+            let allowed = area_monster_pool(pack, &world.area_id);
             if !world.hero.is_alive() {
                 world.hero.respawn(area_gpu.spawn);
-                if !world.is_town && !monster_stats.is_empty() && world.alive_monsters() == 0 {
+                if !world.is_town && !allowed.is_empty() && world.alive_monsters() == 0 {
                     world.spawn_wave_filtered(&monster_stats, &allowed, WAVE_MONSTER_COUNT);
                 }
-            } else if !world.is_town && !monster_stats.is_empty() {
+            } else if !world.is_town && !allowed.is_empty() {
                 world.spawn_wave_filtered(&monster_stats, &allowed, WAVE_MONSTER_COUNT);
             }
         }
@@ -3115,7 +3158,7 @@ pub(crate) fn run_session(
         if is_packed {
             if !world.summons.is_empty() && skin_templates.len() <= 1 {
                 if let WorldSource::Pack(pack) = &source {
-                    let allowed = crate::areas::dir().allowed_monsters(&world.area_id);
+                    let allowed = area_monster_pool(pack, &world.area_id);
                     let subset = filter_archetypes(pack.world.monsters(), &allowed);
                     ensure_combat_skins_loaded(
                         pack,
@@ -4258,6 +4301,7 @@ fn render_frame(
             renderer,
             ui_sprites,
             world,
+            qlog,
             &area_gpu.area_title,
             archetypes,
             &frame.view_proj,
@@ -4481,6 +4525,7 @@ fn build_hud(
     renderer: &mut Renderer,
     ui_sprites: &HashMap<String, [f32; 4]>,
     world: &CombatWorld,
+    qlog: &QuestLog,
     area_title: &str,
     archetypes: &[PackedMonsterArchetype],
     vp: &Mat4,
@@ -4880,7 +4925,11 @@ fn build_hud(
             );
         }
     } else if !world.is_town && world.alive_monsters() == 0 && !archetypes.is_empty() {
-        let msg = format!("第 {} 波已清空！按 R / Start 下一波", world.wave);
+        let msg = if qlog.all_done() {
+            format!("第 {} 波已清空！按 R / Start 下一波", world.wave)
+        } else {
+            "此处敌人已清空，按 Start 打开地图".to_owned()
+        };
         draw_banner(
             hud,
             swf,
@@ -5557,6 +5606,42 @@ fn ensure_weapon_loaded(
     fallback_sno
 }
 
+pub(crate) fn can_interact(world: &CombatWorld) -> bool {
+    world.hero.is_alive()
+        && world
+            .nearest_alive_monster(world.hero.pos, HERO_CLEAVE_RANGE + 2.)
+            .is_none()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Interaction<'a> {
+    Npc(&'a PackedTownNpc),
+    Gizmo(&'a PackedGizmo),
+}
+
+/// The same target must win in the client and the headless input driver.
+/// Give active objectives priority, then use actual distance, not catalog order.
+pub(crate) fn interaction_at<'a>(
+    npcs: &'a [PackedTownNpc],
+    gizmos: &'a [PackedGizmo],
+    area: &str,
+    pos: [f32; 3],
+    log: &QuestLog,
+) -> Option<Interaction<'a>> {
+    let dist = |p: [f32; 3]| (p[0] - pos[0]).powi(2) + (p[1] - pos[1]).powi(2);
+    let active = npcs
+        .iter()
+        .filter(|n| n.area_id == area && dist(n.pos) < 18. * 18. && log.npc_marker(&n.id).is_some())
+        .min_by(|a, b| dist(a.pos).total_cmp(&dist(b.pos)));
+    let gizmo = find_nearby_gizmo(gizmos, area, pos, 18., log);
+    match (active, gizmo) {
+        (Some(n), Some(g)) if dist(n.pos) < dist(g.pos) => Some(Interaction::Npc(n)),
+        (_, Some(g)) => Some(Interaction::Gizmo(g)),
+        (Some(n), None) => Some(Interaction::Npc(n)),
+        _ => find_nearby_npc(npcs, area, pos, 18.).map(Interaction::Npc),
+    }
+}
+
 fn find_nearby_npc<'a>(
     npcs: &'a [PackedTownNpc],
     area_id: &str,
@@ -6081,7 +6166,7 @@ pub(crate) fn area_monster_pool(pack: &PackRuntime, area_id: &str) -> Vec<usize>
     while !frontier.is_empty() {
         let mut next = Vec::new();
         for a in &frontier {
-            let own = dir.allowed_monsters(a);
+            let own = dir.allowed_monsters(area_id, a);
             if !own.is_empty() {
                 return own;
             }
@@ -6211,7 +6296,7 @@ pub(crate) fn conv_lines(
     })
 }
 
-fn world_map_cursor(ui: &UiState, area_id: &str) -> usize {
+pub(crate) fn world_map_cursor(ui: &UiState, area_id: &str) -> usize {
     let cur = canonical_area(area_id);
     if !ui.world_nodes.is_empty() {
         ui.world_nodes.iter().position(|n| n.id == cur).unwrap_or(0)
@@ -6220,7 +6305,7 @@ fn world_map_cursor(ui: &UiState, area_id: &str) -> usize {
     }
 }
 
-fn find_nearby_portal(
+pub(crate) fn find_nearby_portal(
     portals: &[PackedPortal],
     pos: [f32; 3],
     max_dist: f32,
@@ -6419,6 +6504,48 @@ fn build_hero_skill_pools(
     out
 }
 
+fn restore_hero(
+    world: &mut CombatWorld,
+    opts: &Opts,
+    loaded_save: Option<&SaveData>,
+    power_names: &HashMap<i32, String>,
+    hero_skill_pools: &HashMap<HeroClass, (Vec<SkillSpec>, Vec<PassiveSpec>)>,
+) -> HeroClass {
+    let mut desired_class = opts
+        .hero_class
+        .as_deref()
+        .and_then(HeroClass::from_str_loose)
+        .unwrap_or(HeroClass::Barbarian);
+    if let Some(sv) = loaded_save {
+        world.hero.level = sv.level.max(1);
+        world.hero.xp = sv.xp;
+        world.hero.kills = sv.kills;
+        world.hero.inventory = sv.inventory.clone();
+        if opts.hero_class.is_none() {
+            if let Some(saved_cls) = HeroClass::from_str_loose(&sv.hero_class) {
+                desired_class = saved_cls;
+            }
+        }
+    }
+    world
+        .hero
+        .set_class(desired_class, power_names, &world.exp_table);
+    apply_hero_skill_pools(&mut world.hero, hero_skill_pools);
+    if let Some(sv) = loaded_save {
+        if opts.hero_class.is_none()
+            || HeroClass::from_str_loose(&sv.hero_class) == Some(desired_class)
+        {
+            for (slot, &sno) in sv.skill_snos.iter().take(ACTIVE_SKILL_SLOTS).enumerate() {
+                let _ = world.hero.equip_skill_by_sno(slot, sno as i32);
+            }
+            for (slot, &rn) in sv.skill_runes.iter().take(ACTIVE_SKILL_SLOTS).enumerate() {
+                world.hero.skill_runes[slot] = rn.min(5);
+            }
+        }
+    }
+    desired_class
+}
+
 fn apply_hero_skill_pools(
     hero: &mut HeroSim,
     pools: &HashMap<HeroClass, (Vec<SkillSpec>, Vec<PassiveSpec>)>,
@@ -6432,15 +6559,12 @@ fn filter_archetypes(
     all: &[PackedMonsterArchetype],
     allowed: &[usize],
 ) -> Vec<PackedMonsterArchetype> {
-    let out: Vec<PackedMonsterArchetype> = if allowed.is_empty() {
-        all.iter().take(6).cloned().collect()
-    } else {
-        allowed
-            .iter()
-            .filter_map(|&i| all.get(i).cloned())
-            .collect()
-    };
-    out
+    let mut seen = HashSet::new();
+    allowed
+        .iter()
+        .filter(|&&i| seen.insert(i))
+        .filter_map(|&i| all.get(i).cloned())
+        .collect()
 }
 
 fn area_prop_seed(area_id: &str, seed_override: Option<u64>) -> u64 {

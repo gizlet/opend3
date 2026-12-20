@@ -17,6 +17,7 @@ pub mod gb_type {
     pub const MONSTER_LEVELS: i32 = 5;
     pub const HEROES: i32 = 7;
     pub const AFFIXES: i32 = 8;
+    pub const INVENTORY: i32 = 9;
     pub const RARE_NAMES: i32 = 16;
     pub const MONSTER_AFFIXES: i32 = 18;
     pub const MONSTER_NAMES: i32 = 19;

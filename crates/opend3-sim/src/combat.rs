@@ -94,6 +94,8 @@ pub enum MonsterBehavior {
     Burrower = 6,
     Shielded = 7,
     Goblin = 8,
+    /// Damageable quest scenery with an idle and a destruction clip.
+    Destructible = 9,
 }
 
 impl MonsterBehavior {
@@ -107,6 +109,7 @@ impl MonsterBehavior {
             6 => Self::Burrower,
             7 => Self::Shielded,
             8 => Self::Goblin,
+            9 => Self::Destructible,
             _ => Self::Melee,
         }
     }
@@ -804,6 +807,10 @@ pub struct MonsterSim {
 }
 
 impl MonsterSim {
+    fn can_separate(&self) -> bool {
+        self.immobilize_timer <= 0. && self.behavior != MonsterBehavior::Destructible
+    }
+
     #[inline]
     pub fn is_alive(&self) -> bool {
         self.hp > 0.0 && self.state != AnimState::Death
@@ -1034,6 +1041,21 @@ pub struct CombatInput {
     pub dt: f32,
 }
 
+struct Bleed {
+    target_id: u32,
+    total: f32,
+    duration: f32,
+    age: f64,
+}
+
+#[derive(Default)]
+struct MonsterHit {
+    kb_dir: [f32; 2],
+    kb_dist: f32,
+    allow_stagger: bool,
+    is_crit: bool,
+}
+
 pub struct CombatWorld {
     pub nav: NavWorld,
     pub area_id: String,
@@ -1072,6 +1094,7 @@ pub struct CombatWorld {
     /// Affixes from data (`AffixList`).
     pub affix_defs: Vec<crate::items::AffixDef>,
     in_proc: bool,
+    bleeds: Vec<Bleed>,
     /// Gems and jeweler combines from data.
     pub gem_defs: Vec<crate::items::GemDef>,
     pub gem_recipes: Vec<crate::items::GemRecipe>,
@@ -1158,6 +1181,7 @@ impl CombatWorld {
             minion: None,
             affix_defs: Vec::new(),
             in_proc: false,
+            bleeds: Vec::new(),
             gem_defs: Vec::new(),
             gem_recipes: Vec::new(),
             procs_fired: 0,
@@ -1271,13 +1295,14 @@ impl CombatWorld {
     pub fn spawn_loot_burst(&mut self, pos: [f32; 3], is_elite: bool) {
         let lv = self.hero.level.max(1);
         let fortune = matches!(self.hero.shrine_buff, Some((ShrineKind::Fortune, t)) if t > 0.0);
-        // Always scatter some gold
-        let gold = ((12.0 + lv as f32 * 8.0)
-            * if is_elite { 2.8 } else { 1.0 }
-            * (1.0 + self.hero.stats.gold_find.max(0.0) * 0.01)
-            * if fortune { 1.45 } else { 1.0 }
-            * (0.75 + self.next_f32() * 0.5))
-            .round() as u32;
+        // Offline policy, using the same draw order as older packs.
+        let gold = self.drop_policy.gold.amount(
+            lv,
+            is_elite,
+            fortune,
+            self.hero.stats.gold_find,
+            self.next_f32(),
+        );
         if gold > 0 {
             let gp = self.scatter_drop_pos(pos, 2.0, 4.5);
             let id = self.alloc_id();
@@ -1288,46 +1313,49 @@ impl CombatWorld {
                 age: 0.0,
             });
         }
-        // Health globe chance
-        if is_elite || self.next_f32() < 0.30 + self.hero.stats.globe_chance * 0.01 {
+        let globe = self.drop_policy.globe;
+        let chance = globe.chance.rate(is_elite);
+        // Guaranteed globes (including default elites) consume no chance draw.
+        if chance == 1.
+            || (chance > 0. && self.next_f32() < chance + self.hero.stats.globe_chance * 0.01)
+        {
             let hp = self.scatter_drop_pos(pos, 2.5, 5.5);
             let id = self.alloc_id();
             self.drops.push(GroundDrop {
                 id,
                 pos: hp,
-                kind: DropKind::HealthGlobe(0.28),
+                kind: DropKind::HealthGlobe(f32::from(globe.heal_pct) / 100.),
                 age: 0.0,
             });
         }
-        // Death's breath: elites of high level.
-        if is_elite && lv >= 61 && self.next_f32() < 0.5 {
-            self.hero.inventory.materials.deaths_breath += 1;
+        let breath = self.drop_policy.deaths_breath;
+        if is_elite
+            && lv >= u32::from(breath.min_level)
+            && self.next_f32() < f32::from(breath.chance_pct) / 100.
+        {
+            let count = &mut self.hero.inventory.materials.deaths_breath;
+            *count = count.saturating_add(1);
         }
-        // Gem drop: a gem of the highest data level the hero has reached.
-        if !self.gem_defs.is_empty() && self.next_f32() < if is_elite { 0.35 } else { 0.05 } {
-            let best = self
+        if !self.gem_defs.is_empty() && self.next_f32() < self.drop_policy.gems.rate(is_elite) {
+            // Keep the selection draw even below the first tier, but never
+            // substitute a locked gem if the catalog has no eligible entry.
+            let pick = self.next_u32() as usize;
+            if let Some(best) = self
                 .gem_defs
                 .iter()
-                .filter(|g| u32::from(g.item_level) <= lv)
                 .map(|g| g.item_level)
+                .filter(|&level| u32::from(level) <= lv)
                 .max()
-                .unwrap_or_else(|| {
-                    self.gem_defs
-                        .iter()
-                        .map(|g| g.item_level)
-                        .min()
-                        .unwrap_or(1)
-                });
-            let pool: Vec<usize> = (0..self.gem_defs.len())
-                .filter(|&i| self.gem_defs[i].item_level == best)
-                .collect();
-            if !pool.is_empty() {
-                let pick = pool[(self.next_u32() as usize) % pool.len()];
-                let g = &self.gem_defs[pick];
-                let (id, name) = (g.id.clone(), g.name.clone());
-                self.hero.inventory.add_gems(&id, 1);
-                self.gems_found += 1;
-                self.push_toast(format!("获得宝石：{name}"), [0.55, 0.9, 1.0, 1.0]);
+            {
+                let pool: Vec<_> = self
+                    .gem_defs
+                    .iter()
+                    .filter(|g| g.item_level == best)
+                    .collect();
+                let gem = pool[pick % pool.len()];
+                self.hero.inventory.add_gems(&gem.id, 1);
+                self.gems_found = self.gems_found.saturating_add(1);
+                self.push_toast(format!("获得宝石：{}", gem.name), [0.55, 0.9, 1.0, 1.0]);
             }
         }
         // Equipment drop(s)
@@ -1459,16 +1487,23 @@ impl CombatWorld {
         self.monsters.iter().filter(|m| m.is_alive()).count()
     }
 
-    fn next_u32(&mut self) -> u32 {
-        self.rng = self
-            .rng
+    fn draw_u32(rng: &mut u64) -> u32 {
+        *rng = rng
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        (self.rng >> 32) as u32
+        (*rng >> 32) as u32
+    }
+
+    fn draw_f32(rng: &mut u64) -> f32 {
+        (Self::draw_u32(rng) & 0x00FF_FFFF) as f32 / 16_777_216.0
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        Self::draw_u32(&mut self.rng)
     }
 
     fn next_f32(&mut self) -> f32 {
-        (self.next_u32() & 0x00FF_FFFF) as f32 / 16_777_216.0
+        Self::draw_f32(&mut self.rng)
     }
 
     /// Deterministically populate walkable monster spawns away from `hero.pos`.
@@ -1595,7 +1630,8 @@ impl CombatWorld {
                 }
             };
             let st = table[kind_idx];
-            let is_elite = idx == count.min(4) || (idx > 0 && idx % 9 == 0);
+            let is_elite = st.behavior != MonsterBehavior::Destructible
+                && (idx == count.min(4) || (idx > 0 && idx % 9 == 0));
             let hp_mul = wave_scale * if is_elite { 1.85 } else { 1.0 };
             let dmg_mul = (1.0 + (self.wave.saturating_sub(1) as f32) * 0.14)
                 * if is_elite { 1.35 } else { 1.0 };
@@ -1691,10 +1727,10 @@ impl CombatWorld {
     }
 
     pub fn set_minion_pool(&mut self, table: &[MonsterStats], allowed: &[usize]) {
-        let candidates = table
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| allowed.is_empty() || allowed.contains(i));
+        let candidates = table.iter().enumerate().filter(|(i, m)| {
+            m.behavior != MonsterBehavior::Destructible
+                && (allowed.is_empty() || allowed.contains(i))
+        });
         self.minion = candidates
             .min_by_key(|(_, m)| (!m.is_skeleton, m.behavior != MonsterBehavior::Melee))
             .map(|(index, m)| (index, *m));
@@ -2367,6 +2403,7 @@ impl CombatWorld {
             }
         }
         self.hero.state_time += dt;
+        self.step_bleeds(dt);
 
         if self.hero.is_alive() {
             self.hero.hp =
@@ -3002,7 +3039,7 @@ impl CombatWorld {
                             m.slow_timer = m.slow_timer.max(slow_secs * resist);
                             m.slow_frac = m.slow_frac.max(0.40);
                         }
-                        if pull {
+                        if pull && m.behavior != MonsterBehavior::Destructible {
                             let (px, py) = norm_xy(hpos[0] - m.pos[0], hpos[1] - m.pos[1]);
                             let mut p = m.pos;
                             slide_move(&self.nav, &mut p, px, py, 6.5 * resist, 1.0);
@@ -3231,17 +3268,24 @@ impl CombatWorld {
                             Some(EliteAffix::Molten) => Some(FIRE),
                             _ => hz.source.and_then(|s| s.element),
                         };
-                        let stats = &self.hero.stats;
-                        // Only the opening pulse roots walking for one tick. Dodge and
-                        // movement skills remain available to escape the next pulse.
-                        if first
-                            && self.hero.invuln_timer <= 0.0
-                            && matches!(hz.affix, Some(EliteAffix::Frozen | EliteAffix::Jailer))
-                        {
-                            let duration =
-                                hz.tick * (1.0 - stats.cc_reduction.clamp(0.0, 100.0) * 0.01);
-                            self.hero.root_timer = self.hero.root_timer.max(duration);
+                        // The two opening pulses share a movement lock, but roll
+                        // resistance by source before applying duration reduction.
+                        let resist = match hz.affix {
+                            Some(EliteAffix::Frozen) => Some(self.hero.stats.freeze_resist),
+                            Some(EliteAffix::Jailer) => Some(self.hero.stats.root_resist),
+                            _ => None,
+                        };
+                        if let Some(chance) = resist {
+                            if first
+                                && self.hero.invuln_timer <= 0.
+                                && (chance <= 0. || self.next_f32() >= chance.min(100.) * 0.01)
+                            {
+                                let reduction = self.hero.stats.cc_reduction.clamp(0., 100.);
+                                let duration = hz.tick * (1. - reduction * 0.01);
+                                self.hero.root_timer = self.hero.root_timer.max(duration);
+                            }
                         }
+                        let stats = &self.hero.stats;
                         hero_dmg += dmg
                             * hz.source.map_or(1.0, |s| s.multiplier(stats))
                             * stats.resistance_multiplier(element);
@@ -3363,16 +3407,17 @@ impl CombatWorld {
             .and_then(|i| self.hero.stats.damage_vs_type.get(i))
             .copied()
             .unwrap_or_default();
-        let target_dmg = raw_dmg
-            * (1.0 + versus * 0.01).max(0.)
-            * self
-                .hero
-                .stats
-                .damage_multiplier(target.is_elite || target.is_boss, None);
+        let type_multiplier = (1.0 + versus * 0.01).max(0.);
+        let elite_multiplier = self
+            .hero
+            .stats
+            .damage_multiplier(target.is_elite || target.is_boss, None);
         let is_crit =
             self.next_f32() < (self.hero.crit_chance.clamp(0.05, 0.75) + crit_bonus).clamp(0., 1.);
         let jitter = 0.90 + self.next_f32() * 0.20;
-        let dmg = (target_dmg
+        let dmg = (raw_dmg
+            * type_multiplier
+            * elite_multiplier
             * jitter
             * if is_crit {
                 1.0 + self.hero.crit_damage
@@ -3414,6 +3459,85 @@ impl CombatWorld {
             self.in_proc = false;
         }
 
+        let hit = MonsterHit {
+            kb_dir,
+            kb_dist,
+            allow_stagger,
+            is_crit,
+        };
+        self.resolve_monster_damage(idx, dmg, Some(hit));
+        if !self.in_proc && self.hero.is_alive() && self.monsters[idx].is_alive() && raw_dmg > 0. {
+            self.roll_bleeds(self.monsters[idx].id, type_multiplier * elite_multiplier);
+        }
+    }
+
+    fn roll_bleeds(&mut self, target_id: u32, target_multiplier: f32) {
+        // AttributeDescriptions gives total damage over time. Weapon bleed
+        // snapshots the weapon before the triggering skill's coefficient or crit.
+        let sources = self
+            .hero
+            .inventory
+            .bleed_sources(self.hero.level, self.hero_effective_damage());
+        for source in sources {
+            if Self::draw_f32(&mut self.rng) >= source.chance_pct * 0.01 {
+                continue;
+            }
+            let mut total = source.min;
+            if source.delta > 0. {
+                total += Self::draw_f32(&mut self.rng) * source.delta;
+            }
+            total *= target_multiplier;
+            if total.is_finite() && total > 0. {
+                self.bleeds.push(Bleed {
+                    target_id,
+                    total,
+                    duration: source.seconds,
+                    age: 0.,
+                });
+            }
+        }
+    }
+
+    // Offline cadence: each successful roll pays its own total in one-second
+    // ticks, including any final partial second. Monster indices can change.
+    fn step_bleeds(&mut self, dt: f32) {
+        let mut bleeds = std::mem::take(&mut self.bleeds);
+        bleeds.retain_mut(|bleed| {
+            // Accumulate frame deltas in double precision before comparing
+            // against the source's f32 duration at a tick boundary.
+            let previous = (bleed.age as f32).floor();
+            bleed.age += f64::from(dt);
+            let age = bleed.age as f32;
+            let done = age >= bleed.duration;
+            let through = if done { bleed.duration } else { age.floor() };
+            if through <= previous {
+                return true;
+            }
+            let Some(idx) = self
+                .monsters
+                .iter()
+                .position(|m| m.id == bleed.target_id && m.is_alive())
+            else {
+                return false;
+            };
+            let damage = bleed.total * ((through - previous) / bleed.duration);
+            self.resolve_monster_damage(idx, damage, None);
+            !done && self.monsters[idx].is_alive()
+        });
+        self.bleeds = bleeds;
+    }
+
+    /// Share shields, death events and rewards. Periodic damage bypasses
+    /// attack rolls, on-hit effects, splash and target selection entirely.
+    fn resolve_monster_damage(&mut self, idx: usize, dmg: f32, hit: Option<MonsterHit>) {
+        let direct = hit.is_some();
+        let MonsterHit {
+            kb_dir,
+            kb_dist,
+            allow_stagger,
+            is_crit,
+        } = hit.unwrap_or_default();
+        let stats = self.hero.stats;
         let (
             mid,
             mpos,
@@ -3432,18 +3556,18 @@ impl CombatWorld {
                 return;
             }
             let eff_dmg = if m.shield_timer > 0.0 {
-                (dmg * 0.25).max(1.0)
+                (dmg * 0.25).max(if direct { 1. } else { 0. })
             } else {
                 dmg
             };
             m.hp = (m.hp - eff_dmg).max(0.0);
             m.hit_flash = 0.12;
-            // Wake aggroed monster
-            if m.state == AnimState::Idle {
+            let fixed = m.behavior == MonsterBehavior::Destructible;
+            if !fixed && m.state == AnimState::Idle {
                 m.state = AnimState::Run;
                 m.state_time = 0.0;
             }
-            let kb = if m.is_boss {
+            let kb = if fixed || m.is_boss {
                 0.0
             } else if m.is_elite {
                 kb_dist * if is_crit { 0.65 } else { 0.45 }
@@ -3477,7 +3601,7 @@ impl CombatWorld {
                     m.damage,
                 )
             } else {
-                if allow_stagger && !m.is_elite && !gob && m.state != AnimState::Attack1 {
+                if allow_stagger && !fixed && !m.is_elite && !gob && m.state != AnimState::Attack1 {
                     m.state = AnimState::Hit;
                     m.state_time = 0.0;
                 }
@@ -3487,7 +3611,9 @@ impl CombatWorld {
             }
         };
 
-        self.target_monster_id = Some(mid);
+        if direct {
+            self.target_monster_id = Some(mid);
+        }
         let jx = (self.next_f32() - 0.5) * 2.6;
         let jy = (self.next_f32() - 0.5) * 2.6;
         let vx = (self.next_f32() - 0.5) * 11.5;
@@ -3508,7 +3634,7 @@ impl CombatWorld {
         self.popups.push(DamagePopup {
             pos: [mpos[0] + jx, mpos[1] + jy, mpos[2] + 7.5],
             vel: [vx, vy, vz],
-            value: dmg as i32,
+            value: dmg.round().max(1.) as i32,
             kind: if is_crit {
                 PopupKind::Crit
             } else {
@@ -3526,6 +3652,13 @@ impl CombatWorld {
         if is_crit {
             self.hitstop_timer = self.hitstop_timer.max(0.036);
             self.trigger_shake(1.15, 0.16);
+        }
+        if killed && self.monsters[idx].behavior == MonsterBehavior::Destructible {
+            // A quest can listen for this actor ID. Destruction does not roll
+            // monster loot, grant combat XP, or increase the hero's streak.
+            self.recent_kills += 1;
+            self.defeated_kinds.push(self.monsters[idx].kind_idx);
+            return;
         }
         if killed {
             self.hitstop_timer = self.hitstop_timer.max(if is_boss { 0.09 } else { 0.026 });
@@ -3669,7 +3802,7 @@ impl CombatWorld {
             self.popups.push(DamagePopup {
                 pos: [hpos[0], hpos[1], hpos[2] + 7.5],
                 vel: [0.0, 0.0, 6.2],
-                value: collected_gold as i32,
+                value: collected_gold.min(i32::MAX as u32) as i32,
                 kind: PopupKind::Gold,
                 color: None,
                 age: 0.0,
@@ -3785,7 +3918,7 @@ impl CombatWorld {
                 m.death_timer -= dt;
                 continue;
             }
-            if !hero_alive {
+            if !hero_alive || m.behavior == MonsterBehavior::Destructible {
                 if m.state != AnimState::Idle {
                     m.state = AnimState::Idle;
                     m.state_time = 0.0;
@@ -4403,6 +4536,7 @@ impl CombatWorld {
             let mut revived_pos = None;
             for m in &mut self.monsters {
                 if !m.is_boss
+                    && m.behavior != MonsterBehavior::Destructible
                     && m.state == AnimState::Death
                     && m.death_timer > 0.5
                     && dist2_xy([m.pos[0], m.pos[1]], [origin[0], origin[1]]) <= 30.0 * 30.0
@@ -4578,6 +4712,12 @@ impl CombatWorld {
             return;
         }
         self.hero.hp = (self.hero.hp - dmg).max(0.0);
+        // Convert only damage actually taken after mitigation and shields.
+        // A lethal hit cannot be undone by the heal.
+        if self.hero.hp > 0. && self.hero.stats.damage_to_life > 0. {
+            let heal = dmg * (self.hero.stats.damage_to_life.min(100.) * 0.01);
+            self.hero.hp = (self.hero.hp + heal).min(self.hero.max_hp);
+        }
         self.hero.hit_flash = 0.14;
         self.hero.invuln_timer = 0.25;
         self.trigger_shake(0.95, 0.15);
@@ -4619,15 +4759,15 @@ impl CombatWorld {
                     let d = d2.sqrt().max(0.01);
                     let push = (min_d - d) * 0.35;
                     let (nx, ny) = (dx / d, dy / d);
-                    if self.monsters[i].immobilize_timer <= 0. {
+                    if self.monsters[i].can_separate() {
                         slide_move(&self.nav, &mut self.monsters[i].pos, -nx, -ny, push, 1.0);
                     }
-                    if self.monsters[j].immobilize_timer <= 0. {
+                    if self.monsters[j].can_separate() {
                         slide_move(&self.nav, &mut self.monsters[j].pos, nx, ny, push, 1.0);
                     }
                 }
             }
-            if self.hero.is_alive() && self.monsters[i].immobilize_timer <= 0. {
+            if self.hero.is_alive() && self.monsters[i].can_separate() {
                 let dx = self.monsters[i].pos[0] - self.hero.pos[0];
                 let dy = self.monsters[i].pos[1] - self.hero.pos[1];
                 let min_d = self.monsters[i].radius + HERO_RADIUS;
@@ -5472,6 +5612,240 @@ mod damage_tests {
         w
     }
 
+    fn equip_effects(w: &mut CombatWorld, slot: EquipSlot, effects: &[(i32, f32)]) {
+        use crate::items::{roll_item_for_slot, AffixModifier, ItemAffix};
+        let mut item = roll_item_for_slot(
+            &mut 1,
+            1 + slot as u64,
+            1,
+            slot,
+            ItemRarity::Common,
+            &[],
+            &[],
+        );
+        item.affixes = effects
+            .iter()
+            .map(|&(attr, value)| ItemAffix {
+                kind: AffixModifier::kind_for(attr, -1).unwrap(),
+                value,
+                power_sno: -1,
+            })
+            .collect();
+        w.hero.inventory.equipped[slot as usize] = Some(item);
+    }
+
+    #[test]
+    fn bleed_rolls_each_source_and_snapshots_its_own_total() {
+        let mut w = encounter();
+        equip_effects(
+            &mut w,
+            EquipSlot::Weapon,
+            &[(1148, 30.), (1149, 10.), (1150, 5.)],
+        );
+        equip_effects(
+            &mut w,
+            EquipSlot::Ring1,
+            &[(1151, 35.), (1152, 350.), (1153, 5.)],
+        );
+        w.hero.damage_base = 20.;
+        // First roll misses (57%), second succeeds (3%). A pooled roll would
+        // incorrectly include the flat damage in the weapon bleed.
+        w.rng = 42;
+        w.damage_with_skill_crit(0, 100., [0.; 2], 0., false, 1.);
+        let initial = w.monsters[0].hp;
+        assert_eq!(w.bleeds.len(), 1);
+        assert_eq!(w.bleeds[0].total, 70.);
+        w.hero.damage_base = 400.;
+        w.hero.inventory.equipped.fill(None);
+        w.step_bleeds(0.75);
+        assert_eq!(w.monsters[0].hp, initial);
+        for tick in 1..=5 {
+            w.step_bleeds(if tick == 1 { 0.25 } else { 1. });
+            assert_eq!(w.monsters[0].hp, initial - 14. * tick as f32);
+        }
+        assert!(w.bleeds.is_empty());
+
+        equip_effects(
+            &mut w,
+            EquipSlot::Weapon,
+            &[(1148, 100.), (1149, 10.), (1150, 5.)],
+        );
+        w.rng = 1;
+        w.damage_monster(0, 1., [0.; 2], 0., false);
+        let total = w.bleeds[0].total;
+        assert!((10.0..15.0).contains(&total));
+        let hp = w.monsters[0].hp;
+        w.step_bleeds(5.);
+        assert!((hp - w.monsters[0].hp - total).abs() < 0.001);
+    }
+
+    #[test]
+    fn static_target_stays_fixed_and_reports_one_death_without_combat_rewards() {
+        let mut w = encounter();
+        let m = &mut w.monsters[0];
+        m.behavior = MonsterBehavior::from_u8(9);
+        m.pos = [50.1, 50., 0.];
+        let start = m.pos;
+        let hp = w.hero.hp;
+        let xp = w.hero.xp;
+        for _ in 0..120 {
+            w.step(CombatInput {
+                dt: 1. / 30.,
+                ..Default::default()
+            });
+        }
+        w.damage_monster(0, 1., [1., 0.], 10., true);
+        assert_eq!(w.hero.hp, hp);
+        assert_eq!(w.monsters[0].pos, start);
+        assert_eq!(w.monsters[0].state, AnimState::Idle);
+        for _ in 0..2 {
+            w.damage_monster(0, 100_000., [1., 0.], 10., true);
+        }
+        assert_eq!(w.monsters[0].state, AnimState::Death);
+        assert_eq!(w.defeated_kinds, [0]);
+        assert_eq!(w.recent_kills, 1);
+        assert_eq!((w.hero.xp, w.hero.kills), (xp, 0));
+        assert!(w.drops.is_empty());
+    }
+
+    #[test]
+    fn bleed_world_steps_keep_fractional_damage_and_apply_target_bonuses_once() {
+        let mut w = encounter();
+        equip_effects(
+            &mut w,
+            EquipSlot::Weapon,
+            &[(1148, 100.), (1149, 1.), (1150, 0.)],
+        );
+        w.monsters[0].is_elite = true;
+        w.monsters[0].stun_timer = 10.;
+        w.hero.stats.elite_damage = 100.;
+        w.damage_with_skill_crit(0, 1., [0.; 2], 0., false, -1.);
+        let hp = w.monsters[0].hp;
+        w.hero.stats.elite_damage = 0.;
+        for _ in 0..250 {
+            w.step(CombatInput {
+                dt: 0.02,
+                ..Default::default()
+            });
+        }
+        assert!(w.bleeds.is_empty());
+        assert!((hp - w.monsters[0].hp - 2.).abs() < 0.001);
+    }
+
+    #[test]
+    fn bleed_ticks_credit_the_original_target_once_without_on_hit_effects() {
+        let mut w = encounter();
+        equip_effects(
+            &mut w,
+            EquipSlot::Weapon,
+            &[(1148, 100.), (1149, 50.), (1150, 0.)],
+        );
+        w.monsters[0].xp = 11;
+        w.monster_loadouts.push(vec![]);
+        let mut other = w.monsters[0].clone();
+        other.id = w.alloc_id();
+        w.monsters.push(other);
+        w.hero.stats.area_damage = 100.;
+        w.rng = 3;
+        w.damage_monster(0, 1., [0.; 2], 0., false);
+        assert_eq!(w.procs_fired, 1);
+        assert_eq!(w.bleeds.len(), 1); // no bleed from splash
+        w.monsters[0].hp = 15.;
+        w.monsters.swap(0, 1);
+        let neighbor = w.monsters[0].hp;
+        w.target_monster_id = Some(w.monsters[0].id);
+        w.hero.hp = 100.;
+        w.hero.fury = 0.;
+        w.hero.stats.life_on_kill = 4.;
+        w.hero.life_on_hit = 20.;
+        w.hero.stats.life_steal = 100.;
+        w.hero.stats.resources[1].on_hit = 7.;
+        all_control(&mut w);
+        w.step_bleeds(1.);
+        assert_eq!(w.monsters[1].hp, 5.);
+        assert_eq!(control_times(&w.monsters[1]), [0.; 7]);
+        assert_eq!(w.target_monster_id, Some(w.monsters[0].id));
+        assert_eq!((w.hero.hp, w.hero.fury, w.hero.kills), (100., 0., 0));
+        w.step_bleeds(1.);
+        w.step_bleeds(5.);
+        assert!(w.bleeds.is_empty());
+        assert_eq!(w.monsters[0].hp, neighbor);
+        assert_eq!(w.procs_fired, 1);
+        assert_eq!((w.hero.hp, w.hero.fury, w.hero.xp), (104., 6., 11));
+        assert_eq!((w.hero.kills, w.recent_kills, w.kill_streak), (1, 1, 1));
+        assert_eq!(w.defeated_kinds, [w.monsters[1].kind_idx]);
+        assert_eq!(w.death_bursts.len(), 1);
+    }
+
+    #[test]
+    fn bleed_rejects_split_rows_secondary_hits_and_replaced_targets() {
+        let mut w = encounter();
+        equip_effects(&mut w, EquipSlot::Weapon, &[(1148, 100.), (1149, 10.)]);
+        equip_effects(&mut w, EquipSlot::Ring1, &[(1150, 2.)]);
+        w.damage_monster(0, 1., [0.; 2], 0., false);
+        assert!(w.bleeds.is_empty());
+        equip_effects(
+            &mut w,
+            EquipSlot::Weapon,
+            &[(1148, 100.), (1149, 10.), (1150, 2.)],
+        );
+        w.hero.stats.thorns = 10.;
+        w.monsters[0].attack_range = 8.;
+        w.monsters[0].state = AnimState::Attack1;
+        w.monsters[0].state_time = MONSTER_ATTACK_HIT_TIME;
+        let hp = w.monsters[0].hp;
+        w.step_monsters(0.01);
+        assert!(w.monsters[0].hp < hp && w.bleeds.is_empty());
+        w.damage_monster(0, 1., [0.; 2], 0., false);
+        assert_eq!(w.bleeds.len(), 1);
+        w.monsters[0].id = w.alloc_id();
+        let hp = w.monsters[0].hp;
+        w.step_bleeds(1.);
+        assert_eq!(w.monsters[0].hp, hp);
+        assert!(w.bleeds.is_empty());
+    }
+
+    #[test]
+    fn damage_to_life_uses_only_surviving_unshielded_damage() {
+        let mut w = encounter();
+        w.hero.hp = 150.;
+        w.hero.stats.damage_to_life = 10.;
+        w.hero.armor = 120.;
+        w.hero.shield_hp = 60.;
+        w.apply_damage_to_hero(100.);
+        assert_eq!((w.hero.hp, w.hero.shield_hp), (150., 10.));
+        w.apply_damage_to_hero(100.);
+        assert_eq!(w.hero.hp, 114.); // 40 damage taken, 4 restored
+        w.apply_damage_to_hero(100.);
+        assert_eq!(w.hero.hp, 114.); // invulnerable
+        w.hero.invuln_timer = 0.;
+        w.apply_damage_to_hero(230.);
+        assert!(!w.hero.is_alive());
+    }
+
+    #[test]
+    fn status_resistance_rolls_by_source_and_never_cancels_damage() {
+        for (affix, root, freeze, resisted) in [
+            (EliteAffix::Jailer, 100., 0., true),
+            (EliteAffix::Frozen, 100., 0., false),
+            (EliteAffix::Frozen, 0., 100., true),
+            (EliteAffix::Jailer, 0., 100., false),
+        ] {
+            let mut w = encounter();
+            w.monsters[0].is_elite = true;
+            w.monsters[0].affixes.push(affix);
+            w.step_monsters(0.01);
+            w.hero.stats.root_resist = root;
+            w.hero.stats.freeze_resist = freeze;
+            w.hero.stats.cc_reduction = 50.;
+            let hz = w.hazards[0];
+            let hp = w.hero.hp;
+            w.step_hazards(hz.delay);
+            assert_eq!(w.hero.root_timer, if resisted { 0. } else { hz.tick * 0.5 });
+            assert!(w.hero.hp < hp);
+        }
+    }
+
     #[test]
     fn on_hit_control_fear_blind_and_chill_change_different_actions() {
         let mut w = encounter();
@@ -5802,6 +6176,117 @@ mod tests {
             ],
         });
         nav
+    }
+
+    fn loot_world(rows: &str) -> CombatWorld {
+        let mut w = CombatWorld::new(NavWorld::default(), "test".into(), [0.; 3], None);
+        w.drop_policy = DropPolicy::parse(&format!(
+            "slots 1 0 0 0 0 0 0 0 0 0 0 0 0\nnormal 1 0 0 0 0\nelite 1 0 0 0 0\nequipment 0 0\n{rows}"
+        )).unwrap();
+        w.gem_defs = [9, 5]
+            .into_iter()
+            .map(|item_level| crate::items::GemDef {
+                id: format!("gem-{item_level}"),
+                name: format!("Gem {item_level}"),
+                item_level,
+                effects: vec![],
+            })
+            .collect();
+        w
+    }
+
+    #[test]
+    fn legacy_burst_rows_keep_seeded_rewards_and_draw_order() {
+        // Equipment disabled in this old policy. Seed 5 drops a globe and
+        // a gem for both sources, plus a reagent for the elite.
+        for (elite, gold, draws) in [(false, 531, 9), (true, 1485, 8)] {
+            let mut w = loot_world("");
+            w.hero.level = 61;
+            w.rng = 5;
+            let mut expected_rng = w.rng;
+            for _ in 0..draws {
+                CombatWorld::draw_u32(&mut expected_rng);
+            }
+            w.spawn_loot_burst(w.hero.pos, elite);
+            assert!(matches!(w.drops[0].kind, DropKind::Gold(n) if n == gold));
+            assert!(matches!(w.drops[1].kind, DropKind::HealthGlobe(0.28)));
+            assert_eq!(w.hero.inventory.materials.deaths_breath, u32::from(elite));
+            assert_eq!(w.hero.inventory.gem_count("gem-9"), 1);
+            assert_eq!(w.rng, expected_rng);
+        }
+    }
+
+    #[test]
+    fn custom_bursts_apply_gold_globes_and_only_unlocked_rewards() {
+        let mut w = loot_world(
+            "gold 10 2 200 150 100 100\nglobe 100 0 25\ndeaths_breath 5 100\ngems 0 100",
+        );
+        w.hero.level = 4;
+        w.hero.shrine_buff = Some((ShrineKind::Fortune, 1.));
+        w.hero.stats.gold_find = 50.;
+        w.hero.stats.globe_chance = 100.;
+        w.spawn_loot_burst(w.hero.pos, true);
+        assert_eq!(w.drops.len(), 1);
+        assert!(matches!(w.drops[0].kind, DropKind::Gold(81)));
+        assert_eq!(w.hero.inventory.materials.deaths_breath, 0);
+        assert_eq!(w.gems_found, 0);
+        assert!(w.hero.inventory.gems.is_empty());
+
+        w.drops.clear();
+        w.hero.level = 5;
+        w.hero.hp = 10.;
+        w.hero.max_hp = 100.;
+        w.hero.stats.globe_chance = 0.;
+        w.hero.stats.health_globe_bonus = 5.;
+        w.spawn_loot_burst(w.hero.pos, false);
+        assert!(matches!(w.drops[0].kind, DropKind::Gold(45)));
+        assert!(matches!(w.drops[1].kind, DropKind::HealthGlobe(0.25)));
+        w.step_drops(false);
+        assert_eq!(w.hero.hp, 40.);
+        assert_eq!(w.hero.inventory.materials.deaths_breath, 0);
+        assert_eq!(w.gems_found, 0);
+
+        w.spawn_loot_burst(w.hero.pos, true);
+        assert_eq!(w.hero.inventory.materials.deaths_breath, 1);
+        assert_eq!(w.hero.inventory.gem_count("gem-5"), 1);
+        w.hero.level = 9;
+        w.spawn_loot_burst(w.hero.pos, true);
+        assert_eq!(w.hero.inventory.gem_count("gem-9"), 1);
+        assert_eq!(w.gems_found, 2);
+    }
+
+    #[test]
+    fn zero_and_full_burst_rates_override_elite_defaults() {
+        let mut w =
+            loot_world("gold 0 0 100 100 100 100\nglobe 0 100 100\ndeaths_breath 1 0\ngems 100 0");
+        w.hero.level = 8;
+        w.spawn_loot_burst(w.hero.pos, false);
+        assert!(w.drops.is_empty());
+        assert_eq!(w.hero.inventory.gem_count("gem-5"), 1);
+        w.spawn_loot_burst(w.hero.pos, true);
+        assert_eq!(w.drops.len(), 1);
+        assert!(matches!(w.drops[0].kind, DropKind::HealthGlobe(1.)));
+        assert_eq!(w.hero.inventory.materials.deaths_breath, 0);
+        assert_eq!(w.gems_found, 1);
+    }
+
+    #[test]
+    fn large_burst_rewards_saturate_in_inventory_and_popup() {
+        let mut w = loot_world("gold 4294967295 4294967295 65535 65535 65535 65535\nglobe 0 0 0\ndeaths_breath 65535 100\ngems 100 100");
+        w.hero.level = u32::MAX;
+        w.hero.inventory.materials.deaths_breath = u32::MAX;
+        w.hero.inventory.add_gems("gem-9", u32::MAX);
+        w.gems_found = u32::MAX;
+        for _ in 0..2 {
+            w.spawn_loot_burst(w.hero.pos, true);
+        }
+        assert!(matches!(w.drops[0].kind, DropKind::Gold(u32::MAX)));
+        w.step_drops(false);
+        assert_eq!(w.hero.inventory.gold, u32::MAX);
+        assert_eq!(w.popups[0].value, i32::MAX);
+        assert_eq!(w.hero.inventory.materials.deaths_breath, u32::MAX);
+        assert_eq!(w.hero.inventory.gem_count("gem-9"), u32::MAX);
+        assert_eq!(w.gems_found, u32::MAX);
     }
 
     #[test]

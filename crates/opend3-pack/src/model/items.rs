@@ -243,6 +243,9 @@ fn effect(spec: &opend3_formats::gamebalance::AffixSpec) -> Option<AffixModifier
 
 fn affix_data(row: &AffixRow, legendary_hash: i32) -> Option<AffixData> {
     let modifiers = row.specs.iter().map(effect).collect::<Option<Vec<_>>>()?;
+    if !AffixModifier::is_valid_row(&modifiers) {
+        return None;
+    }
     let AffixModifier { kind, min, max, .. } = *modifiers.first()?;
     let ilvl_min = u16::try_from(row.ilvl_min.max(0)).ok()?;
     let ilvl_max = u16::try_from(row.ilvl_max).ok()?;
@@ -495,6 +498,7 @@ pub fn build_economy_with_recipe_rules(
         {
             let parsed = effect(&e.spec).filter(|m| {
                 !m.kind.targets_power()
+                    && AffixModifier::is_valid_row(std::slice::from_ref(m))
                     && m.min == m.max
                     && (e.item_type == all || types.contains_key(&e.item_type))
                     && seen.insert((e.item_type, m.kind))
@@ -1056,6 +1060,43 @@ mod tests {
         assert!(parse(231, 7).is_none());
         assert!(parse(1208, 0).is_none());
         assert!(parse(152, 6).is_none());
+    }
+
+    #[test]
+    fn bleed_requires_ordered_triplets_and_only_scales_fractions() {
+        let spec = |attribute, value| AffixSpec {
+            attribute,
+            param: -1,
+            range: Some((value, value)),
+        };
+        let mut row = AffixRow {
+            name: "bleed".into(),
+            hash: 1,
+            affix_type: 1,
+            affix_level: 1,
+            ilvl_min: 1,
+            ilvl_max: 70,
+            group: 2,
+            item_types: vec![1],
+            specs: vec![spec(1151, 0.25), spec(1152, 3.5), spec(1153, 5.)],
+        };
+        let values = |r: &AffixRow| {
+            affix_data(r, 3)
+                .unwrap()
+                .modifiers
+                .into_iter()
+                .map(|m| m.max)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(&row), [25., 350., 5.]);
+        row.specs.swap(1, 2);
+        assert!(affix_data(&row, 3).is_none());
+        row.specs = vec![spec(1148, 0.5), spec(1149, 10.), spec(1150, 2.)];
+        assert_eq!(values(&row), [50., 10., 2.]);
+        row.specs.pop();
+        assert!(affix_data(&row, 3).is_none());
+        row.specs.push(spec(1153, 5.));
+        assert!(affix_data(&row, 3).is_none());
     }
 
     #[test]

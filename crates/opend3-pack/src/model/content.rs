@@ -57,12 +57,17 @@ pub struct AreaContent {
     pub area_id: String,
     /// Monster ids, most frequently placed first.
     pub monsters: Vec<String>,
+    /// The summed marker/encounter weights, in the same order as monsters.
+    pub weights: Vec<f32>,
     pub bosses: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct WorldContent {
     pub monsters: Vec<MonsterData>,
+    /// Placed variants available by explicit actor ID only. Never sample these
+    /// as random waves or infer an event's activation from its name.
+    pub conditional: std::collections::BTreeSet<i32>,
     pub bosses: Vec<BossData>,
     pub areas: Vec<AreaContent>,
 }
@@ -120,6 +125,19 @@ pub fn placement_weights(
 fn has_word(name: &str, words: &[&str]) -> bool {
     let low = name.to_ascii_lowercase();
     words.iter().any(|w| low.contains(w))
+}
+
+/// Recognize damageable scenery only for explicit kill objectives. A missing
+/// locomotion clip alone is insufficient to reclassify a combatant.
+fn destructible_target(m: &MonsterInfo) -> bool {
+    use crate::anim::{ANIM_ATTACK1, ANIM_ATTACK2, ANIM_DEATH, ANIM_IDLE, ANIM_RUN};
+    m.playable()
+        && m.powers().is_empty()
+        && m.anims[ANIM_DEATH] > 0
+        && m.anims[ANIM_IDLE] != m.anims[ANIM_DEATH]
+        && [ANIM_ATTACK1, ANIM_ATTACK2, ANIM_RUN]
+            .iter()
+            .all(|&i| m.anims[i] <= 0)
 }
 
 /// Classify a monster's powers and derive its behaviour.
@@ -258,33 +276,114 @@ pub fn is_enemy(arc: &CascArchive, m: &MonsterInfo) -> bool {
     combat_candidate(arc, m) && combat_ready(m)
 }
 
-/// `(actor, level area, worlds, quest range)` of every boss encounter.
-fn boss_encounters(arc: &CascArchive, model: &DataModel) -> Vec<(i32, i32, i32, Vec<i32>, i32)> {
+/// Read only the typed fields of v26 encounters. An unrelated integer with
+/// the value of a valid actor or world SNO must not redirect an encounter.
+fn boss_encounters(
+    arc: &CascArchive,
+    model: &DataModel,
+) -> Vec<opend3_formats::conversation::BossEncounter> {
+    use opend3_formats::conversation::BossEncounter;
     let mut out = Vec::new();
     for e in arc.all_in_group(SnoGroup::BossEncounter as i32) {
-        let Ok(raw) = arc.read_sno(e.sno_id) else {
+        let Ok(mut boss) = arc
+            .read_sno(e.sno_id)
+            .and_then(|b| BossEncounter::parse(&b))
+        else {
             continue;
         };
-        let (mut actor, mut la, mut range) = (-1, -1, -1);
-        let mut worlds = Vec::new();
-        for off in (0x14..raw.len().saturating_sub(3)).step_by(4) {
-            let v = read_i32(&raw, off).unwrap_or(-1);
-            if v <= 0 {
-                continue;
-            }
-            match model.group_of(v) {
-                Some(g) if g == SnoGroup::Actor as i32 && actor < 0 => actor = v,
-                Some(g) if g == SnoGroup::LevelArea as i32 && la < 0 => la = v,
-                Some(g) if g == SnoGroup::QuestRange as i32 && range < 0 => range = v,
-                Some(g) if g == SnoGroup::Worlds as i32 && !worlds.contains(&v) => worlds.push(v),
-                _ => {}
-            }
+        if boss.sno_id != e.sno_id || model.group_of(boss.actor_sno) != Some(SnoGroup::Actor as i32)
+        {
+            continue;
         }
-        if actor > 0 {
-            out.push((e.sno_id, actor, la, worlds, range));
+        if model.group_of(boss.quest_range_sno) != Some(SnoGroup::QuestRange as i32) {
+            boss.quest_range_sno = -1;
         }
+        out.push(boss);
     }
     out
+}
+
+// The world actor and the quest's target can point to the same Monster.
+// Require both directions of that link plus the authored kill objective.
+fn quest_actor<'a>(
+    world: &'a MonsterInfo,
+    named: &std::collections::BTreeSet<i32>,
+    infos: &'a HashMap<i32, MonsterInfo>,
+) -> &'a MonsterInfo {
+    let Some(record) = &world.stats else {
+        return world;
+    };
+    infos
+        .get(&record.actor_sno)
+        .filter(|m| {
+            record.sno_id == world.monster_sno
+                && m.monster_sno == record.sno_id
+                && m.actor_sno == record.actor_sno
+                && named.contains(&m.actor_sno)
+                && combat_ready(m)
+        })
+        .unwrap_or(world)
+}
+
+/// Use a matching animation tag as a second check on a shortened family name.
+/// Do not borrow other actors' spells, script phases or reward effects.
+fn boss_family(actor: &str) -> Option<String> {
+    let low = actor.to_ascii_lowercase();
+    let owner = low
+        .strip_suffix("_boss")
+        .or_else(|| low.strip_suffix("bossworld"))?;
+    (owner.len() >= 4).then(|| format!("{owner}_"))
+}
+
+fn infer_boss_powers(arc: &CascArchive, model: &DataModel, owner: &str, info: &mut MonsterInfo) {
+    use opend3_formats::{animset::resolve_anim_tag, power::Power};
+    let Some(prefix) = boss_family(owner) else {
+        return;
+    };
+    let mut cache = HashMap::new();
+    let mut inferred = Vec::new();
+    for e in arc.all_in_group(SnoGroup::Power as i32) {
+        let name = e.name.to_ascii_lowercase();
+        let Some(action) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if action.is_empty()
+            || action.contains("aistate")
+            || action.contains("dropper")
+            || action.contains("proxy")
+            || action.contains("proxies")
+            || action.contains("_melee") && action.matches('_').count() > 1
+            || action.ends_with("stop")
+            || action.ends_with("setup")
+            || action.starts_with("boss_arena_")
+            || super::powers::presentation_or_ai(&e.name)
+        {
+            continue;
+        }
+        let Ok(power) = arc.read_sno(e.sno_id).and_then(|raw| Power::parse(&raw)) else {
+            continue;
+        };
+        let Some(tag) = power
+            .find_i32(super::powers::TAG_ANIM)
+            .and_then(|t| u32::try_from(t).ok())
+        else {
+            continue;
+        };
+        let Some(clip) = resolve_anim_tag(arc, &mut cache, info.anim_set_sno, 0, &[tag]) else {
+            continue;
+        };
+        if model.group_of(clip) == Some(SnoGroup::Anim as i32)
+            && super::powers::classify_power(&e.name, &power).is_some()
+        {
+            inferred.push((name, e.sno_id));
+        }
+    }
+    inferred.sort_unstable();
+    for (_, id) in inferred {
+        if id != info.primary_power && !info.linked_powers.contains(&id) {
+            info.linked_powers.push(id);
+        }
+    }
 }
 
 /// Build the content of every area in `graph`, keeping at most `per_area` monster kinds per
@@ -299,12 +398,13 @@ pub fn build_content(
     let mut weights: Vec<(String, BTreeMap<i32, f32>)> = Vec::new();
     let mut all_actors = std::collections::BTreeSet::new();
     for node in &graph.nodes {
-        if node.plan.is_safe {
-            weights.push((node.plan.id.clone(), BTreeMap::new()));
-            continue;
-        }
-        let w = placement_weights(arc, model, &node_scenes(model, node), &mut actor_cache);
+        let mut w = placement_weights(arc, model, &node_scenes(model, node), &mut actor_cache);
+        w.retain(|_, weight| weight.is_finite() && *weight > 0.);
         all_actors.extend(w.keys().copied());
+        // A safe map may contain a scripted ambush, never an ambient wave.
+        if node.plan.is_safe {
+            w.clear();
+        }
         weights.push((node.plan.id.clone(), w));
     }
     // A named kill target is not part of the random encounter budget. Otherwise
@@ -344,12 +444,13 @@ pub fn build_content(
     // Bosses: attach each encounter to the node of its arena world, else of its level area.
     let mut content = WorldContent::default();
     let mut boss_actors = std::collections::BTreeSet::new();
-    for (enc, actor, la, worlds, range) in boss_encounters(arc, model) {
-        let node = graph
-            .nodes
-            .iter()
-            .find(|n| worlds.contains(&n.plan.world_sno))
-            .or_else(|| graph.by_level_area(la));
+    for encounter in boss_encounters(arc, model) {
+        let actor = encounter.actor_sno;
+        let node = std::iter::once(encounter.world_sno)
+            .chain(encounter.phase_worlds)
+            .filter(|&id| model.group_of(id) == Some(SnoGroup::Worlds as i32))
+            .find_map(|id| graph.nodes.iter().find(|n| n.plan.world_sno == id))
+            .or_else(|| graph.by_level_area(encounter.level_area_sno));
         let Some(node) = node else {
             continue;
         };
@@ -364,12 +465,24 @@ pub fn build_content(
         if !info.playable() || name.contains("uber") || seasonal {
             continue;
         }
+        let mut target = quest_actor(&info, &named, &infos).clone();
         boss_actors.insert(actor);
+        boss_actors.insert(target.actor_sno);
+        if content.bosses.iter().any(|b| {
+            b.monster.info.actor_sno == target.actor_sno
+                && b.area_id == node.plan.id
+                && b.quest_range_sno == encounter.quest_range_sno
+        }) {
+            continue;
+        }
+        if target.powers().is_empty() {
+            infer_boss_powers(arc, model, &info.name, &mut target);
+        }
         content.bosses.push(BossData {
-            encounter_sno: enc,
-            monster: monster_data(arc, model, info),
+            encounter_sno: encounter.sno_id,
+            monster: monster_data(arc, model, target),
             area_id: node.plan.id.clone(),
-            quest_range_sno: range,
+            quest_range_sno: encounter.quest_range_sno,
         });
     }
 
@@ -379,7 +492,11 @@ pub fn build_content(
             .get(&id)
             .filter(|m| !boss_actors.contains(&id) && m.playable())
         {
-            kept.insert(id, monster_data(arc, model, info.clone()));
+            let mut target = monster_data(arc, model, info.clone());
+            if destructible_target(info) {
+                target.behavior = opend3_sim::combat::MonsterBehavior::Destructible as u8;
+            }
+            kept.insert(id, target);
         }
     }
     for (area_id, w) in weights {
@@ -394,6 +511,7 @@ pub fn build_content(
             .collect();
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         ranked.truncate(per_area);
+        let weights = ranked.iter().map(|(_, w)| *w).collect();
         let mut ids = Vec::new();
         for (a, _) in ranked {
             let data = kept
@@ -410,10 +528,30 @@ pub fn build_content(
         content.areas.push(AreaContent {
             area_id,
             monsters: ids,
+            weights,
             bosses,
         });
     }
-    content.monsters = kept.into_values().collect();
+    // Explicit encounter requests (including marker groups) must work even
+    // when their actors should never appear in an area's normal random pool.
+    // Keep the ambient/quest indices stable and append the reserved records.
+    for id in &all_actors {
+        if !boss_actors.contains(id)
+            && !kept.contains_key(id)
+            && infos.get(id).is_some_and(|m| is_enemy(arc, m))
+        {
+            content.conditional.insert(*id);
+        }
+    }
+    content.monsters = kept
+        .into_values()
+        .chain(
+            content
+                .conditional
+                .iter()
+                .map(|id| monster_data(arc, model, infos[id].clone())),
+        )
+        .collect();
     content
 }
 
@@ -440,12 +578,43 @@ mod tests {
         actor.anims[ANIM_IDLE] = 5;
         assert!(actor.playable());
         assert!(!combat_ready(&actor));
+        assert!(!destructible_target(&actor));
+        actor.anims[ANIM_DEATH] = 8;
+        assert!(destructible_target(&actor));
+        assert!(!combat_ready(&actor));
+        actor.linked_powers.push(42);
+        assert!(!destructible_target(&actor));
+        actor.linked_powers.clear();
         actor.anims[ANIM_RUN] = 6;
+        assert!(!destructible_target(&actor));
         actor.anims[ANIM_ATTACK1] = 7;
         actor.anims[ANIM_DEATH] = 8;
         assert!(combat_ready(&actor));
+        let mut world = actor.clone();
+        world.actor_sno = 9;
+        let record = world.stats.as_mut().unwrap();
+        record.sno_id = actor.monster_sno;
+        record.actor_sno = actor.actor_sno;
+        let mut infos = HashMap::from([(1, actor.clone())]);
+        let named = [1].into_iter().collect();
+        assert_eq!(quest_actor(&world, &named, &infos).actor_sno, 1);
+        assert_eq!(
+            quest_actor(&world, &Default::default(), &infos).actor_sno,
+            9
+        );
+        infos.get_mut(&1).unwrap().monster_sno = 7;
+        assert_eq!(quest_actor(&world, &named, &infos).actor_sno, 9);
         actor.stats = None;
         assert!(!combat_ready(&actor));
+    }
+
+    #[test]
+    fn only_qualified_boss_identifiers_supply_a_power_family() {
+        assert_eq!(boss_family("BossWorld"), None);
+        assert_eq!(boss_family("a1_boss"), None);
+        assert_eq!(boss_family("RaiderBossWorld").as_deref(), Some("raider_"));
+        assert_eq!(boss_family("X1_Raider_Boss").as_deref(), Some("x1_raider_"));
+        assert_eq!(boss_family("Raider_Boss_Spawn"), None);
     }
 
     #[test]

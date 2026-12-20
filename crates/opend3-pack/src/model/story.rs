@@ -12,7 +12,10 @@ use opend3_sim::story::{
 
 use super::content::WorldContent;
 use super::graph::AreaGraph;
-use super::quests::{self, objective_type as ot, ConversationPlan, QuestPlan};
+use super::quests::{
+    self, objective_type as ot, ConversationPlan, ObjectivePlan, ObjectiveSetPlan, QuestPlan,
+    StepPlan,
+};
 use super::{AreaLayoutKind, DataModel};
 
 /// Monsters per "kill the group" objective.
@@ -67,7 +70,7 @@ pub fn actor_id(model: &DataModel, actor_sno: i32) -> String {
 
 /// Where an actor stands: area id and, for fixed layouts, its position.
 type Placement = (String, Option<[f32; 3]>);
-type TriggerPlacement = (String, [f32; 3], i32);
+type TriggerPlacement = (String, Option<[f32; 3]>, i32);
 
 struct Places {
     /// actor sno → (area id, position when the area has a fixed layout).
@@ -157,7 +160,8 @@ impl Places {
                         if marker.marker_type != 0
                             || marker.sno_group != SnoGroup::Actor as i32
                             || marker.sno_id <= 0
-                            || stitched
+                            || (stitched && !names.contains(&marker.name.to_ascii_lowercase()))
+                            || model.group_of(marker.sno_id) != Some(SnoGroup::Actor as i32)
                         {
                             continue;
                         }
@@ -167,12 +171,20 @@ impl Places {
                         if names.contains(&name) {
                             triggers.entry(name).or_default().push((
                                 n.plan.id.clone(),
-                                pos,
+                                (!stitched).then_some(pos),
                                 marker.sno_id,
                             ));
                         }
+                        if stitched {
+                            continue;
+                        }
                         if let Some(id) = marker
-                            .tag_sno(opend3_formats::markerset::TAG_QUEST_RANGE)
+                            .tags
+                            .iter()
+                            .find(|&&(ty, key, _)| {
+                                ty == 2 && key == opend3_formats::markerset::TAG_QUEST_RANGE
+                            })
+                            .map(|t| t.2 as i32)
                             .filter(|&id| model.group_of(id) == Some(SnoGroup::QuestRange as i32))
                         {
                             let rows = ranges.entry(id).or_insert_with(|| {
@@ -258,6 +270,159 @@ impl Places {
     }
 }
 
+// Auxiliary sets describe sources, never exits. Pair only complete, typed
+// lists within one set. Dropping a bad row would shift every later pairing.
+fn auxiliary(step: &StepPlan, kind: i32) -> &[ObjectivePlan] {
+    let mut sets = step
+        .sets
+        .iter()
+        .filter(|s| s.next_step == -2 && s.objectives.iter().any(|o| o.kind == kind));
+    let Some(set) = sets.next() else { return &[] };
+    if sets.next().is_some() {
+        return &[];
+    }
+    &set.objectives
+}
+
+fn interaction_sources<'a>(
+    step: &'a StepPlan,
+    set: &ObjectiveSetPlan,
+    index: usize,
+) -> &'a [ObjectivePlan] {
+    let obj = &set.objectives[index];
+    if !matches!(
+        obj.kind,
+        ot::ITEM | ot::DESTROY_ACTOR | ot::CONDITION | ot::TRIGGER
+    ) {
+        return &[];
+    }
+    let sources = auxiliary(step, ot::INTERACT_ACTOR);
+    if sources.is_empty()
+        || !sources.iter().all(|s| {
+            s.kind == ot::INTERACT_ACTOR
+                && s.group1 == SnoGroup::Actor as i32
+                && s.sno1 > 0
+                && s.count == 1
+        })
+    {
+        return &[];
+    }
+    // Items and named switches take precedence over a trailing script flag.
+    // Never lend a container to a different branch or a portal/kill condition.
+    let explicit = step
+        .sets
+        .iter()
+        .filter(|s| s.next_step != -2)
+        .flat_map(|s| &s.objectives)
+        .any(|o| matches!(o.kind, ot::ITEM | ot::DESTROY_ACTOR));
+    if explicit && !matches!(obj.kind, ot::ITEM | ot::DESTROY_ACTOR) {
+        return &[];
+    }
+    if !explicit
+        && (set.objectives.len() != 1
+            || step.sets.iter().filter(|s| s.next_step != -2).count() != 1)
+    {
+        return &[];
+    }
+    let same = |o: &&ObjectivePlan| o.kind == obj.kind;
+    let count = set.objectives.iter().filter(same).count();
+    if count == 1 && sources.len() == obj.count.max(1) as usize {
+        return sources;
+    }
+    if count == sources.len() && set.objectives.iter().filter(same).all(|o| o.count == 1) {
+        let i = set.objectives[..index].iter().filter(same).count();
+        return &sources[i..=i];
+    }
+    &[]
+}
+
+fn death_condition(o: &ObjectivePlan) -> bool {
+    let name = o.trigger.to_ascii_lowercase();
+    o.kind == ot::CONDITION
+        && (name.ends_with("dead") || name.ends_with("killed"))
+        && !name
+            .split('_')
+            .any(|part| condition_subject(part).is_some())
+}
+
+fn condition_subject(key: &str) -> Option<&str> {
+    key.strip_prefix("talkto")
+        .or_else(|| key.strip_prefix("talk"))
+        .or_else(|| key.strip_prefix("follow"))
+        .or_else(|| key.strip_prefix("spokewith"))
+        .or_else(|| key.strip_suffix("talkedto"))
+        .or_else(|| key.strip_suffix("found"))
+        .or_else(|| key.strip_prefix("found"))
+        .filter(|v| !v.is_empty())
+}
+
+/// A mixed, fixed group needs a separate counter per actor. The checkpoint
+/// stores these in catalog order, so retain the original source objective ID.
+/// Do not bind a partial group or collapse a spawner into one enemy.
+fn group_counters<'a>(
+    objective: &Objective,
+    members: &[i32],
+    resolve: impl Fn(i32) -> Option<&'a str>,
+) -> Option<Vec<Objective>> {
+    if members.is_empty() || members.len() != objective.needed as usize {
+        return None;
+    }
+    let mut counts = BTreeMap::new();
+    for &actor in members {
+        *counts.entry(resolve(actor)?).or_insert(0u32) += 1;
+    }
+    Some(
+        counts
+            .into_iter()
+            .map(|(id, needed)| Objective {
+                kind: ObjectiveKind::KillActor,
+                target: id.to_owned(),
+                needed,
+                approximation: String::new(),
+                ..objective.clone()
+            })
+            .collect(),
+    )
+}
+
+fn order_alternatives(sets: &mut [ObjectiveSet]) {
+    let substitute = |o: &Objective| {
+        !o.optional && o.kind == ObjectiveKind::Trigger && !o.approximation.is_empty()
+    };
+    let action = |o: &Objective| {
+        !o.optional && !matches!(o.kind, ObjectiveKind::Scripted | ObjectiveKind::Trigger)
+    };
+    let exits: Vec<_> = sets
+        .iter()
+        .filter(|s| {
+            s.objectives.iter().any(action)
+                && s.objectives
+                    .iter()
+                    .all(|o| o.optional || o.kind != ObjectiveKind::Scripted)
+        })
+        .map(|s| (s.next_step, !s.objectives.iter().any(substitute)))
+        .collect();
+    for set in sets.iter_mut() {
+        if !exits.iter().any(|(next, _)| *next == set.next_step) {
+            continue;
+        }
+        if set.objectives.iter().any(action) && !exits.contains(&(set.next_step, true)) {
+            // An inferred confirmation follows the actual group/switch.
+            set.objectives.sort_by_key(substitute);
+        } else {
+            for o in set.objectives.iter_mut().filter(|o| substitute(o)) {
+                o.kind = ObjectiveKind::Scripted;
+                o.approximation = format!("unresolved alternative for {}", o.target);
+            }
+        }
+    }
+    sets.sort_by_key(|s| {
+        s.objectives
+            .iter()
+            .any(|o| !o.optional && o.kind == ObjectiveKind::Scripted)
+    });
+}
+
 struct Builder<'a> {
     arc: &'a CascArchive,
     model: &'a DataModel,
@@ -300,6 +465,46 @@ impl Builder<'_> {
             .or_else(|| self.places.by_actor.get(&actor).and_then(nearest))
     }
 
+    // A verb plus an actor name is only a placement hint. Require the actor
+    // in this scene or at the authored quest boundary, never a remote namesake.
+    fn condition_actor(
+        &self,
+        key: &str,
+        context: &str,
+        q: i32,
+        step: i32,
+        next: i32,
+    ) -> Option<(i32, i32)> {
+        let name = condition_subject(key)?;
+        let actor = self.arc.find_sno(SnoGroup::Actor as i32, name);
+        for at in [step, next] {
+            for id in [
+                actor,
+                self.arc
+                    .find_sno(SnoGroup::Actor as i32, &format!("{name}npc")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if self
+                    .places
+                    .by_step
+                    .get(&(q, at, id))
+                    .is_some_and(|p| p.iter().any(|(a, _)| a == context))
+                {
+                    return Some((id, at));
+                }
+            }
+        }
+        let id = actor?;
+        self.places
+            .by_actor
+            .get(&id)?
+            .iter()
+            .any(|(a, pos)| a == context && pos.is_some())
+            .then_some((id, step))
+    }
+
     fn place(
         &mut self,
         obj: &mut Objective,
@@ -308,8 +513,19 @@ impl Builder<'_> {
         label: &str,
         step: (i32, i32),
     ) {
+        // A shared tile pool alone cannot select a remote dungeon for an item.
         let (area, pos) = self
             .placement(actor, context, step)
+            .filter(|(area, pos)| {
+                obj.kind != ObjectiveKind::CollectItem
+                    || area == context
+                    || pos.is_some()
+                    || self
+                        .places
+                        .by_actor
+                        .get(&actor)
+                        .is_none_or(|spots| spots.len() == 1)
+            })
             .unwrap_or_else(|| (context.to_owned(), None));
         obj.area = area.clone();
         let npc = obj.kind == ObjectiveKind::Talk;
@@ -341,6 +557,48 @@ impl Builder<'_> {
                     actor_sno: actor,
                     area_id: area.clone(),
                     pos,
+                    label: label.to_owned(),
+                    role: 0,
+                });
+            }
+        }
+    }
+
+    fn place_sources(
+        &mut self,
+        obj: &mut Objective,
+        sources: &[ObjectivePlan],
+        actor: i32,
+        context: &str,
+        label: &str,
+        step: (i32, i32),
+    ) {
+        if sources.len() <= 1 {
+            self.place(obj, actor, context, label, step);
+            return;
+        }
+        // A counted objective has one area. An incompatible second container
+        // must stay unanchored there, or its activation could never be accepted.
+        for (i, source) in sources.iter().take(256).enumerate() {
+            let (area, pos) = self
+                .placement(source.sno1, context, step)
+                .unwrap_or_else(|| (context.to_owned(), None));
+            if i == 0 {
+                obj.area = area.clone();
+            }
+            let id = obj.gizmo_id(i as u32);
+            if !obj.area.is_empty()
+                && !self
+                    .out
+                    .gizmos
+                    .iter()
+                    .any(|g| g.area_id == obj.area && g.id == id)
+            {
+                self.out.gizmos.push(StoryActor {
+                    id,
+                    actor_sno: source.sno1,
+                    area_id: obj.area.clone(),
+                    pos: pos.filter(|_| area == obj.area),
                     label: label.to_owned(),
                     role: 0,
                 });
@@ -401,7 +659,8 @@ impl Builder<'_> {
         optional: bool,
         context: &str,
         act: u8,
-        hint: Option<i32>,
+        sources: &[ObjectivePlan],
+        next: i32,
     ) -> Objective {
         let mut obj = Objective {
             id: o.id,
@@ -417,6 +676,7 @@ impl Builder<'_> {
         let group = match o.kind {
             ot::CONVERSATION => Some(SnoGroup::Conversation),
             ot::KILL_ACTOR | ot::INTERACT_ACTOR => Some(SnoGroup::Actor),
+            ot::DESTROY_ACTOR if o.sno1 > 0 => Some(SnoGroup::Actor),
             ot::ENTER_LEVEL_AREA => Some(SnoGroup::LevelArea),
             ot::ENTER_WORLD => Some(SnoGroup::Worlds),
             ot::ENTER_SCENE => Some(SnoGroup::Scene),
@@ -429,13 +689,88 @@ impl Builder<'_> {
             }
         }
         let trigger = o.trigger.to_ascii_lowercase();
-        let step = sp.name.to_ascii_lowercase();
+        let sources = if sources
+            .iter()
+            .all(|s| self.model.group_of(s.sno1) == Some(SnoGroup::Actor as i32))
+        {
+            sources
+        } else {
+            &[]
+        };
+        let hint = sources.first().map(|s| s.sno1);
         let label = if o.text.is_empty() {
             &sp.title
         } else {
             &o.text
         };
-        let death = trigger.ends_with("dead") || trigger.ends_with("killed");
+        // Consult the exact conversation before interpreting any label as a
+        // death or other event. Dialogue needs text and a typed speaker slot.
+        let conversation = match o.kind {
+            ot::CONVERSATION => Some(o.sno1),
+            ot::CONDITION if !trigger.is_empty() => {
+                self.arc.find_sno(SnoGroup::Conversation as i32, &trigger)
+            }
+            _ => None,
+        };
+        if let Some(id) = conversation {
+            obj.conversation = id;
+            if let Some(c) = self.conversation(id).filter(|c| {
+                c.lines
+                    .iter()
+                    .any(|l| l.texts.iter().any(|(_, v)| !v.is_empty()))
+            }) {
+                if let Some(npc) = c
+                    .npcs
+                    .into_iter()
+                    .find(|&id| id > 0 && self.model.group_of(id) == Some(SnoGroup::Actor as i32))
+                {
+                    obj.target = actor_id(self.model, npc);
+                    if !obj.target.is_empty() {
+                        obj.kind = ObjectiveKind::Talk;
+                        self.place(&mut obj, npc, context, label, (q, sp.id));
+                    }
+                }
+            }
+            return obj;
+        }
+        let death = death_condition(o);
+        // A single matching auxiliary kill supplies an actor, not permission
+        // to replace the main count with the helper's (sometimes very large) count.
+        if death
+            && sp
+                .sets
+                .iter()
+                .filter(|s| s.next_step != -2)
+                .flat_map(|s| &s.objectives)
+                .count()
+                == 1
+        {
+            let mut kills = auxiliary(sp, ot::KILL_ACTOR)
+                .iter()
+                .filter(|s| s.kind == ot::KILL_ACTOR);
+            if let Some(kill) = kills.next().filter(|k| {
+                kills.next().is_none()
+                    && k.count == o.count
+                    && k.count > 0
+                    && k.group1 == SnoGroup::Actor as i32
+                    && self.model.group_of(k.sno1) == Some(k.group1)
+            }) {
+                if let Some(m) = self
+                    .content
+                    .monsters
+                    .iter()
+                    .find(|m| m.info.actor_sno == kill.sno1)
+                {
+                    obj.kind = ObjectiveKind::KillActor;
+                    obj.target = m.id.clone();
+                    if let Some((area, _)) = self.placement(kill.sno1, context, (q, sp.id)) {
+                        obj.area = area;
+                    }
+                    obj.approximation = format!("auxiliary kill for {}", o.trigger);
+                    return obj;
+                }
+            }
+        }
         let fight = self.fights.get(&(q, sp.id));
         let boss = self
             .content
@@ -445,7 +780,15 @@ impl Builder<'_> {
             .map(|b| (b.monster.id.clone(), b.area_id.clone()));
         if let Some((id, area)) = boss.or_else(|| {
             fight
-                .filter(|_| o.kind == ot::KILL_ACTOR || (o.kind == ot::CONDITION && death))
+                .filter(|_| {
+                    death
+                        || (o.kind == ot::KILL_ACTOR
+                            && !self
+                                .content
+                                .monsters
+                                .iter()
+                                .any(|m| m.info.actor_sno == o.sno1))
+                })
                 .cloned()
         }) {
             obj.kind = ObjectiveKind::KillActor;
@@ -465,15 +808,21 @@ impl Builder<'_> {
                 .get(&trigger)
                 .into_iter()
                 .flatten()
-                .filter(|(a, _, _)| {
-                    self.graph.get(a).is_some_and(|n| n.act == act)
+                .filter(|(a, pos, _)| {
+                    (pos.is_some() || a == context)
+                        && self.graph.get(a).is_some_and(|n| n.act == act)
                         && self.places.distance(context, a) != u32::MAX
                 })
-                .min_by_key(|(a, _, _)| self.places.distance(context, a));
+                // A current theme pool is weaker evidence than any reachable
+                // fixed marker bearing this exact name.
+                .min_by_key(|(a, pos, _)| (pos.is_none(), self.places.distance(context, a)));
             if let Some((area, pos, actor)) = best.filter(|_| obj.needed == 1) {
                 obj.kind = ObjectiveKind::Trigger;
                 obj.target = o.trigger.clone();
                 obj.area = area.clone();
+                if pos.is_none() {
+                    obj.approximation = format!("unanchored scene trigger for {}", o.trigger);
+                }
                 if !self
                     .out
                     .gizmos
@@ -484,7 +833,7 @@ impl Builder<'_> {
                         id: obj.target.clone(),
                         area_id: area.clone(),
                         actor_sno: *actor,
-                        pos: Some(*pos),
+                        pos: *pos,
                         label: label.clone(),
                         role: 0,
                     });
@@ -492,20 +841,13 @@ impl Builder<'_> {
                 return obj;
             }
         }
-        if o.kind == ot::CONDITION && !trigger.is_empty() {
-            if let Some(id) = self.arc.find_sno(SnoGroup::Conversation as i32, &o.trigger) {
-                if let Some(npc) = self
-                    .conversation(id)
-                    .filter(|c| !c.lines.is_empty())
-                    .and_then(|c| c.npcs.into_iter().find(|&v| v > 0))
-                    .filter(|&id| self.model.group_of(id) == Some(SnoGroup::Actor as i32))
-                {
-                    obj.kind = ObjectiveKind::Talk;
-                    obj.target = actor_id(self.model, npc);
-                    obj.conversation = id;
-                    self.place(&mut obj, npc, context, label, (q, sp.id));
-                    return obj;
-                }
+        if o.kind == ot::CONDITION && obj.needed == 1 && !context.is_empty() {
+            if let Some((actor, at)) = self.condition_actor(&trigger, context, q, sp.id, next) {
+                obj.kind = ObjectiveKind::Trigger;
+                obj.target = o.trigger.clone();
+                obj.approximation = format!("actor interaction for {}", o.trigger);
+                self.place(&mut obj, actor, context, &o.trigger, (q, at));
+                return obj;
             }
         }
         if o.kind == ot::KILL_GROUP && !trigger.is_empty() && obj.needed == 1 {
@@ -527,24 +869,8 @@ impl Builder<'_> {
                 let only = found.next()?;
                 found.next().is_none().then_some(only)
             }) {
-                let first = members[0];
-                if self.places.enemies.contains(&first)
-                    && members.iter().all(|&s| s == first)
-                    && self
-                        .content
-                        .monsters
-                        .iter()
-                        .any(|m| m.info.actor_sno == first)
-                {
-                    obj.kind = ObjectiveKind::KillActor;
-                    obj.target = actor_id(self.model, first);
-                    obj.area = area.clone();
-                    obj.needed = members.len() as u32;
-                    return obj;
-                }
-                // A group of actual enemies establishes a count even if the
-                // packed roster lacks a member or cannot express mixed kills.
-                // Spawners and NPCs establish no such count.
+                // Preserve the area count as a fallback if any member is missing
+                // from the packed roster. The set compiler expands exact groups.
                 obj.kind = ObjectiveKind::KillCount;
                 obj.area = area.clone();
                 obj.target = area.clone();
@@ -559,21 +885,6 @@ impl Builder<'_> {
             }
         }
         match o.kind {
-            ot::CONVERSATION if o.sno1 > 0 => {
-                obj.conversation = o.sno1;
-                if let Some(npc) = self
-                    .conversation(o.sno1)
-                    .filter(|c| !c.lines.is_empty())
-                    .and_then(|c| c.npcs.into_iter().find(|&a| a > 0))
-                    .filter(|&id| self.model.group_of(id) == Some(SnoGroup::Actor as i32))
-                {
-                    obj.target = actor_id(self.model, npc);
-                    if !obj.target.is_empty() {
-                        obj.kind = ObjectiveKind::Talk;
-                        self.place(&mut obj, npc, context, label, (q, sp.id));
-                    }
-                }
-            }
             ot::KILL_ACTOR if o.sno1 > 0 => {
                 if let Some((a, _)) = self.placement(o.sno1, context, (q, sp.id)) {
                     obj.area = a;
@@ -622,11 +933,16 @@ impl Builder<'_> {
             ot::ITEM if o.gbid != -1 => {
                 obj.kind = ObjectiveKind::CollectItem;
                 obj.target = format!("item:{}", o.gbid);
-                obj.approximation = "quest item pickup".into();
+                obj.approximation = if hint.is_some() {
+                    "quest item pickup at auxiliary container"
+                } else {
+                    "quest item pickup"
+                }
+                .into();
                 let actor = hint
                     .or_else(|| self.items.get(&o.gbid).copied())
                     .unwrap_or(-1);
-                self.place(&mut obj, actor, context, label, (q, sp.id));
+                self.place_sources(&mut obj, sources, actor, context, label, (q, sp.id));
             }
             ot::KILL_GROUP if !context.is_empty() => {
                 obj.kind = ObjectiveKind::KillCount;
@@ -634,14 +950,7 @@ impl Builder<'_> {
                 obj.target = context.to_owned();
                 obj.approximation = format!("local wave for group {}", o.trigger);
             }
-            ot::CONDITION
-                if !context.is_empty()
-                    && !trigger.is_empty()
-                    && (death
-                        || step.starts_with("kill")
-                        || step.starts_with("defeat")
-                        || step.starts_with("fight")) =>
-            {
+            ot::CONDITION if !context.is_empty() && death => {
                 obj.kind = ObjectiveKind::KillCount;
                 obj.target = context.to_owned();
                 obj.approximation = format!("local wave for {}", o.trigger);
@@ -659,7 +968,14 @@ impl Builder<'_> {
                 obj.kind = ObjectiveKind::Trigger;
                 obj.target = o.trigger.clone();
                 obj.approximation = format!("interactive marker for {}", o.trigger);
-                self.place(&mut obj, hint.unwrap_or(-1), context, label, (q, sp.id));
+                self.place_sources(
+                    &mut obj,
+                    sources,
+                    hint.unwrap_or(-1),
+                    context,
+                    label,
+                    (q, sp.id),
+                );
             }
             _ => {
                 obj.target = format!("{}:{}:{}", o.kind, o.sno1, o.trigger);
@@ -675,12 +991,8 @@ impl Builder<'_> {
             let Some(boss) = self.fights.get(&(plan.sno, end.id)).cloned() else {
                 continue;
             };
-            let is_death = |o: &quests::ObjectivePlan| {
-                let key = o.trigger.to_ascii_lowercase();
-                o.kind == ot::KILL_ACTOR
-                    || (o.kind == ot::CONDITION
-                        && (key.ends_with("dead") || key.ends_with("killed")))
-            };
+            let is_death =
+                |o: &quests::ObjectivePlan| o.kind == ot::KILL_ACTOR || death_condition(o);
             if end.sets.iter().flat_map(|s| &s.objectives).any(is_death) {
                 continue;
             }
@@ -700,14 +1012,6 @@ impl Builder<'_> {
         for sp in plan.chain() {
             // Carry forward the predecessor's location, never an unrelated BFS sibling's.
             let here = incoming.remove(&sp.id).unwrap_or_else(|| context.clone());
-            let hints: Vec<_> = sp
-                .sets
-                .iter()
-                .filter(|s| s.next_step == -2)
-                .flat_map(|s| &s.objectives)
-                .filter(|o| o.kind == ot::INTERACT_ACTOR && o.sno1 > 0)
-                .map(|o| o.sno1)
-                .collect();
             let mut sets = Vec::new();
             for set in sp.sets.iter().filter(|set| set.next_step != -2) {
                 let counted = set.objectives.iter().any(|o| o.count > 0);
@@ -720,9 +1024,55 @@ impl Builder<'_> {
                         counted && o.count == 0,
                         &here,
                         act,
-                        hints.get(i).copied(),
+                        interaction_sources(sp, set, i),
+                        set.next_step,
                     );
+                    if o.kind == ot::KILL_GROUP
+                        && o.count.max(1) == 1
+                        && obj.kind == ObjectiveKind::KillCount
+                    {
+                        let hash =
+                            opend3_formats::gamebalance::gbid_hash(&o.trigger.to_ascii_lowercase());
+                        if let Some(counters) = self
+                            .places
+                            .groups
+                            .get(&hash)
+                            .and_then(|areas| areas.get(&obj.area))
+                            .and_then(|members| {
+                                group_counters(&obj, members, |actor| {
+                                    self.places.enemies.contains(&actor).then_some(())?;
+                                    self.content
+                                        .monsters
+                                        .iter()
+                                        .find(|m| m.info.actor_sno == actor)
+                                        .map(|m| m.id.as_str())
+                                })
+                            })
+                        {
+                            objectives.extend(counters);
+                            continue;
+                        }
+                    }
                     objectives.push(obj);
+                }
+                // A zero-count auxiliary conversation can be played alongside
+                // the real action. It never grants the item or advances a step.
+                if sp.sets.iter().filter(|s| s.next_step != -2).count() == 1 {
+                    for talk in auxiliary(sp, ot::CONVERSATION)
+                        .iter()
+                        .filter(|o| o.kind == ot::CONVERSATION && o.count == 0)
+                    {
+                        objectives.push(self.objective(
+                            plan.sno,
+                            sp,
+                            talk,
+                            true,
+                            &here,
+                            act,
+                            &[],
+                            set.next_step,
+                        ));
+                    }
                 }
                 let next_step = if plan.completions.contains(&set.next_step) {
                     -1
@@ -736,33 +1086,9 @@ impl Builder<'_> {
                     objectives,
                 });
             }
-            // Suppress a substitute trigger only when a playable alternative
-            // reaches the same step. Keep unsupported and authored branches visible.
-            let concrete: Vec<_> = sets
-                .iter()
-                .filter(|s| {
-                    s.objectives.iter().any(|o| !o.optional)
-                        && s.objectives.iter().all(|o| {
-                            o.optional
-                                || !matches!(
-                                    o.kind,
-                                    ObjectiveKind::Scripted | ObjectiveKind::Trigger
-                                )
-                        })
-                })
-                .map(|s| s.next_step)
-                .collect();
-            sets.retain(|s| {
-                !concrete.contains(&s.next_step)
-                    || s.objectives
-                        .iter()
-                        .any(|o| o.kind == ObjectiveKind::Scripted)
-                    || !s.objectives.iter().any(|o| {
-                        !o.optional
-                            && o.kind == ObjectiveKind::Trigger
-                            && !o.approximation.is_empty()
-                    })
-            });
+            // Keep a server alternative visible without allowing a substitute
+            // confirmation to bypass a real objective to the same destination.
+            order_alternatives(&mut sets);
             for obj in sets.iter().flat_map(|s| &s.objectives) {
                 self.out.stats.objectives += 1;
                 if obj.kind.is_concrete() {
@@ -778,10 +1104,18 @@ impl Builder<'_> {
                 .find(|o| !o.optional && !o.area.is_empty())
                 .map_or(here, |o| o.area.clone());
             for set in &sets {
+                if set
+                    .objectives
+                    .iter()
+                    .any(|o| !o.optional && o.kind == ObjectiveKind::Scripted)
+                {
+                    continue;
+                }
                 let dest = set
                     .objectives
                     .iter()
-                    .find(|o| !o.optional)
+                    .rev()
+                    .find(|o| !o.optional && !o.area.is_empty())
                     .map_or(&area, |o| &o.area);
                 if set.next_step == -1 {
                     *context = dest.clone();
@@ -894,7 +1228,10 @@ pub fn build_story(
         if let GameBalanceTable::Items(rows) = rows.table {
             items.extend(
                 rows.into_iter()
-                    .filter(|r| r.actor_sno > 0)
+                    .filter(|r| {
+                        r.actor_sno > 0
+                            && model.group_of(r.actor_sno) == Some(SnoGroup::Actor as i32)
+                    })
                     .map(|r| (r.hash, r.actor_sno)),
             );
         }
@@ -971,6 +1308,178 @@ pub fn build_story(
 mod tests {
     use super::*;
     use opend3_formats::markerset::Marker;
+
+    fn source(kind: i32, id: i32, count: i32) -> ObjectivePlan {
+        ObjectivePlan {
+            id,
+            kind,
+            count,
+            group1: SnoGroup::Actor as i32,
+            sno1: id,
+            group2: -1,
+            sno2: -1,
+            gbid: -1,
+            trigger: String::new(),
+            text: String::new(),
+        }
+    }
+
+    #[test]
+    fn only_typed_complete_auxiliary_sets_supply_containers() {
+        let mut step = StepPlan {
+            id: 1,
+            name: String::new(),
+            title: String::new(),
+            sets: vec![
+                ObjectiveSetPlan {
+                    next_step: 2,
+                    objectives: vec![
+                        source(ot::CONDITION, 1, 1),
+                        source(ot::ITEM, 2, 1),
+                        source(ot::ITEM, 3, 1),
+                    ],
+                },
+                ObjectiveSetPlan {
+                    next_step: -2,
+                    objectives: vec![
+                        source(ot::INTERACT_ACTOR, 8, 1),
+                        source(ot::INTERACT_ACTOR, 9, 1),
+                    ],
+                },
+            ],
+        };
+        assert!(interaction_sources(&step, &step.sets[0], 0).is_empty());
+        assert_eq!(interaction_sources(&step, &step.sets[0], 1)[0].sno1, 8);
+        assert_eq!(interaction_sources(&step, &step.sets[0], 2)[0].sno1, 9);
+        step.sets[0].objectives = vec![source(ot::CONDITION, 4, 2)];
+        assert_eq!(interaction_sources(&step, &step.sets[0], 0).len(), 2);
+        step.sets[1].objectives[0].group1 = SnoGroup::Conversation as i32;
+        assert!(interaction_sources(&step, &step.sets[0], 0).is_empty());
+    }
+
+    #[test]
+    fn conditions_do_not_turn_into_extra_waves_or_skip_the_group() {
+        let mut flag = source(ot::CONDITION, 1, 1);
+        for name in [
+            "TalkEnchantress",
+            "FollowLeah",
+            "TalkAfterGuardsDead",
+            "GateOpened",
+        ] {
+            flag.trigger = name.into();
+            assert!(!death_condition(&flag));
+        }
+        flag.trigger = "GuardKilled".into();
+        assert!(death_condition(&flag));
+        let trigger = Objective {
+            id: 2,
+            kind: ObjectiveKind::Trigger,
+            needed: 1,
+            optional: false,
+            target: "FollowGuide".into(),
+            area: "hall".into(),
+            approximation: "actor interaction".into(),
+            conversation: -1,
+            text: String::new(),
+        };
+        let group = Objective {
+            id: 3,
+            kind: ObjectiveKind::KillCount,
+            needed: 5,
+            target: "hall".into(),
+            ..trigger.clone()
+        };
+        let mut sets = vec![
+            ObjectiveSet {
+                next_step: 5,
+                objectives: vec![trigger.clone()],
+            },
+            ObjectiveSet {
+                next_step: 5,
+                objectives: vec![trigger.clone(), group],
+            },
+            ObjectiveSet {
+                next_step: 6,
+                objectives: vec![trigger],
+            },
+        ];
+        order_alternatives(&mut sets);
+        assert_eq!(sets[0].objectives[0].kind, ObjectiveKind::KillCount);
+        assert_eq!(sets[0].objectives[1].kind, ObjectiveKind::Trigger);
+        assert_eq!(sets[1].objectives[0].kind, ObjectiveKind::Trigger);
+        assert_eq!(sets[2].objectives[0].kind, ObjectiveKind::Scripted);
+        assert_eq!(sets.iter().map(|s| s.objectives.len()).sum::<usize>(), 4);
+
+        // Exercise just the two competing routes in the real quest runner.
+        sets.retain(|set| set.next_step == 5);
+        let mut log = opend3_sim::story::QuestLog::new(Story {
+            quests: vec![Quest {
+                sno: 1,
+                id: "rescue".into(),
+                act: 1,
+                title: String::new(),
+                description: String::new(),
+                first_step: 1,
+                steps: vec![
+                    Step {
+                        id: 1,
+                        area: "hall".into(),
+                        title: String::new(),
+                        sets,
+                    },
+                    Step {
+                        id: 5,
+                        area: "hall".into(),
+                        title: String::new(),
+                        sets: vec![],
+                    },
+                ],
+            }],
+            ..Story::default()
+        });
+        log.on_enter_area("hall");
+        assert_eq!(
+            log.take_spawns("hall"),
+            [opend3_sim::story::SpawnRequest::Wave(5)]
+        );
+        let mut early = log.clone();
+        assert!(early.on_interact_gizmo("FollowGuide").is_none());
+        assert_eq!(early.step_id, 1);
+        assert!(log.on_kill_monster("hall", 10).is_none());
+        assert_eq!(log.step_id, 1);
+        assert!(log.on_interact_gizmo("FollowGuide").is_some());
+        assert_eq!(log.step_id, 5);
+    }
+
+    #[test]
+    fn mixed_group_requires_all_mapped_actors_and_preserves_counts() {
+        let objective = Objective {
+            id: 17,
+            kind: ObjectiveKind::KillCount,
+            needed: 3,
+            optional: false,
+            target: "area".into(),
+            area: "area".into(),
+            approximation: "area kills".into(),
+            conversation: -1,
+            text: "clear the room".into(),
+        };
+        let resolve = |actor| match actor {
+            1 => Some("a"),
+            2 => Some("b"),
+            _ => None,
+        };
+        let exact = group_counters(&objective, &[2, 1, 2], resolve).unwrap();
+        assert_eq!(exact.len(), 2);
+        assert_eq!((exact[0].target.as_str(), exact[0].needed), ("a", 1));
+        assert_eq!((exact[1].target.as_str(), exact[1].needed), ("b", 2));
+        assert!(exact.iter().all(|o| o.kind == ObjectiveKind::KillActor
+            && o.id == 17
+            && o.area == "area"
+            && o.approximation.is_empty()));
+        assert!(group_counters(&objective, &[2, 3, 2], resolve).is_none());
+        assert!(group_counters(&objective, &[1, 2], resolve).is_none());
+    }
 
     #[test]
     fn group_membership_is_typed_and_counted_once_per_marker() {

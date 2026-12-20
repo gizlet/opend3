@@ -357,6 +357,29 @@ fn collect_lines(b: &[u8], off: usize, size: usize, depth: u32, out: &mut Vec<(i
     }
 }
 
+// Bank entries concatenate a zero-padded line number and a speaker key.
+// NPC identifiers can include digits and underscores. Matching the whole slot
+// also prevents a longer line number or a class-specific take from leaking in.
+fn voice_rank(suffix: &str, speaker: u8, actor: Option<&str>) -> Option<u8> {
+    use opend3_sim::story::{hero_variant_prefix, HERO_GENDER_SUFFIX};
+    if speaker == 0 {
+        let class = suffix.strip_suffix(['m', 'f'])?;
+        return opend3_sim::skills::HeroClass::ALL
+            .iter()
+            .any(|&c| class == hero_variant_prefix(c))
+            .then_some(0);
+    }
+    let name = actor.filter(|n| !n.is_empty())?;
+    if suffix.eq_ignore_ascii_case(name) {
+        Some(0)
+    } else {
+        suffix
+            .strip_suffix(HERO_GENDER_SUFFIX)
+            .filter(|s| s.eq_ignore_ascii_case(name))
+            .map(|_| 1)
+    }
+}
+
 /// Decode a conversation's lines, text variants and voice bank entries.
 pub fn decode_conversation(arc: &CascArchive, conv_sno: i32) -> Option<ConversationPlan> {
     if arc.toc_entry(conv_sno)?.group != SnoGroup::Conversation as i32 {
@@ -397,17 +420,26 @@ pub fn decode_conversation(arc: &CascArchive, conv_sno: i32) -> Option<Conversat
         texts.sort();
         let mut voices = Vec::new();
         if let Some(bank) = &bank {
+            let actor = speaker
+                .checked_sub(1)
+                .and_then(|i| npcs.get(i as usize))
+                .and_then(|&id| arc.toc_entry(id))
+                .filter(|e| e.group == SnoGroup::Actor as i32)
+                .map(|e| e.name.as_str());
             let prefix = format!("{line_id:03}");
             for e in &bank.entries {
-                if e.encoded_bytes == 0 {
+                let Some(rest) = e.name.strip_prefix(&prefix) else {
                     continue;
-                }
-                if let Some(rest) = e.name.strip_prefix(&prefix) {
-                    if rest.chars().all(|c| c.is_ascii_alphabetic()) {
-                        voices.push((rest.to_ascii_lowercase(), e.index));
-                    }
+                };
+                let suffix = rest.to_ascii_lowercase();
+                if voice_rank(&suffix, speaker, actor).is_some()
+                    && e.encoded_bytes > 0
+                    && arc.has_sub(voice_bank, e.index)
+                {
+                    voices.push((suffix, e.index));
                 }
             }
+            voices.sort_by_key(|(key, _)| voice_rank(key, speaker, actor));
         }
         if texts.is_empty() && voices.is_empty() {
             continue;
@@ -476,6 +508,25 @@ pub fn act_conversations(arc: &CascArchive, model: &DataModel, quests: &[i32]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bank_suffix_must_match_the_line_speaker() {
+        let npc = Some("Guard_2_A");
+        assert_eq!(voice_rank("guard_2_a", 2, npc), Some(0));
+        assert_eq!(voice_rank("guard_2_am", 2, npc), Some(1));
+        for wrong in [
+            "guard_2_af",
+            "guard_2_abarb",
+            "guard",
+            "0guard_2_a",
+            "barbm",
+        ] {
+            assert_eq!(voice_rank(wrong, 2, npc), None);
+        }
+        assert_eq!(voice_rank("barbm", 0, None), Some(0));
+        assert_eq!(voice_rank("otherm", 0, None), None);
+        assert_eq!(voice_rank("guard_2_a", 1, None), None);
+    }
 
     #[test]
     fn signed_item_and_bounded_event_name() {

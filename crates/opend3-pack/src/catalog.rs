@@ -76,6 +76,7 @@ pub const TAG_SKILL_CATALOG: [u8; 4] = *b"SCAT";
 pub const TAG_MONSTER_META: [u8; 4] = *b"MMET";
 /// Per-area monster and boss lists derived from scene placements and boss encounters.
 pub const TAG_AREA_CONTENT: [u8; 4] = *b"ACNT";
+const TAG_AREA_WEIGHTS: [u8; 4] = *b"AWGT";
 /// Per-monster data-classified special skills.
 const TAG_MONSTER_SKILLS_V2: [u8; 4] = *b"MSK2";
 pub const TAG_MONSTER_SKILLS: [u8; 4] = *b"MSKL";
@@ -265,6 +266,8 @@ pub struct PackedAreaContent {
     pub area_id: String,
     /// Monster archetype ids, most frequently placed first.
     pub monsters: Vec<String>,
+    /// Relative probabilities from scene placement. Old catalogs lack this field.
+    pub weights: Vec<f32>,
     /// Boss ids staged in the area.
     pub bosses: Vec<String>,
 }
@@ -409,7 +412,7 @@ pub struct PackedSkillEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackedMonsterMeta {
     pub id: String,
-    /// `0=Melee, 1=Ranged, 2=Summoner, 3=Charger, 4=Exploder, 5=Resurrector, 6=Burrower, 7=Shielded`
+    /// Stable `opend3_sim::combat::MonsterBehavior` code, including `9=Destructible`.
     pub behavior: u8,
     pub is_skeleton: bool,
     /// Bitmask: bit 0 = old_ruins/outdoor, bit 1 = cathedral/cath_*, bit 2 = crypt.
@@ -603,6 +606,9 @@ impl CatalogPack {
                         return None;
                     }
                     modifiers.push(m);
+                }
+                if !modifiers.is_empty() && !AffixModifier::is_valid_row(&modifiers) {
+                    return None;
                 }
             }
             Some(PackedAffix {
@@ -1782,6 +1788,16 @@ impl CatalogPack {
             }
         }
         self.set_section(TAG_AREA_CONTENT, w.into_bytes());
+        let mut weights = BinWriter::new();
+        weights.write_u32(rows.len() as u32);
+        for a in rows {
+            weights.write_str(&a.area_id);
+            weights.write_u32(a.weights.len() as u32);
+            for &weight in &a.weights {
+                weights.write_f32(weight);
+            }
+        }
+        self.set_section(TAG_AREA_WEIGHTS, weights.into_bytes());
     }
 
     pub fn area_content(&self) -> Vec<PackedAreaContent> {
@@ -1807,8 +1823,38 @@ impl CatalogPack {
             out.push(PackedAreaContent {
                 area_id,
                 monsters,
+                weights: Vec::new(),
                 bosses,
             });
+        }
+        if let Some(raw) = self.section(TAG_AREA_WEIGHTS) {
+            let mut weights = BinReader::new(raw);
+            if weights.read_u32().ok() != Some(out.len() as u32) {
+                return Vec::new();
+            }
+            for a in &mut out {
+                if weights.read_str().as_ref().ok() != Some(&a.area_id) {
+                    return Vec::new();
+                }
+                let Ok(n) = weights.read_u32() else {
+                    return Vec::new();
+                };
+                if n != 0 && n as usize != a.monsters.len() {
+                    return Vec::new();
+                }
+                for _ in 0..n {
+                    let Ok(v) = weights.read_f32() else {
+                        return Vec::new();
+                    };
+                    if !v.is_finite() || v < 0. {
+                        return Vec::new();
+                    }
+                    a.weights.push(v);
+                }
+            }
+            if weights.remaining() != 0 {
+                return Vec::new();
+            }
         }
         out
     }
@@ -3177,6 +3223,28 @@ pub(crate) fn snap_to_area_walkable(area: &PackedArea, hint: [f32; 2]) -> [f32; 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encounter_weights_are_paired_with_their_original_area() {
+        let mut c = CatalogPack::default();
+        let mut rows = vec![PackedAreaContent {
+            area_id: "a".into(),
+            monsters: vec!["u".into(), "v".into()],
+            weights: vec![2., 1.],
+            bosses: vec![],
+        }];
+        c.set_area_content(&rows);
+        assert_eq!(c.area_content(), rows);
+        let mut legacy = CatalogPack::default();
+        legacy.set_section(
+            TAG_AREA_CONTENT,
+            c.section(TAG_AREA_CONTENT).unwrap().to_owned(),
+        );
+        assert!(legacy.area_content()[0].weights.is_empty());
+        rows[0].weights.pop();
+        c.set_area_content(&rows);
+        assert!(c.area_content().is_empty());
+    }
 
     #[test]
     fn absent_monster_types_do_not_default_to_undead() {

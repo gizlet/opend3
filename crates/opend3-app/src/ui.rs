@@ -486,6 +486,22 @@ pub fn draw_world_overlays(
     let hpos = world.hero.pos;
     let bob = (now_sec as f32 * 3.4).sin() * 2.4 * scale;
     if !hide_labels {
+        // Only draw the action hint on the target that an A press would select.
+        use crate::world::{can_interact, find_nearby_portal, interaction_at, Interaction};
+        let enabled = can_interact(world);
+        let nearest = enabled
+            .then(|| world.nearest_item_drop(hpos, 14.))
+            .flatten();
+        let can_reach = enabled && (nearest.is_none() || world.hero.inventory.is_bag_full());
+        let focus = can_reach
+            .then(|| interaction_at(town_npcs, gizmos, &world.area_id, hpos, qlog))
+            .flatten();
+        let near_prop = (can_reach && focus.is_none())
+            .then(|| world.nearest_interact_prop(hpos, 15.5))
+            .flatten();
+        let portal = (can_reach && focus.is_none() && near_prop.is_none())
+            .then(|| find_nearby_portal(portals, hpos, 17.5))
+            .flatten();
         // Town NPC overhead nameplates (clean obsidian plates + circular (A) prompt + golden quest `!`)
         for npc in town_npcs {
             if npc.area_id != world.area_id {
@@ -497,8 +513,7 @@ pub fn draw_world_overlays(
                 sw as u32,
                 sh as u32,
             ) {
-                let d2 = (npc.pos[0] - hpos[0]).powi(2) + (npc.pos[1] - hpos[1]).powi(2);
-                let near = d2 <= 18.0 * 18.0;
+                let near = matches!(focus, Some(Interaction::Npc(n)) if std::ptr::eq(n,npc));
                 let label = if npc.title.is_empty() {
                     npc.name.clone()
                 } else {
@@ -575,9 +590,7 @@ pub fn draw_world_overlays(
             if gz.area_id != world.area_id {
                 continue;
             }
-            let active = qlog.wants_gizmo(&gz.id);
-            let done = qlog.activated_gizmos.iter().any(|g| g == &gz.id);
-            if !active && done {
+            if !qlog.wants_gizmo(&gz.id) {
                 continue;
             }
             if let Some([sx, sy]) = project_to_screen(
@@ -586,30 +599,23 @@ pub fn draw_world_overlays(
                 sw as u32,
                 sh as u32,
             ) {
-                let d2 = (gz.pos[0] - hpos[0]).powi(2) + (gz.pos[1] - hpos[1]).powi(2);
-                let near = d2 <= 18.0 * 18.0;
+                let near = matches!(focus, Some(Interaction::Gizmo(g)) if std::ptr::eq(g,gz));
                 let sc = scale * 0.68;
                 let th = hud.text_height(sc);
                 let by = (sy - th - 6.0).clamp(44.0 * scale, sh - 102.0 * scale);
-                let (fg, border) = if active {
-                    ([255, 226, 98, 255], [224, 184, 72, 225])
-                } else {
-                    ([148, 222, 255, 250], [92, 166, 212, 200])
-                };
+                let (fg, border) = ([255, 226, 98, 255], [224, 184, 72, 225]);
                 let (bx, by, bw, _bh) =
                     draw_gothic_nameplate(hud, sx, by, &gz.name, sc, fg, border, near, scale, sw);
-                if active {
-                    if let Some(&uv) = ui_sprites.get("menu:quest_alert") {
-                        let sz = (19.0 * scale).round();
-                        hud.menu_sprite(
-                            bx + bw * 0.5 - sz * 0.5,
-                            by - sz - 1.0 + bob,
-                            sz,
-                            sz,
-                            uv,
-                            [255, 255, 255, 255],
-                        );
-                    }
+                if let Some(&uv) = ui_sprites.get("menu:quest_alert") {
+                    let sz = (19.0 * scale).round();
+                    hud.menu_sprite(
+                        bx + bw * 0.5 - sz * 0.5,
+                        by - sz - 1.0 + bob,
+                        sz,
+                        sz,
+                        uv,
+                        [255, 255, 255, 255],
+                    );
                 }
             }
         }
@@ -626,7 +632,7 @@ pub fn draw_world_overlays(
                 sw as u32,
                 sh as u32,
             ) {
-                let near = d2 <= 17.5 * 17.5;
+                let near = portal.is_some_and(|p| std::ptr::eq(p, pt));
                 let sc = scale * 0.66;
                 let tw = hud.measure_text(&pt.label, sc);
                 let th = hud.text_height(sc);
@@ -654,7 +660,6 @@ pub fn draw_world_overlays(
         }
 
         // Interactive chests & shrines
-        let near_prop = world.nearest_interact_prop(hpos, 15.5);
         for (pi, p) in world.interact_props.iter().enumerate() {
             if p.opened || matches!(p.kind, WorldPropKind::Destructible { .. }) {
                 continue;
@@ -698,7 +703,6 @@ pub fn draw_world_overlays(
         }
 
         // Ground item labels (highlight closest pickupable drop with circular (A) medallion)
-        let nearest = world.nearest_item_drop(hpos, 14.0);
         let mut shown = 0usize;
         for (i, drop) in world.drops.iter().enumerate() {
             let DropKind::Item(ref item) = drop.kind else {
@@ -718,7 +722,7 @@ pub fn draw_world_overlays(
                 sh as u32,
             ) {
                 let sc = scale * 0.65;
-                let is_near = nearest == Some(i);
+                let is_near = nearest == Some(i) && !world.hero.inventory.is_bag_full();
                 let label = item.display_name();
                 let th = hud.text_height(sc);
                 let by = (sy - th - 5.0).clamp(42.0 * scale, sh - 96.0 * scale);
