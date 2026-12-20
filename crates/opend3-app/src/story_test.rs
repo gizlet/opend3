@@ -103,15 +103,30 @@ fn walk_to(
             }
             let speed = opend3_sim::combat::HERO_BASE_SPEED
                 * (hero.move_speed_mult + hero.buff_speed_bonus).clamp(0.8, 2.05);
+            let before = hero.pos;
+            let dt = (d / speed).min(1. / 30.);
             world.step(CombatInput {
                 move_x: (waypoint[0] - hero.pos[0]) / d,
                 move_y: (waypoint[1] - hero.pos[1]) / d,
-                dt: (d / speed).min(1. / 30.),
+                dt,
                 ..Default::default()
             });
             ticks += 1;
             if stop(world) {
                 return Ok(ticks);
+            }
+            // A sub-frame approach can start during hit stop, attack recovery
+            // or immobilization. If no movement occurred, let the rest of the
+            // frame elapse with neutral input. Keep the same waypoint and bounds.
+            if before == world.hero.pos && dt < 1. / 30. {
+                world.step(CombatInput {
+                    dt: 1. / 30. - dt,
+                    ..Default::default()
+                });
+                ticks += 1;
+                if stop(world) {
+                    return Ok(ticks);
+                }
             }
         }
         if distance(world.hero.pos, waypoint) >= 0.05
@@ -1389,6 +1404,21 @@ mod tests {
         h.shield_hp = 0.;
         h.skill_cds[4] = 2.;
         assert!(!use_support(h, 4, true));
+    }
+
+    #[test]
+    fn short_final_approach_advances_time_while_movement_is_locked() {
+        let mut world = encounter(0, 1.);
+        let [x, y, z] = world.hero.pos;
+        world.hero.pos = [x + 0.056, y, z];
+        world.hero.root_timer = 0.60;
+        let ticks = walk_to(&mut world, [x, y, z], |_| false).unwrap();
+        assert!(ticks >= 18);
+        assert_eq!(world.hero.root_timer, 0.);
+        assert!(distance(world.hero.pos, [x, y, z]) < 0.05);
+        world.hero.pos = [x + 0.056, y, z];
+        world.hero.root_timer = 10.;
+        assert!(walk_to(&mut world, [x, y, z], |_| false).is_err());
     }
 
     #[test]
