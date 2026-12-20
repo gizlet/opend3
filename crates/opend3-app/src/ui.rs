@@ -1441,6 +1441,9 @@ pub fn draw_modal_panel(
                 } else {
                     format!("戒律≈{:.0}", -delta)
                 }
+            } else if let Some(gain) = world.hero.primary_gain(sk, active_rune) {
+                let when = if gain.on_hit { "首击" } else { "施放" };
+                format!("{when}+{}", gain.amount)
             } else if sk.resource_per_sec > 0.0 {
                 format!("耗{:.0}/s", sk.resource_per_sec)
             } else if delta < 0.0 {
