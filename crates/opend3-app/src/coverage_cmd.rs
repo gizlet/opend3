@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use opend3_formats::casc::CascArchive;
 use opend3_pack::model::coverage::{
-    act_coverage, map_coverage, objective_categories, render_map_text, render_report_json,
-    render_text, CoverageSpec,
+    act_coverage, client_record_categories, map_coverage, objective_categories, render_map_text,
+    render_report_json, render_text, CoverageSpec,
 };
 use opend3_pack::model::DataModel;
 use opend3_pack::{PackOptions, PackProfile};
@@ -38,7 +38,7 @@ pub(crate) fn run_coverage(arc: &CascArchive, opts: &Opts) -> Result<(), String>
         return Err("unknown campaign act".into());
     }
     let selected = model.area_graph(&acts);
-    let map = map_coverage(arc, &model, &selected);
+    let mut map = map_coverage(arc, &model, &selected);
     let cap = PackOptions::for_profile(PackProfile::Rk3326).monsters_per_area;
     let mut rows = Vec::new();
     for &a in &acts {
@@ -54,6 +54,8 @@ pub(crate) fn run_coverage(arc: &CascArchive, opts: &Opts) -> Result<(), String>
         let c = opend3_pack::model::content::build_content(arc, &model, g, cap);
         let st = opend3_pack::model::story::build_story(arc, &model, g, &c, &[a]);
         row.categories.extend(objective_categories(&st.story));
+        row.categories.push(row.rk3326_selected(&c));
+        row.categories.push(row.rk3326_catalog(&c));
         rows.push(row);
         if opts.verbose && !opts.json && opts.act.is_some() {
             println!(
@@ -118,6 +120,12 @@ pub(crate) fn run_coverage(arc: &CascArchive, opts: &Opts) -> Result<(), String>
         }
     }
     let eco = opend3_pack::model::items::build_economy(arc);
+    map.client.extend(client_record_categories(
+        arc,
+        &model,
+        &eco,
+        &mut map.loot_sources,
+    ));
     if opts.json {
         println!("{}", render_report_json(&rows, &map, &eco.coverage));
     } else {
@@ -154,4 +162,20 @@ pub(crate) fn run_coverage(arc: &CascArchive, opts: &Opts) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires an unencrypted local installation in OPEND3_DATA"]
+fn coverage_local_report() {
+    let path = std::env::var_os("OPEND3_DATA").expect("set OPEND3_DATA");
+    let archive = CascArchive::open(path, None).unwrap();
+    run_coverage(
+        &archive,
+        &Opts {
+            json: true,
+            ..Opts::default()
+        },
+    )
+    .unwrap();
 }

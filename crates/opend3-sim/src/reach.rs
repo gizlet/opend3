@@ -28,6 +28,58 @@ impl NavWorld {
     }
 
     pub fn component(&self, spawn: [f32; 3]) -> Result<NavComponent<'_>, &'static str> {
+        self.flood(spawn, None)
+    }
+
+    /// Reconstruct a route on the same cells and seams used by the runtime.
+    /// Parent directions are allocated only when an actual walk is requested.
+    pub fn walk_route(
+        &self,
+        start: [f32; 3],
+        end: [f32; 3],
+    ) -> Result<Vec<[f32; 3]>, &'static str> {
+        let mut parents = Vec::new();
+        let component = self.flood(start, Some(&mut parents))?;
+        if !component.contains(end) {
+            return Err("destination outside arrival component");
+        }
+        let mut cell = self
+            .locate(end[0], end[1])
+            .ok_or("destination outside map")?;
+        let mut path = Vec::new();
+        loop {
+            if path.len() >= 1 << 20 {
+                return Err("walking path exceeds limit");
+            }
+            let pos = center(&self.tiles[cell.0], cell.1);
+            path.push(pos);
+            let (dx, dy) = match parents[cell.0][cell.1] {
+                0 => break,
+                1 => (1., 0.),
+                2 => (-1., 0.),
+                3 => (0., 1.),
+                4 => (0., -1.),
+                _ => return Err("invalid path direction"),
+            };
+            cell = self
+                .locate(pos[0] + dx * NAV_CELL_SIZE, pos[1] + dy * NAV_CELL_SIZE)
+                .ok_or("broken path seam")?;
+        }
+        if self.locate(start[0], start[1]) != Some(cell) {
+            return Err("path does not reach start");
+        }
+        path.reverse();
+        if path.last() != Some(&end) {
+            path.push(end);
+        }
+        Ok(path)
+    }
+
+    fn flood(
+        &self,
+        spawn: [f32; 3],
+        mut parents: Option<&mut Vec<Vec<u8>>>,
+    ) -> Result<NavComponent<'_>, &'static str> {
         let mut budget = 64 * 1024 * 1024usize;
         if self.tiles.len() > 16384 {
             return Err("too many NavMesh tiles");
@@ -49,6 +101,9 @@ impl NavWorld {
         let sq = self.tiles[k].squares[i];
         if !sq.is_walkable() || !sq.height.is_finite() {
             return Err("blocked NavMesh spawn");
+        }
+        if let Some(p) = parents.as_deref_mut() {
+            p.extend(self.tiles.iter().map(|tile| vec![0; tile.squares.len()]));
         }
         let mut seen: Vec<_> = self
             .tiles
@@ -77,12 +132,15 @@ impl NavWorld {
             let t = &self.tiles[k];
             let w = t.squares_x;
             let x = i % w;
-            for (inside, j, dx, dy) in [
+            for (dir, (inside, j, dx, dy)) in [
                 (x > 0, i.wrapping_sub(1), -1., 0.),
                 (x + 1 < w, i + 1, 1., 0.),
                 (i >= w, i.wrapping_sub(w), 0., -1.),
                 (i + w < t.squares.len(), i + w, 0., 1.),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let (a, b) = if inside && !overlaps[k] {
                     (k, j)
                 } else {
@@ -105,6 +163,9 @@ impl NavWorld {
                         return Err("NavMesh frontier limit");
                     }
                     *bits |= mask;
+                    if let Some(p) = parents.as_deref_mut() {
+                        p[a][b] = dir as u8 + 1;
+                    }
                     queue.push_back((a as u32, b as u32));
                 }
             }
@@ -172,6 +233,21 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn routes_follow_the_collision_grid_across_seams() {
+        let mut nav = NavWorld::default();
+        nav.push_tile(row(0., "..."));
+        nav.push_tile(row(7.5, "..#."));
+        let start = [1.25, 0.25, 7.];
+        let goal = [11.25, 0.25, 7.];
+        let path = nav.walk_route(start, goal).unwrap();
+        assert_eq!(path.len(), 5);
+        assert_eq!(path.last(), Some(&goal));
+        assert_eq!(nav.walk_route(goal, start).unwrap().last(), Some(&start));
+        assert!(nav.walk_route(start, [16.25, 1.25, 7.]).is_err());
+        assert!(nav.walk_route(start, [f32::INFINITY, 1.25, 7.]).is_err());
     }
 
     #[test]

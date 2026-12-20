@@ -1,14 +1,16 @@
-//! Headless quest event simulation. Travel and interactions use loaded targets.
-//! Combat uses isolated fights on the loaded map, without testing player routing.
+//! Headless campaign driver. Select maps with the client menu, route the hero to
+//! interaction targets and fight quest spawns using movement and skill inputs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::ui::{UiPanel, UiState};
+use crate::world::{interaction_at, world_map_cursor, Interaction};
 use opend3_pack::{PackRuntime, PackedBossDef, PackedGizmo, PackedTownNpc};
 use opend3_sim::combat::{
     AnimState, CombatInput, CombatWorld, MonsterStats, HERO_CLEAVE_RANGE, HERO_WW_RANGE,
 };
-use opend3_sim::skills::HeroClass;
 use opend3_sim::story::{ObjectiveKind, QuestEvent, QuestLog, SpawnRequest, Story};
+#[cfg(test)]
 use opend3_sim::NavWorld;
 
 use crate::world::{
@@ -58,7 +60,8 @@ struct Driver<'a> {
     source: &'a WorldSource,
     pack: &'a PackRuntime,
     monster_stats: Vec<MonsterStats>,
-    map: Option<(NavWorld, [f32; 3])>,
+    world: CombatWorld,
+    ui: UiState,
     bosses: &'a [PackedBossDef],
     npcs_base: &'a [PackedTownNpc],
     gizmos_base: &'a [PackedGizmo],
@@ -71,83 +74,124 @@ struct Driver<'a> {
     t: Tally,
 }
 
-/// Stage only newly spawned enemies near the arrival point. The bot has no pathfinder.
-/// Once the first tick runs, movement and damage belong entirely to CombatWorld.
-fn stage_encounter(world: &mut CombatWorld) -> Result<(), String> {
-    let [hx, hy, _] = world.hero.pos;
-    let count = world.monsters.len();
-    for (i, m) in world.monsters.iter_mut().enumerate() {
-        if !m.is_alive() {
-            return Err(format!("spawned enemy {} is not alive", m.id));
-        }
-        let angle = std::f32::consts::TAU * i as f32 / count as f32;
-        let pos = (0..32)
-            .find_map(|j| {
-                let a = angle + std::f32::consts::TAU * j as f32 / 16.0;
-                let r = if j < 16 { 10.0 } else { 6.0 };
-                let (x, y) = (hx + r * a.cos(), hy + r * a.sin());
-                let sq = world.nav.sample(x, y)?;
-                sq.is_walkable().then_some([x, y, sq.height])
-            })
-            .ok_or("no walkable enemy position near arrival")?;
-        m.pos = pos;
-        m.home_pos = pos;
-        m.yaw = (hy - pos[1]).atan2(hx - pos[0]);
-    }
-    Ok(())
+fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
-/// Unlike run_combat_smoke, damage or one kill cannot finish a wave. Match each
-/// original instance to a same-tick death event, excluding subsequent summons.
-fn fight_monsters(world: &mut CombatWorld) -> Result<Vec<usize>, String> {
-    let mut remaining: BTreeSet<_> = world.monsters.iter().map(|m| m.id).collect();
-    if remaining.is_empty() || remaining.len() != world.monsters.len() {
+/// No jumps or position edits. Each segment goes through the same movement and
+/// collision logic as gameplay. A blocked segment is a failure, not a teleport.
+fn walk_to(world: &mut CombatWorld, dest: [f32; 3]) -> Result<usize, String> {
+    let mut ticks = 0;
+    let path = world.nav.walk_route(world.hero.pos, dest)?;
+    for waypoint in path {
+        for _ in 0..120 {
+            let hero = &world.hero;
+            if !hero.is_alive() {
+                return Err("hero died on the way to the interaction".into());
+            }
+            let d = distance(hero.pos, waypoint);
+            if d < 0.05 {
+                break;
+            }
+            let speed = opend3_sim::combat::HERO_BASE_SPEED
+                * (hero.move_speed_mult + hero.buff_speed_bonus).clamp(0.8, 2.05);
+            world.step(CombatInput {
+                move_x: (waypoint[0] - hero.pos[0]) / d,
+                move_y: (waypoint[1] - hero.pos[1]) / d,
+                dt: (d / speed).min(1. / 30.),
+                ..Default::default()
+            });
+            ticks += 1;
+        }
+        if distance(world.hero.pos, waypoint) >= 0.05
+            || !world.nav.is_walkable(world.hero.pos[0], world.hero.pos[1])
+        {
+            return Err(format!(
+                "blocked route to {waypoint:?} at {:?}",
+                world.hero.pos
+            ));
+        }
+    }
+    Ok(ticks)
+}
+
+/// Only count the requested original enemies. Each must die and emit its own
+/// event on the same tick. The runtime chooses positions, damage and healing.
+fn fight_monsters(world: &mut CombatWorld, first: usize) -> Result<Vec<usize>, String> {
+    let mut remaining: BTreeSet<_> = world.monsters[first..]
+        .iter()
+        .filter(|m| m.is_alive())
+        .map(|m| m.id)
+        .collect();
+    if remaining.is_empty() || remaining.len() != world.monsters.len() - first {
         return Err("expected distinct live encounter targets".into());
     }
     let mut deaths = Vec::with_capacity(remaining.len());
-    for tick in 0..30 * 60 {
+    let mut path = Vec::new();
+    let mut chasing = None;
+    for tick in 0..30 * 240 {
         let hero = &world.hero;
-        let Some(i) = world.nearest_alive_monster(hero.pos, 300.0) else {
+        if !hero.is_alive() {
+            break;
+        }
+        let Some(i) = world.nearest_alive_monster(hero.pos, 10000.) else {
             break;
         };
-        let target = world.monsters[i].pos;
-        let dx = target[0] - hero.pos[0];
-        let dy = target[1] - hero.pos[1];
-        let d = dx.hypot(dy);
+        let target = &world.monsters[i];
+        let d = distance(hero.pos, target.pos);
+        if d > HERO_CLEAVE_RANGE
+            && (chasing != Some(target.id) || tick % 45 == 0 || path.is_empty())
+        {
+            path = world.nav.walk_route(hero.pos, target.pos)?;
+            path.reverse();
+            chasing = Some(target.id);
+        }
+        while path.last().is_some_and(|p| distance(hero.pos, *p) < 0.85) {
+            path.pop();
+        }
+        let goal = if d > HERO_CLEAVE_RANGE {
+            path.last().copied().unwrap_or(target.pos)
+        } else {
+            target.pos
+        };
+        let moving = d > HERO_CLEAVE_RANGE * 0.7;
         world.defeated_kinds.clear();
+        world.boss_defeated_ids.clear();
         world.step(CombatInput {
-            move_x: dx,
-            move_y: dy,
+            move_x: if moving { goal[0] - hero.pos[0] } else { 0. },
+            move_y: if moving { goal[1] - hero.pos[1] } else { 0. },
             cleave_pressed: d <= HERO_CLEAVE_RANGE && tick % 4 == 0,
             cleave_held: d <= HERO_CLEAVE_RANGE,
-            whirlwind_held: d <= HERO_WW_RANGE && hero.fury >= 30.0,
-            dash_pressed: d > 16.0 && hero.dash_cd <= 0.0,
-            skill4_pressed: tick == 10,
-            skill5_pressed: tick == 20,
-            potion_pressed: hero.hp < hero.max_hp * 0.6,
-            dt: 1.0 / 30.0,
+            whirlwind_held: d <= HERO_WW_RANGE && hero.fury >= 30.,
+            skill3_pressed: d < 20. && tick % 45 == 9,
+            skill4_pressed: d < 20. && tick % 45 == 16,
+            skill5_pressed: d < 20. && tick % 45 == 25,
+            potion_pressed: hero.hp < hero.max_hp * 0.55,
+            dt: 1. / 30.,
             ..Default::default()
         });
         if !world.nav.is_walkable(world.hero.pos[0], world.hero.pos[1]) {
             return Err("combat bot left the NavMesh".into());
         }
         for m in &world.monsters {
-            if m.state == AnimState::Death && remaining.remove(&m.id) {
+            if m.state != AnimState::Death || !remaining.remove(&m.id) {
+                continue;
+            }
+            if let Some(id) = &m.boss_id {
+                if !world.boss_defeated_ids.contains(id) {
+                    return Err(format!("missing boss death for {id}"));
+                }
+            } else {
                 let i = world
                     .defeated_kinds
                     .iter()
-                    .position(|&kind| kind == m.kind_idx)
-                    .ok_or_else(|| {
-                        format!("missing death event for enemy {} kind {}", m.id, m.kind_idx)
-                    })?;
+                    .position(|&k| k == m.kind_idx)
+                    .ok_or_else(|| format!("missing death event for {}", m.id))?;
                 deaths.push(world.defeated_kinds.swap_remove(i));
             }
         }
-        if remaining.is_empty() {
+        if remaining.is_empty() && world.hero.is_alive() {
             return Ok(deaths);
-        }
-        if !world.hero.is_alive() {
-            break;
         }
     }
     Err(format!(
@@ -155,6 +199,68 @@ fn fight_monsters(world: &mut CombatWorld) -> Result<Vec<usize>, String> {
         remaining.len(),
         world.hero.hp
     ))
+}
+
+/// Isolated per-archetype diagnostic. A successful trial proves the packed
+/// graphics and combat loop work for this actor, never its campaign trigger.
+pub(crate) fn test_roster(
+    pack: &PackRuntime,
+    mut arena: CombatWorld,
+    stats: &[MonsterStats],
+) -> Result<(), String> {
+    use opend3_pack::{ANIM_ATTACK1, ANIM_DEATH, ANIM_IDLE, ANIM_RUN};
+    let roster = pack.world.monsters();
+    if roster.is_empty() || roster.len() != stats.len() {
+        return Err("empty or inconsistent combat roster".into());
+    }
+    let spawn = arena.hero.pos;
+    let dir = crate::areas::dir();
+    let loadouts = dir.loadouts(pack);
+    let mut victories = 0;
+    let mut graphics = 0;
+    let mut with_skills = 0;
+    let mut destructibles = 0;
+    for (idx, actor) in roster.iter().enumerate() {
+        let fixed = stats[idx].behavior == opend3_sim::combat::MonsterBehavior::Destructible;
+        let required: &[usize] = if fixed {
+            destructibles += 1;
+            &[ANIM_IDLE, ANIM_DEATH]
+        } else {
+            &[ANIM_IDLE, ANIM_RUN, ANIM_ATTACK1, ANIM_DEATH]
+        };
+        let valid = pack.world.read_appearance(actor.app_sno).is_ok()
+            && required.iter().all(|&slot| {
+                let id = actor.anims[slot];
+                id > 0
+                    && pack.world.read_clip(actor.app_sno, id).is_ok_and(|clip| {
+                        clip.frame_count > 0
+                            && clip.fps.is_finite()
+                            && clip.fps > 0.
+                            && !clip.tracks.is_empty()
+                    })
+            });
+        if valid {
+            graphics += 1;
+        } else {
+            eprintln!("  incomplete visual cycle for {}", actor.id);
+        }
+        let nav = std::mem::take(&mut arena.nav);
+        arena = CombatWorld::new(nav, arena.area_id, spawn, None);
+        arena.monster_loadouts.clone_from(&loadouts);
+        arena.add_encounter(stats, &[idx], 1);
+        match fight_monsters(&mut arena, 0) {
+            Ok(ids) if ids == [idx] => victories += 1,
+            result => eprintln!("  {} did not emit a matching death: {result:?}", actor.id),
+        }
+        with_skills += usize::from(!loadouts[idx].is_empty());
+    }
+    let total = roster.len();
+    let report = format!("--test-roster | actors={total} matching_deaths={victories} visual_cycles={graphics} with_skills={with_skills} destructibles={destructibles}");
+    if victories != total || graphics != total {
+        return Err(report);
+    }
+    println!("PASS {report}");
+    Ok(())
 }
 
 impl Driver<'_> {
@@ -169,6 +275,27 @@ impl Driver<'_> {
                 .push(format!("unknown map destination `{area}`"));
             return None;
         }
+        if !self.area.is_empty() {
+            self.ui.open(UiPanel::WorldMap, &mut self.world);
+            self.ui.cursor = world_map_cursor(&self.ui, &self.area);
+            let desired = world_map_cursor(&self.ui, area);
+            for _ in 0..self.ui.world_nodes.len() {
+                if self.ui.cursor == desired {
+                    break;
+                }
+                let dir = if self.ui.cursor < desired { 1 } else { -1 };
+                self.ui.move_cursor(dir, 0, &self.world);
+            }
+            self.ui.confirm(&mut self.world);
+            if self.ui.pending_area_teleport.take().as_deref() != Some(area) {
+                self.t
+                    .problems
+                    .push(format!("world map did not select `{area}`"));
+                return None;
+            }
+            *self.t.actions.entry("map_selections").or_default() += 1;
+        }
+        crate::areas::dir().set_seed(area, self.seed);
         let ok = match prepare_area_with_seed(self.source, area, true, self.seed) {
             Ok(meta) => match meta.nav.find_spawn(meta.spawn_hint) {
                 Some(spawn) if meta.nav.is_walkable(spawn[0], spawn[1]) => {
@@ -183,7 +310,20 @@ impl Driver<'_> {
                     {
                         self.t.problems.push(format!("{area}: {e}"));
                     }
-                    self.map = Some((meta.nav, spawn));
+                    let mut next = CombatWorld::new(
+                        meta.nav,
+                        area.into(),
+                        spawn,
+                        Some(self.world.hero.clone()),
+                    );
+                    next.set_safe(crate::areas::dir().flags(area).safe);
+                    next.monster_loadouts = crate::areas::dir().loadouts(self.pack);
+                    next.drop_policy = self.world.drop_policy.clone();
+                    next.exp_table = std::mem::take(&mut self.world.exp_table);
+                    next.item_templates = std::mem::take(&mut self.world.item_templates);
+                    next.affix_defs = std::mem::take(&mut self.world.affix_defs);
+                    next.gem_defs = std::mem::take(&mut self.world.gem_defs);
+                    self.world = next;
                     self.t.problems.is_empty()
                 }
                 _ => false,
@@ -234,32 +374,76 @@ impl Driver<'_> {
             .map(|g| g.area_id.clone())
     }
 
+    fn approach(&mut self, log: &QuestLog, id: &str, talk: bool) -> Result<(), String> {
+        let area = &self.area;
+        let location = if talk {
+            self.npcs
+                .iter()
+                .find(|n| &n.area_id == area && n.id == id)
+                .map(|n| n.pos)
+        } else {
+            self.gizmos
+                .iter()
+                .find(|g| &g.area_id == area && g.id == id)
+                .map(|g| g.pos)
+        }
+        .ok_or_else(|| format!("missing target {id} in {area}"))?;
+        let selects = |p| match interaction_at(&self.npcs, &self.gizmos, area, p, log) {
+            Some(Interaction::Npc(n)) => talk && n.id == id,
+            Some(Interaction::Gizmo(g)) => !talk && g.id == id,
+            None => false,
+        };
+        let target = if selects(location) {
+            location
+        } else {
+            self.world
+                .nav
+                .component(self.world.hero.pos)?
+                .nearest_where([location[0], location[1]], |p| {
+                    distance(p, location) < 18. && selects(p)
+                })
+                .ok_or_else(|| format!("{id} is shadowed by another target in {area}"))?
+        };
+        let ticks = walk_to(&mut self.world, target)?;
+        if !crate::world::can_interact(&self.world) {
+            return Err(format!("{id} in {area}: interaction blocked by combat"));
+        }
+        if !selects(self.world.hero.pos) {
+            return Err(format!("wrong interaction at {id} in {area}"));
+        }
+        while self.world.try_pickup_nearest_item(14.) {
+            let item = self
+                .world
+                .hero
+                .inventory
+                .bag
+                .last()
+                .ok_or("pickup missing from inventory")?;
+            if !self.world.item_templates.iter().any(|t| {
+                t.usable
+                    && t.id == item.template_id
+                    && t.item_level == item.item_level
+                    && t.req_level <= self.world.hero.level as u16
+            }) {
+                return Err(format!(
+                    "pickup {} not eligible in the loaded catalog",
+                    item.template_id
+                ));
+            }
+            *self.t.actions.entry("loot_picked").or_default() += 1;
+        }
+        *self.t.actions.entry("walk_ticks").or_default() += ticks;
+        *self.t.actions.entry("in_range").or_default() += 1;
+        Ok(())
+    }
+
     fn fight(
         &mut self,
         qlog: &mut QuestLog,
         request: &SpawnRequest,
     ) -> Result<Option<QuestEvent>, String> {
-        // Reuse the loaded navigation, but isolate each request from prior combat events.
-        let (nav, spawn) = self.map.take().ok_or("no loaded map")?;
-        let mut world = CombatWorld::new(nav, self.area.clone(), spawn, None);
-        let event = self.run_encounter(&mut world, qlog, request);
-        self.map = Some((world.nav, spawn));
-        event
-    }
-
-    fn run_encounter(
-        &mut self,
-        world: &mut CombatWorld,
-        qlog: &mut QuestLog,
-        request: &SpawnRequest,
-    ) -> Result<Option<QuestEvent>, String> {
-        let dir = crate::areas::dir();
-        world.monster_loadouts = dir.loadouts(self.pack);
-        world.set_safe(dir.flags(&self.area).safe);
-        world.exp_table = self.pack.catalog.exp_table();
-        // Use the same test hero as --test-boss.
-        world.hero.level = 12;
-        world.hero.recompute_stats(&world.exp_table);
+        let world = &mut self.world;
+        let first = world.monsters.len();
         let pool = area_monster_pool(self.pack, &self.area);
         let archetypes = self.pack.world.monsters();
         let (allowed, count) = match request {
@@ -269,16 +453,18 @@ impl Driver<'_> {
                         world.set_minion_pool(&self.monster_stats, &pool);
                     }
                     spawn_configured_boss(world, Some(boss));
-                    stage_encounter(world)?;
-                    let (_, killed, ticks) = world.run_boss_smoke(30 * 240)?;
+                    fight_monsters(world, first)?;
                     let defeated = world
                         .boss_defeated_ids
                         .iter()
-                        .find(|bid| *bid == id && killed)
-                        .ok_or_else(|| format!("no matching boss death after {ticks} ticks"))?;
+                        .find(|bid| *bid == id)
+                        .ok_or_else(|| format!("no matching boss death {id}"))?;
                     *self.t.actions.entry("kill_boss").or_default() += 1;
-                    println!("  combat boss `{defeated}` @ {} ticks={ticks}", self.area);
-                    return Ok(qlog.on_defeat_boss(defeated));
+                    println!(
+                        "  combat boss `{defeated}` @ {} hero_level={}",
+                        self.area, world.hero.level
+                    );
+                    return Ok(qlog.on_defeats(&self.area, 1, std::iter::once(defeated.as_str())));
                 }
                 let idx = archetypes
                     .iter()
@@ -297,19 +483,17 @@ impl Driver<'_> {
             ));
         }
         world.add_encounter(&self.monster_stats, &allowed, count);
-        if world.monsters.len() != count
-            || world
-                .monsters
+        if world.monsters.len() != first + count
+            || world.monsters[first..]
                 .iter()
                 .any(|m| !allowed.contains(&m.kind_idx))
         {
             return Err(format!(
                 "expected {count} matching enemies, spawned {}",
-                world.monsters.len()
+                world.monsters.len().saturating_sub(first)
             ));
         }
-        stage_encounter(world)?;
-        let deaths = fight_monsters(world)?;
+        let deaths = fight_monsters(world, first)?;
         println!(
             "  combat {request:?} @ {} deaths={}",
             self.area,
@@ -323,12 +507,16 @@ impl Driver<'_> {
                     .filter(|m| &m.id == id)
                     .ok_or("wrong actor death")?;
                 *self.t.actions.entry("kill_actor").or_default() += 1;
-                Ok(qlog.on_defeat_boss(&actor.id))
+                Ok(qlog.on_defeats(&self.area, 1, std::iter::once(actor.id.as_str())))
             }
             SpawnRequest::Wave(_) => {
                 *self.t.actions.entry("kill_wave").or_default() += 1;
                 *self.t.actions.entry("wave_deaths").or_default() += deaths.len();
-                Ok(qlog.on_kill_monster(&world.area_id, deaths.len() as u32))
+                Ok(qlog.on_defeats(
+                    &self.area,
+                    deaths.len() as u32,
+                    deaths.iter().map(|&i| archetypes[i].id.as_str()),
+                ))
             }
         }
     }
@@ -383,6 +571,19 @@ impl Driver<'_> {
         if self.area != area || !self.t.problems.is_empty() {
             return None;
         }
+        if matches!(
+            o.kind,
+            ObjectiveKind::Talk
+                | ObjectiveKind::Interact
+                | ObjectiveKind::Trigger
+                | ObjectiveKind::CollectItem
+        ) {
+            let talk = o.kind == ObjectiveKind::Talk;
+            if let Err(e) = self.approach(qlog, if talk { target } else { &gid }, talk) {
+                self.t.problems.push(e);
+                return None;
+            }
+        }
         match o.kind {
             ObjectiveKind::Talk => {
                 if !self
@@ -393,32 +594,51 @@ impl Driver<'_> {
                 {
                     return None;
                 }
-                let lines = conv_lines(story, o.conversation, HeroClass::Barbarian, &self.npcs);
+                let lines = conv_lines(story, o.conversation, self.world.hero.class, &self.npcs);
                 if lines.is_empty() {
                     self.t
                         .problems
                         .push(format!("conversation {} has no lines", o.conversation));
                     return None;
                 }
-                self.t.lines += lines.len();
-                for line in lines.iter().filter(|l| !l.voice_key.is_empty()) {
-                    self.t.voiced += 1;
-                    if let Some(audio) = &self.pack.audio {
-                        if !audio
-                            .read(&line.voice_key)
-                            .is_ok_and(|(_, data)| !data.is_empty())
-                        {
-                            self.t.problems.push(format!(
-                                "conversation {} missing or empty audio `{}`",
-                                o.conversation, line.voice_key
-                            ));
-                            return None;
-                        }
-                        self.t.audio_checked += 1;
+                // Compare the actual playback key and visible subtitle on every
+                // advance, including the voice the client plays when opening.
+                let mut selected = qlog
+                    .start_dialogue(lines, Some(target.clone()))
+                    .map(str::to_owned);
+                while let Some(line) = qlog.current_dialogue_line() {
+                    if line.text.trim().is_empty()
+                        || selected.as_deref().unwrap_or_default() != line.voice_key
+                    {
+                        self.t.problems.push(format!(
+                            "conversation {} subtitle/voice selection mismatch",
+                            o.conversation
+                        ));
+                        return None;
                     }
+                    self.t.lines += 1;
+                    if let Some(key) = selected.as_ref() {
+                        self.t.voiced += 1;
+                        if let Some(audio) = &self.pack.audio {
+                            let decoded = audio.read(key).map_err(|e| e.to_string()).and_then(
+                                |(codec, data)| {
+                                    crate::audio::decode_packed_audio_clip(codec, &data)
+                                },
+                            );
+                            if !decoded.is_ok_and(|clip| {
+                                clip.samples.len() >= 128 && crate::audio::clip_rms(&clip) > 1e-5
+                            }) {
+                                self.t.problems.push(format!(
+                                    "conversation {} cannot play `{key}`",
+                                    o.conversation
+                                ));
+                                return None;
+                            }
+                            self.t.audio_checked += 1;
+                        }
+                    }
+                    selected = qlog.advance_dialogue().1;
                 }
-                qlog.start_dialogue(lines, Some(target.clone()));
-                while qlog.advance_dialogue().0 {}
                 let npc = qlog.pending_talk_npc.take()?;
                 *self.t.actions.entry("talk").or_default() += 1;
                 qlog.on_talk_npc(&npc)
@@ -472,7 +692,9 @@ fn verify_progress(
     area: &str,
     event: Option<&QuestEvent>,
 ) -> Result<usize, String> {
-    w.area_id = area.to_owned();
+    if w.area_id != area {
+        return Err("save area differs from actual campaign map".into());
+    }
     let mut paid = 0;
     if let Some(QuestEvent::QuestCompleted {
         quest_id,
@@ -542,8 +764,10 @@ pub(crate) fn run_story_test(
     act: Option<u8>,
     seed: Option<u64>,
     start_area: &str,
-    mut rewards: Option<&mut CombatWorld>,
-) -> Result<(), String> {
+    world: CombatWorld,
+    check_rewards: bool,
+    prior: Option<&opend3_sim::save::SaveData>,
+) -> Result<opend3_sim::save::SaveData, String> {
     let mut selected = story.clone();
     if let Some(a) = act {
         selected.quests.retain(|q| q.act == a);
@@ -567,7 +791,8 @@ pub(crate) fn run_story_test(
         source,
         pack,
         monster_stats: monster_table(pack),
-        map: None,
+        world,
+        ui: UiState::new(),
         bosses,
         npcs_base: npcs,
         gizmos_base: gizmos,
@@ -579,20 +804,40 @@ pub(crate) fn run_story_test(
         loaded: BTreeMap::new(),
         t: Tally::default(),
     };
+    d.ui.world_nodes = pack.catalog.world_nodes();
     println!(
-        "--test-story event simulation (simulated travel and interactions, isolated level 12 combat on loaded maps, audio={})",
+        "--test-story input driver (hero level {}, world map, walk routes, quest encounters, audio={})",
+        d.world.hero.level,
         if pack.audio.is_some() { "present" } else { "absent" }
     );
     let total = selected.quests.len();
     let mut qlog = QuestLog::new(selected);
     qlog.rewards = Some(pack.catalog.drop_policy()?.quest_rewards);
+    if let Some(save) = prior {
+        qlog.restore_completed(&save.completed_quests);
+        if d.world.hero.inventory != save.inventory
+            || d.world.hero.level != save.level
+            || d.world.hero.kills != save.kills
+            || d.world.hero.xp != save.xp
+            || d.world.hero.class.id() != save.hero_class
+        {
+            return Err("campaign transition changed hero or inventory".into());
+        }
+        println!(
+            "  handoff prior_quests={} level={} kills={} gold={} bag={}",
+            qlog.completed.len(),
+            save.level,
+            save.kills,
+            save.inventory.gold,
+            save.inventory.bag.len()
+        );
+    }
+    let previous = qlog.completed.len();
     let mut payouts = 0;
     let mut checkpoints = 0;
     let arrival = d.travel(&mut qlog, &start);
-    if let Some(w) = &mut rewards {
-        payouts += verify_progress(w, &qlog, &d.area, arrival.as_ref())?;
-        checkpoints += 1;
-    }
+    payouts += verify_progress(&mut d.world, &qlog, &d.area, arrival.as_ref())?;
+    checkpoints += 1;
     let mut steps = usize::from(arrival.is_some());
     let mut guard = 0;
 
@@ -604,10 +849,11 @@ pub(crate) fn run_story_test(
             .map(|q| q.title.clone())
             .unwrap_or_default();
         let ev = d.act(&mut qlog, story);
-        if let Some(w) = &mut rewards {
-            payouts += verify_progress(w, &qlog, &d.area, ev.as_ref())?;
-            checkpoints += 1;
+        if !d.t.problems.is_empty() {
+            break;
         }
+        payouts += verify_progress(&mut d.world, &qlog, &d.area, ev.as_ref())?;
+        checkpoints += 1;
         if ev.is_some() {
             d.spawns.clear();
         }
@@ -653,7 +899,7 @@ pub(crate) fn run_story_test(
     for p in &d.t.problems {
         println!("  ! {p}");
     }
-    let completed = qlog.completed.len();
+    let completed = qlog.completed.len().saturating_sub(previous);
     let summary = format!(
         "quests={completed}/{total} steps={steps} areas={areas_ok}/{} {} lines={} voiced={} audio_checked={} approximate_inputs={} problems={}",
         d.loaded.len(),
@@ -665,14 +911,23 @@ pub(crate) fn run_story_test(
         d.t.problems.len()
     );
     if completed == total && qlog.all_done() && d.t.problems.is_empty() {
-        if rewards.is_some() {
+        if check_rewards && d.t.audio_checked != d.t.voiced {
+            return Err(format!(
+                "--test-quest requires all selected voice clips: {}/{}",
+                d.t.audio_checked, d.t.voiced
+            ));
+        }
+        if check_rewards {
             if payouts != total {
                 return Err(format!("verified {payouts}/{total} quest rewards"));
             }
             println!("PASS --test-quest | rewards={payouts} checkpoint_roundtrips={checkpoints}");
         }
-        println!("PASS --test-story event simulation | {summary}");
-        Ok(())
+        println!(
+            "PASS --test-story input driver | {summary} hero_level={} kills={}",
+            d.world.hero.level, d.world.hero.kills
+        );
+        Ok(crate::world::hero_snapshot(&d.world, &qlog, false))
     } else {
         Err(format!("--test-story incomplete | {summary}"))
     }
@@ -787,14 +1042,13 @@ mod tests {
         }; 2];
         world.monster_loadouts = vec![vec![], vec![]];
         world.add_encounter(&table, &[1], count);
-        stage_encounter(&mut world).unwrap();
         world
     }
 
     #[test]
     fn confirms_each_spawn_of_the_same_kind_once() {
         let mut world = encounter(3, 10.0);
-        assert_eq!(fight_monsters(&mut world).unwrap(), [1, 1, 1]);
+        assert_eq!(fight_monsters(&mut world, 0).unwrap(), [1, 1, 1]);
         assert_eq!(world.hero.kills, 3);
     }
 
@@ -802,7 +1056,7 @@ mod tests {
     fn stale_death_and_damage_cannot_complete_an_encounter() {
         let mut world = encounter(1, 1_000_000.0);
         world.defeated_kinds.push(1);
-        assert!(fight_monsters(&mut world).is_err());
+        assert!(fight_monsters(&mut world, 0).is_err());
         let target = &world.monsters[0];
         assert!(target.is_alive() && target.hp < target.max_hp);
     }

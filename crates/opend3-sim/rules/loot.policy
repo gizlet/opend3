@@ -19,6 +19,21 @@ vendor 9 0 78 22 0 0
 quest 60 40 2 4
 # Ordinary equipment chance (percent), guaranteed elite rolls.
 equipment 55 2
+# Offline tuning only. These are not official server drop rates. Each of these
+# four rows may occur once. Older packs inherit bundled values for missing rows.
+# Gold = (base + per level * hero level) times the applicable multipliers.
+# Base and per level are 0..4294967295. The next four integers are percentages
+# (0..65535, 100 = unchanged): elite, Fortune shrine, random low, random high.
+# Low must be <= high. Equal bounds give a fixed multiplier.
+gold 12 8 280 145 75 125
+# All chances and healing are whole percentages (0..100).
+# Health globe: normal chance, elite chance, healing as a share of max HP.
+# A chance of 0 disables the drop, 100 guarantees it even without bonuses.
+globe 30 100 28
+# Death's Breath: minimum hero level (1..65535), elite chance.
+deaths_breath 61 50
+# Gems: normal and elite chance. Only the highest unlocked tier can drop.
+gems 5 35
 # Extra slot and rarity pairs per source. Use "any" for a weighted slot.
 bonus chest any 2
 bonus boss 0 4

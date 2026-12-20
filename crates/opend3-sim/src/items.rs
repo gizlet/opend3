@@ -293,10 +293,20 @@ pub enum AffixKind {
     DamageDemonPct = 117,
     DamageBeastPct = 118,
     DamageHumanPct = 119,
+    BleedChancePct = 120,
+    BleedMin = 121,
+    BleedDelta = 122,
+    WeaponBleedChancePct = 123,
+    WeaponBleedDamagePct = 124,
+    WeaponBleedSeconds = 125,
+    DamageToLifePct = 126,
+    RootResistPct = 127,
+    FreezeResistPct = 128,
+    StunRootFreezeResistPct = 129,
 }
 
 impl AffixKind {
-    pub const ALL: [Self; 120] = [
+    pub const ALL: [Self; 130] = [
         Self::Strength,
         Self::Dexterity,
         Self::Intelligence,
@@ -417,6 +427,16 @@ impl AffixKind {
         Self::DamageDemonPct,
         Self::DamageBeastPct,
         Self::DamageHumanPct,
+        Self::BleedChancePct,
+        Self::BleedMin,
+        Self::BleedDelta,
+        Self::WeaponBleedChancePct,
+        Self::WeaponBleedDamagePct,
+        Self::WeaponBleedSeconds,
+        Self::DamageToLifePct,
+        Self::RootResistPct,
+        Self::FreezeResistPct,
+        Self::StunRootFreezeResistPct,
     ];
 
     pub const fn from_u8(v: u8) -> Option<Self> {
@@ -549,6 +569,16 @@ impl AffixKind {
             Self::DamageHumanPct => format!("对人类伤害 {value:+.1}%"),
             Self::PowerCritPct => format!("暴击几率 {value:+.1}%"),
             Self::KnockbackOnHitPct => format!("{value:+.1}% 击退几率"),
+            Self::BleedChancePct => format!("{value:.1}% 几率造成 5 秒流血"),
+            Self::BleedMin => format!("流血最低伤害 {value:.0}"),
+            Self::BleedDelta => format!("流血伤害浮动 0–{value:.0}"),
+            Self::WeaponBleedChancePct => format!("{value:.1}% 几率造成武器流血"),
+            Self::WeaponBleedDamagePct => format!("流血造成 {value:.1}% 武器伤害"),
+            Self::WeaponBleedSeconds => format!("流血持续 {value:.1} 秒"),
+            Self::DamageToLifePct => format!("所受伤害的 {value:.1}% 转为生命值"),
+            Self::RootResistPct => format!("{value:+.1}% 定身抵抗几率"),
+            Self::FreezeResistPct => format!("{value:+.1}% 冰冻抵抗几率"),
+            Self::StunRootFreezeResistPct => format!("{value:+.1}% 昏迷、定身和冰冻抵抗几率"),
         }
     }
 
@@ -621,7 +651,40 @@ impl AffixKind {
                 | Self::PowerDamagePct
                 | Self::PowerCritPct
                 | Self::KnockbackOnHitPct
+                | Self::BleedChancePct
+                | Self::WeaponBleedChancePct
+                | Self::WeaponBleedDamagePct
+                | Self::DamageToLifePct
+                | Self::RootResistPct
+                | Self::FreezeResistPct
+                | Self::StunRootFreezeResistPct
         )
+    }
+
+    const FLAT_BLEED: [Self; 3] = [Self::BleedChancePct, Self::BleedMin, Self::BleedDelta];
+    const WEAPON_BLEED: [Self; 3] = [
+        Self::WeaponBleedChancePct,
+        Self::WeaponBleedDamagePct,
+        Self::WeaponBleedSeconds,
+    ];
+
+    fn is_bleed(self) -> bool {
+        Self::FLAT_BLEED.contains(&self) || Self::WEAPON_BLEED.contains(&self)
+    }
+
+    fn valid_values(self, min: f32, max: f32) -> bool {
+        valid_range(min, max)
+            && match self {
+                Self::BleedChancePct
+                | Self::WeaponBleedChancePct
+                | Self::DamageToLifePct
+                | Self::RootResistPct
+                | Self::FreezeResistPct
+                | Self::StunRootFreezeResistPct => min > 0. && max <= 100.,
+                Self::BleedMin | Self::WeaponBleedDamagePct | Self::WeaponBleedSeconds => min > 0.,
+                Self::BleedDelta => min >= 0.,
+                _ => true,
+            }
     }
 }
 
@@ -670,6 +733,10 @@ impl AffixModifier {
             (352, -1) => K::LifeOnHit,
             (353, -1) => K::LifeOnKill,
             (391, -1) => K::Sockets,
+            // Only Jailer and Frozen currently apply control to the hero.
+            (702, -1) => K::RootResistPct,
+            (704, -1) => K::FreezeResistPct,
+            (706, -1) => K::StunRootFreezeResistPct,
             (707, -1) => K::CcReductionPct,
             (740, -1) => K::ResourceCostReductionPct,
             (1076, -1) => K::PickupRadius,
@@ -683,12 +750,19 @@ impl AffixModifier {
             (1124 | 1147, -1) => K::KnockbackOnHitPct,
             (1128, -1) => K::MissileReductionPct,
             (1129, -1) => K::MeleeReductionPct,
+            (1130, -1) => K::DamageToLifePct,
             (1131, -1) => K::EliteReductionPct,
             (1133, 0) => K::DamageUndeadPct,
             (1133, 1) => K::DamageDemonPct,
             (1133, 2) => K::DamageBeastPct,
             (1133, 3) => K::DamageHumanPct,
             (1134, -1) => K::EliteDamagePct,
+            (1148, -1) => K::BleedChancePct,
+            (1149, -1) => K::BleedMin,
+            (1150, -1) => K::BleedDelta,
+            (1151, -1) => K::WeaponBleedChancePct,
+            (1152, -1) => K::WeaponBleedDamagePct,
+            (1153, -1) => K::WeaponBleedSeconds,
             (1196, 1..) => K::PowerDamagePct,
             (1198, 1..) => K::PowerResourceReduction,
             (1200, 1..) => K::PowerCooldownReduction,
@@ -756,7 +830,26 @@ impl AffixModifier {
 
     pub fn is_valid(&self) -> bool {
         Self::kind_for(self.attribute, self.param) == Some(self.kind)
-            && valid_range(self.min, self.max)
+            && self.kind.valid_values(self.min, self.max)
+    }
+
+    /// Rolled items retain ordered tags but no row boundaries. Only admit a
+    /// complete, unambiguous bleed row before flattening it into a save.
+    pub fn is_valid_row(row: &[Self]) -> bool {
+        if row.is_empty() || !row.iter().all(Self::is_valid) {
+            return false;
+        }
+        if !row.iter().any(|m| m.kind.is_bleed()) {
+            return true;
+        }
+        let [chance, amount, third] = row else {
+            return false;
+        };
+        match [chance.kind, amount.kind, third.kind] {
+            AffixKind::FLAT_BLEED => (amount.max + third.max).is_finite(),
+            AffixKind::WEAPON_BLEED => true,
+            _ => false,
+        }
     }
 }
 
@@ -1014,19 +1107,68 @@ pub struct SkillBonuses {
     pub crit_pct: f32,
 }
 
+/// One equipped row, in display units, evaluated against the weapon at hit time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BleedSource {
+    pub chance_pct: f32,
+    pub min: f32,
+    pub delta: f32,
+    pub seconds: f32,
+}
+
 impl Inventory {
+    fn active_items(&self, level: u32) -> impl Iterator<Item = &ItemInstance> {
+        self.equipped
+            .iter()
+            .zip(EquipSlot::ALL)
+            .filter_map(move |(item, slot)| {
+                item.as_ref()
+                    .filter(|it| it.slot.matches(slot) && u32::from(it.req_level) <= level)
+            })
+    }
+
+    pub(crate) fn bleed_sources(
+        &self,
+        level: u32,
+        weapon_damage: f32,
+    ) -> impl Iterator<Item = BleedSource> + '_ {
+        // Never pool chances or complete a partial triplet with another item's stats.
+        self.active_items(level).flat_map(move |it| {
+            it.affixes.windows(3).filter_map(move |row| {
+                let [chance, amount, third] = row else {
+                    return None;
+                };
+                let (min, delta, seconds) = match [chance.kind, amount.kind, third.kind] {
+                    AffixKind::FLAT_BLEED => (amount.value, third.value, 5.),
+                    AffixKind::WEAPON_BLEED => {
+                        (weapon_damage * (amount.value * 0.01), 0., third.value)
+                    }
+                    _ => return None,
+                };
+                if min <= 0.
+                    || !(min + delta).is_finite()
+                    || row
+                        .iter()
+                        .any(|a| a.power_sno != -1 || !a.kind.valid_values(a.value, a.value))
+                {
+                    return None;
+                }
+                Some(BleedSource {
+                    chance_pct: chance.value,
+                    min,
+                    delta,
+                    seconds,
+                })
+            })
+        })
+    }
+
     pub fn skill_bonuses(&self, hero_level: u32, power: i32) -> SkillBonuses {
         let mut b = SkillBonuses::default();
         if power <= 0 {
             return b;
         }
-        for (idx, item) in self.equipped.iter().enumerate().take(EQUIP_SLOT_COUNT) {
-            let Some(it) = item else {
-                continue;
-            };
-            if !it.slot.matches(EquipSlot::ALL[idx]) || u32::from(it.req_level) > hero_level {
-                continue;
-            }
+        for it in self.active_items(hero_level) {
             for a in it
                 .affixes
                 .iter()
@@ -1537,6 +1679,9 @@ pub struct DerivedStats {
     pub health_globe_bonus: f32,
     pub globe_chance: f32,
     pub cc_reduction: f32,
+    pub root_resist: f32,
+    pub freeze_resist: f32,
+    pub damage_to_life: f32,
     pub area_damage: f32,
     pub stun_on_hit: f32,
     pub freeze_on_hit: f32,
@@ -1645,13 +1790,7 @@ impl DerivedStats {
         let mut life_pct = 0.0f32;
         let mut ms_pct = 0.0f32;
 
-        for (index, equipped) in inv.equipped.iter().enumerate().take(EQUIP_SLOT_COUNT) {
-            let Some(item) = equipped else {
-                continue;
-            };
-            if !item.slot.matches(EquipSlot::ALL[index]) || u32::from(item.req_level) > level {
-                continue;
-            }
+        for item in inv.active_items(level) {
             let mut armor_pct = 0.0f32;
             let mut armor = item.armor;
             let mut weapon_pct = 0.0f32;
@@ -1719,6 +1858,20 @@ impl DerivedStats {
                     AffixKind::HealthGlobeBonus => s.health_globe_bonus += af.value,
                     AffixKind::GlobeChancePct => s.globe_chance += af.value,
                     AffixKind::CcReductionPct => s.cc_reduction += af.value,
+                    AffixKind::DamageToLifePct => s.damage_to_life += af.value,
+                    AffixKind::RootResistPct => s.root_resist += af.value,
+                    AffixKind::FreezeResistPct => s.freeze_resist += af.value,
+                    AffixKind::StunRootFreezeResistPct => {
+                        s.root_resist += af.value;
+                        s.freeze_resist += af.value;
+                    }
+                    // Inventory::bleed_sources reads each triplet together at impact.
+                    AffixKind::BleedChancePct
+                    | AffixKind::BleedMin
+                    | AffixKind::BleedDelta
+                    | AffixKind::WeaponBleedChancePct
+                    | AffixKind::WeaponBleedDamagePct
+                    | AffixKind::WeaponBleedSeconds => {}
                     AffixKind::AreaDamagePct => s.area_damage += af.value,
                     AffixKind::StunOnHitPct => s.stun_on_hit += af.value,
                     AffixKind::FreezeOnHitPct => s.freeze_on_hit += af.value,
@@ -1948,7 +2101,68 @@ pub enum BonusSource {
     Goblin,
 }
 
-/// Relative weights indexed by the stable slot and rarity codes used in packs.
+/// Offline gold tuning. Multipliers and the random range are whole percentages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GoldDrop {
+    base: u32,
+    per_level: u32,
+    elite_pct: u16,
+    fortune_pct: u16,
+    low_pct: u16,
+    high_pct: u16,
+}
+
+impl GoldDrop {
+    pub(crate) fn amount(
+        self,
+        level: u32,
+        elite: bool,
+        fortune: bool,
+        find: f32,
+        roll: f32,
+    ) -> u32 {
+        let factor = |pct| f32::from(pct) / 100.;
+        let random = factor(self.low_pct) + roll * factor(self.high_pct - self.low_pct);
+        // Preserve the original f32 rounding and multiply before converting to
+        // the inventory unit. The float-to-u32 cast saturates large payouts.
+        ((self.base as f32 + level as f32 * self.per_level as f32)
+            * if elite { factor(self.elite_pct) } else { 1. }
+            * (1. + find.max(0.) * 0.01)
+            * if fortune {
+                factor(self.fortune_pct)
+            } else {
+                1.
+            }
+            * random)
+            .round() as u32
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DropChance {
+    normal: u8,
+    elite: u8,
+}
+
+impl DropChance {
+    pub(crate) fn rate(self, elite: bool) -> f32 {
+        f32::from(if elite { self.elite } else { self.normal }) / 100.
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GlobeDrop {
+    pub chance: DropChance,
+    pub heal_pct: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BreathDrop {
+    pub min_level: u16,
+    pub chance_pct: u8,
+}
+
+/// Offline rewards with weights indexed by the stable slot and rarity codes used in packs.
 #[derive(Clone, Debug)]
 pub struct DropPolicy {
     slots: [u32; EQUIP_SLOT_COUNT],
@@ -1958,6 +2172,10 @@ pub struct DropPolicy {
     pub quest_rewards: QuestRewards,
     pub normal_chance: u8,
     pub elite_count: u8,
+    pub(crate) gold: GoldDrop,
+    pub(crate) globe: GlobeDrop,
+    pub(crate) deaths_breath: BreathDrop,
+    pub(crate) gems: DropChance,
     pub bonuses: Vec<(BonusSource, Option<EquipSlot>, ItemRarity)>,
 }
 
@@ -1997,6 +2215,10 @@ impl DropPolicy {
         let mut vendor = Vec::new();
         let mut quest = None;
         let mut rates = None;
+        let mut gold = None;
+        let mut globe = None;
+        let mut deaths_breath = None;
+        let mut gems = None;
         let mut bonuses = Vec::new();
         let rarity = |s: &str| {
             s.parse::<u8>()
@@ -2012,6 +2234,12 @@ impl DropPolicy {
                 .split_whitespace()
                 .collect();
             let invalid = || format!("invalid loot policy on line {}", i + 1);
+            let percent = |s: &str| {
+                s.parse::<u8>()
+                    .ok()
+                    .filter(|&v| v <= 100)
+                    .ok_or_else(invalid)
+            };
             match fields.as_slice() {
                 [] => (),
                 ["slots", w @ ..] if slots.is_none() => {
@@ -2032,17 +2260,52 @@ impl DropPolicy {
                     });
                 }
                 ["equipment", pct, n] if rates.is_none() => {
-                    let chance = pct
-                        .parse::<u8>()
-                        .ok()
-                        .filter(|&v| v <= 100)
-                        .ok_or_else(invalid)?;
+                    let chance = percent(pct)?;
                     let count = n
                         .parse::<u8>()
                         .ok()
                         .filter(|&v| v <= 64)
                         .ok_or_else(invalid)?;
                     rates = Some((chance, count));
+                }
+                ["gold", base, step, elite, fortune, low, high] if gold.is_none() => {
+                    let row = GoldDrop {
+                        base: base.parse().map_err(|_| invalid())?,
+                        per_level: step.parse().map_err(|_| invalid())?,
+                        elite_pct: elite.parse().map_err(|_| invalid())?,
+                        fortune_pct: fortune.parse().map_err(|_| invalid())?,
+                        low_pct: low.parse().map_err(|_| invalid())?,
+                        high_pct: high.parse().map_err(|_| invalid())?,
+                    };
+                    if row.low_pct > row.high_pct {
+                        return Err(invalid());
+                    }
+                    gold = Some(row);
+                }
+                ["globe", normal, elite, heal] if globe.is_none() => {
+                    globe = Some(GlobeDrop {
+                        chance: DropChance {
+                            normal: percent(normal)?,
+                            elite: percent(elite)?,
+                        },
+                        heal_pct: percent(heal)?,
+                    });
+                }
+                ["deaths_breath", level, chance] if deaths_breath.is_none() => {
+                    deaths_breath = Some(BreathDrop {
+                        min_level: level
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|&n| n > 0)
+                            .ok_or_else(invalid)?,
+                        chance_pct: percent(chance)?,
+                    });
+                }
+                ["gems", normal, elite] if gems.is_none() => {
+                    gems = Some(DropChance {
+                        normal: percent(normal)?,
+                        elite: percent(elite)?,
+                    });
                 }
                 ["bonus", source, slot, tier] if bonuses.len() < 64 => {
                     let source = match *source {
@@ -2085,6 +2348,18 @@ impl DropPolicy {
                 .ok_or("missing quest rewards")?,
             normal_chance,
             elite_count,
+            gold: gold
+                .or_else(|| defaults.map(|d| d.gold))
+                .ok_or("missing gold")?,
+            globe: globe
+                .or_else(|| defaults.map(|d| d.globe))
+                .ok_or("missing globe")?,
+            deaths_breath: deaths_breath
+                .or_else(|| defaults.map(|d| d.deaths_breath))
+                .ok_or("missing deaths_breath")?,
+            gems: gems
+                .or_else(|| defaults.map(|d| d.gems))
+                .ok_or("missing gems")?,
             bonuses,
             slots: slots.ok_or("missing slots")?,
             normal: normal.ok_or("missing normal")?,
@@ -2224,12 +2499,13 @@ fn valid_range(min: f32, max: f32) -> bool {
 impl AffixDef {
     fn valid_range(&self) -> bool {
         !self.id.is_empty()
-            && valid_range(self.min, self.max)
-            && self
-                .modifiers
-                .first()
-                .is_none_or(|m| (m.kind, m.min, m.max) == (self.kind, self.min, self.max))
-            && self.modifiers.iter().all(AffixModifier::is_valid)
+            && match self.modifiers.first() {
+                None => !self.kind.is_bleed() && self.kind.valid_values(self.min, self.max),
+                Some(m) => {
+                    (m.kind, m.min, m.max) == (self.kind, self.min, self.max)
+                        && AffixModifier::is_valid_row(&self.modifiers)
+                }
+            }
     }
 
     fn same_group(&self, other: &Self) -> bool {
@@ -2606,6 +2882,150 @@ mod tests {
             item_types: vec![7],
             legendary_only: false,
         }
+    }
+
+    fn bleed_row(first: i32, values: [f32; 3]) -> AffixDef {
+        let modifiers: Vec<_> = (first..)
+            .zip(values)
+            .map(|(attribute, value)| AffixModifier {
+                attribute,
+                param: -1,
+                kind: AffixModifier::kind_for(attribute, -1).unwrap(),
+                min: value,
+                max: value,
+            })
+            .collect();
+        AffixDef {
+            kind: modifiers[0].kind,
+            min: values[0],
+            max: values[0],
+            modifiers,
+            ..affix()
+        }
+    }
+
+    #[test]
+    fn bleed_rows_reject_incomplete_mixed_and_invalid_rolls_atomically() {
+        let flat = bleed_row(1148, [15., 12., 3.]);
+        let weapon = bleed_row(1151, [25., 350., 5.]);
+        let reject = |row: AffixDef| {
+            assert!(!row.eligible(ItemRarity::Magic, 8, &[7]));
+            let mut out = Vec::new();
+            let mut rng = 42;
+            roll_data_affixes(&mut rng, ItemRarity::Magic, 8, &[7], &[row], 1, &mut out);
+            assert!(out.is_empty());
+            assert_eq!(rng, 42);
+        };
+        for n in 0..3 {
+            let mut short = flat.clone();
+            short.modifiers.truncate(n);
+            reject(short);
+            let mut mixed = weapon.clone();
+            mixed.modifiers[n] = flat.modifiers[n];
+            assert!(!AffixModifier::is_valid_row(&mixed.modifiers));
+            reject(mixed);
+        }
+        let mut reversed = flat.clone();
+        reversed.modifiers.swap(1, 2);
+        reject(reversed);
+        let mut extra = flat.clone();
+        extra.modifiers.push(flat.modifiers[1]);
+        reject(extra);
+        reject(bleed_row(1148, [101., 5., 1.]));
+        reject(bleed_row(1148, [10., 5., -1.]));
+        reject(bleed_row(1151, [10., f32::INFINITY, 5.]));
+        reject(bleed_row(1151, [10., 300., 0.]));
+        let mut inv = Inventory::new();
+        inv.add_gems("a", 2);
+        let before = inv.clone();
+        let mut fixed = recipe();
+        fixed.fixed_affixes.push(flat.id.clone());
+        let mut bad = flat;
+        bad.modifiers.pop();
+        let mut rng = 9;
+        assert!(inv
+            .craft(&fixed, 8, &[template()], &[bad], &mut rng)
+            .is_err());
+        assert_eq!((inv, rng), (before, 9));
+    }
+
+    #[test]
+    fn bleed_and_defense_tags_preserve_units_targets_and_sources_in_saves() {
+        use crate::save::SaveData;
+        assert_eq!(AffixKind::from_u8(119), Some(AffixKind::DamageHumanPct));
+        for (attribute, param) in [(700, -1), (243, 1), (1293, 42)] {
+            assert_eq!(AffixModifier::kind_for(attribute, param), None);
+        }
+        let mut save = SaveData::from_json("{}").unwrap();
+        let mut gear = try_roll_item_for_slot(
+            &mut 1,
+            1,
+            8,
+            EquipSlot::Boots,
+            ItemRarity::Common,
+            &[template()],
+            &[],
+        )
+        .unwrap();
+        for row in [
+            bleed_row(1148, [15., 12., 3.]),
+            bleed_row(1151, [25., 350., 5.]),
+        ] {
+            roll_data_affixes(
+                &mut 1,
+                ItemRarity::Magic,
+                8,
+                &[7],
+                &[row],
+                1,
+                &mut gear.affixes,
+            );
+        }
+        for (attribute, value) in [(1130, 6.), (702, 7.), (704, 8.), (706, 10.)] {
+            gear.affixes.push(ItemAffix {
+                kind: AffixModifier::kind_for(attribute, -1).unwrap(),
+                power_sno: -1,
+                value,
+            });
+        }
+        for (i, attribute) in [1148, 1149, 1150, 1151, 1152, 1153, 1130, 702, 704, 706]
+            .into_iter()
+            .enumerate()
+        {
+            let kind = gear.affixes[i].kind;
+            assert_eq!(kind as usize, 120 + i);
+            assert_eq!(kind.is_percent(), !matches!(attribute, 1149 | 1150 | 1153));
+            assert_eq!(AffixModifier::kind_for(attribute, 0), None);
+        }
+        save.inventory.equipped[EquipSlot::Boots as usize] = Some(gear);
+        let loaded = SaveData::from_json(&save.to_json()).unwrap();
+        assert_eq!(loaded, save);
+        let inv = &loaded.inventory;
+        assert_eq!(inv.bleed_sources(4, 20.).count(), 0);
+        let sources: Vec<_> = inv.bleed_sources(8, 20.).collect();
+        assert_eq!(
+            sources,
+            [
+                BleedSource {
+                    chance_pct: 15.,
+                    min: 12.,
+                    delta: 3.,
+                    seconds: 5.
+                },
+                BleedSource {
+                    chance_pct: 25.,
+                    min: 70.,
+                    delta: 0.,
+                    seconds: 5.
+                },
+            ]
+        );
+        let s = DerivedStats::compute(8, inv, -1);
+        assert_eq!(
+            (s.damage_to_life, s.root_resist, s.freeze_resist),
+            (6., 17., 18.)
+        );
+        assert_eq!((s.cc_reduction, s.life_steal), (0., 0.));
     }
 
     #[test]
@@ -3135,6 +3555,62 @@ mod tests {
             improved |= better > base;
         }
         assert!(improved);
+    }
+
+    const OLD_WEIGHTS: &str = "slots 1 0 0 0 0 0 0 0 0 0 0 0 0\nnormal 1 0 0 0 0\nelite 1 0 0 0 0";
+
+    #[test]
+    fn older_policies_inherit_each_missing_burst_row() {
+        let old = DropPolicy::parse(OLD_WEIGHTS).unwrap();
+        assert_eq!(old.gold.amount(1, false, false, 0., 0.), 15);
+        assert_eq!(old.gold.amount(11, true, true, 0., 0.5), 406);
+        assert_eq!(old.globe.chance.rate(false), 0.30);
+        assert_eq!(old.globe.chance.rate(true), 1.);
+        assert_eq!(old.globe.heal_pct, 28);
+        assert_eq!(old.deaths_breath.min_level, 61);
+        assert_eq!(old.deaths_breath.chance_pct, 50);
+        assert_eq!(old.gems.rate(false), 0.05);
+        assert_eq!(old.gems.rate(true), 0.35);
+        assert!(old.bonuses.is_empty());
+
+        let partial =
+            DropPolicy::parse(&format!("{OLD_WEIGHTS}\ngold 20 0 100 100 50 200")).unwrap();
+        assert_eq!(partial.gold.amount(2, true, false, 0., 0.5), 25);
+        assert_eq!(partial.globe, old.globe);
+        assert_eq!(partial.deaths_breath, old.deaths_breath);
+        assert_eq!(partial.gems, old.gems);
+    }
+
+    #[test]
+    fn burst_policy_rejects_invalid_or_repeated_rows() {
+        for bad in [
+            "gold 4294967296 0 100 100 50 100",
+            "gold 1 -1 100 100 50 100",
+            "gold 1 2 65536 100 50 100",
+            "gold 1 2 100 100 101 100",
+            "gold 1 2 100 100 50",
+            "globe 101 100 25",
+            "globe 0 101 25",
+            "globe 0 100 101",
+            "deaths_breath 0 100",
+            "deaths_breath 65536 100",
+            "deaths_breath 1 101",
+            "gems 101 0",
+            "gems 0 101",
+            "gems 2.5 50",
+        ] {
+            let err = DropPolicy::parse(&format!("{OLD_WEIGHTS}\n{bad}")).unwrap_err();
+            assert!(err.contains("line 4"), "{bad}: {err}");
+        }
+        for row in [
+            "gold 1 2 3 4 5 6",
+            "globe 0 100 50",
+            "deaths_breath 1 0",
+            "gems 0 100",
+        ] {
+            let err = DropPolicy::parse(&format!("{OLD_WEIGHTS}\n{row}\n{row}")).unwrap_err();
+            assert!(err.contains("line 5"), "{row}: {err}");
+        }
     }
 
     #[test]

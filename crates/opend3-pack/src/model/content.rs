@@ -57,12 +57,17 @@ pub struct AreaContent {
     pub area_id: String,
     /// Monster ids, most frequently placed first.
     pub monsters: Vec<String>,
+    /// The summed marker/encounter weights, in the same order as monsters.
+    pub weights: Vec<f32>,
     pub bosses: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct WorldContent {
     pub monsters: Vec<MonsterData>,
+    /// Placed variants available by explicit actor ID only. Never sample these
+    /// as random waves or infer an event's activation from its name.
+    pub conditional: std::collections::BTreeSet<i32>,
     pub bosses: Vec<BossData>,
     pub areas: Vec<AreaContent>,
 }
@@ -120,6 +125,19 @@ pub fn placement_weights(
 fn has_word(name: &str, words: &[&str]) -> bool {
     let low = name.to_ascii_lowercase();
     words.iter().any(|w| low.contains(w))
+}
+
+/// Recognize damageable scenery only for explicit kill objectives. A missing
+/// locomotion clip alone is insufficient to reclassify a combatant.
+fn destructible_target(m: &MonsterInfo) -> bool {
+    use crate::anim::{ANIM_ATTACK1, ANIM_ATTACK2, ANIM_DEATH, ANIM_IDLE, ANIM_RUN};
+    m.playable()
+        && m.powers().is_empty()
+        && m.anims[ANIM_DEATH] > 0
+        && m.anims[ANIM_IDLE] != m.anims[ANIM_DEATH]
+        && [ANIM_ATTACK1, ANIM_ATTACK2, ANIM_RUN]
+            .iter()
+            .all(|&i| m.anims[i] <= 0)
 }
 
 /// Classify a monster's powers and derive its behaviour.
@@ -299,12 +317,13 @@ pub fn build_content(
     let mut weights: Vec<(String, BTreeMap<i32, f32>)> = Vec::new();
     let mut all_actors = std::collections::BTreeSet::new();
     for node in &graph.nodes {
-        if node.plan.is_safe {
-            weights.push((node.plan.id.clone(), BTreeMap::new()));
-            continue;
-        }
-        let w = placement_weights(arc, model, &node_scenes(model, node), &mut actor_cache);
+        let mut w = placement_weights(arc, model, &node_scenes(model, node), &mut actor_cache);
+        w.retain(|_, weight| weight.is_finite() && *weight > 0.);
         all_actors.extend(w.keys().copied());
+        // A safe map may contain a scripted ambush, never an ambient wave.
+        if node.plan.is_safe {
+            w.clear();
+        }
         weights.push((node.plan.id.clone(), w));
     }
     // A named kill target is not part of the random encounter budget. Otherwise
@@ -379,7 +398,11 @@ pub fn build_content(
             .get(&id)
             .filter(|m| !boss_actors.contains(&id) && m.playable())
         {
-            kept.insert(id, monster_data(arc, model, info.clone()));
+            let mut target = monster_data(arc, model, info.clone());
+            if destructible_target(info) {
+                target.behavior = opend3_sim::combat::MonsterBehavior::Destructible as u8;
+            }
+            kept.insert(id, target);
         }
     }
     for (area_id, w) in weights {
@@ -394,6 +417,7 @@ pub fn build_content(
             .collect();
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         ranked.truncate(per_area);
+        let weights = ranked.iter().map(|(_, w)| *w).collect();
         let mut ids = Vec::new();
         for (a, _) in ranked {
             let data = kept
@@ -410,10 +434,30 @@ pub fn build_content(
         content.areas.push(AreaContent {
             area_id,
             monsters: ids,
+            weights,
             bosses,
         });
     }
-    content.monsters = kept.into_values().collect();
+    // Explicit encounter requests (including marker groups) must work even
+    // when their actors should never appear in an area's normal random pool.
+    // Keep the ambient/quest indices stable and append the reserved records.
+    for id in &all_actors {
+        if !boss_actors.contains(id)
+            && !kept.contains_key(id)
+            && infos.get(id).is_some_and(|m| is_enemy(arc, m))
+        {
+            content.conditional.insert(*id);
+        }
+    }
+    content.monsters = kept
+        .into_values()
+        .chain(
+            content
+                .conditional
+                .iter()
+                .map(|id| monster_data(arc, model, infos[id].clone())),
+        )
+        .collect();
     content
 }
 
@@ -440,7 +484,15 @@ mod tests {
         actor.anims[ANIM_IDLE] = 5;
         assert!(actor.playable());
         assert!(!combat_ready(&actor));
+        assert!(!destructible_target(&actor));
+        actor.anims[ANIM_DEATH] = 8;
+        assert!(destructible_target(&actor));
+        assert!(!combat_ready(&actor));
+        actor.linked_powers.push(42);
+        assert!(!destructible_target(&actor));
+        actor.linked_powers.clear();
         actor.anims[ANIM_RUN] = 6;
+        assert!(!destructible_target(&actor));
         actor.anims[ANIM_ATTACK1] = 7;
         actor.anims[ANIM_DEATH] = 8;
         assert!(combat_ready(&actor));
