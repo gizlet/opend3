@@ -192,7 +192,9 @@ fn within_range(q: &QuestPlan, step: i32, [first_q, first, last_q, last]: [i32; 
         let Some(path) = paths.next() else {
             return false;
         };
-        if paths.next().is_some() {
+        // Different actions may lead to the same step. Only different
+        // destinations make the route through this interval ambiguous.
+        if paths.any(|other| other.next_step != path.next_step) {
             return false;
         }
         at = path.next_step;
@@ -469,6 +471,9 @@ mod tests {
         other.next_step = -2;
         q.steps[0].sets.push(other);
         assert_eq!(following_actor(&q, 1), Some(81));
+        q.steps[0].sets[1].next_step = 2;
+        assert!(within_range(&q, 2, [5, -1, 5, 2]));
+        assert_eq!(following_actor(&q, 1), None);
         q.steps[0].sets[1].next_step = 3;
         assert!(!within_range(&q, 2, [5, -1, 5, 2]));
         assert_eq!(following_actor(&q, 1), None);
