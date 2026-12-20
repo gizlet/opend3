@@ -836,6 +836,10 @@ impl QuestLog {
         })
     }
 
+    pub fn wants_trigger(&self, name: &str) -> bool {
+        self.wants(ObjectiveKind::Trigger, name)
+    }
+
     pub fn on_trigger(&mut self, name: &str) -> Option<QuestEvent> {
         let area = self.current_area.clone();
         self.bump(1, |o| {

@@ -80,8 +80,15 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 /// No jumps or position edits. Each segment goes through the same movement and
 /// collision logic as gameplay. A blocked segment is a failure, not a teleport.
-fn walk_to(world: &mut CombatWorld, dest: [f32; 3]) -> Result<usize, String> {
+fn walk_to(
+    world: &mut CombatWorld,
+    dest: [f32; 3],
+    stop: impl Fn(&CombatWorld) -> bool,
+) -> Result<usize, String> {
     let mut ticks = 0;
+    if stop(world) {
+        return Ok(0);
+    }
     let path = world.nav.walk_route(world.hero.pos, dest)?;
     for waypoint in path {
         for _ in 0..120 {
@@ -102,6 +109,9 @@ fn walk_to(world: &mut CombatWorld, dest: [f32; 3]) -> Result<usize, String> {
                 ..Default::default()
             });
             ticks += 1;
+            if stop(world) {
+                return Ok(ticks);
+            }
         }
         if distance(world.hero.pos, waypoint) >= 0.05
             || !world.nav.is_walkable(world.hero.pos[0], world.hero.pos[1])
@@ -118,7 +128,7 @@ fn walk_to(world: &mut CombatWorld, dest: [f32; 3]) -> Result<usize, String> {
 /// Only count the requested original enemies. Each must die and emit its own
 /// event on the same tick. The runtime chooses positions, damage and healing.
 fn fight_monsters(world: &mut CombatWorld, first: usize) -> Result<Vec<usize>, String> {
-    let mut remaining: BTreeSet<_> = world.monsters[first..]
+    let remaining: BTreeSet<_> = world.monsters[first..]
         .iter()
         .filter(|m| m.is_alive())
         .map(|m| m.id)
@@ -126,6 +136,13 @@ fn fight_monsters(world: &mut CombatWorld, first: usize) -> Result<Vec<usize>, S
     if remaining.is_empty() || remaining.len() != world.monsters.len() - first {
         return Err("expected distinct live encounter targets".into());
     }
+    fight_targets(world, remaining)
+}
+
+fn fight_targets(
+    world: &mut CombatWorld,
+    mut remaining: BTreeSet<u32>,
+) -> Result<Vec<usize>, String> {
     let mut deaths = Vec::with_capacity(remaining.len());
     let mut path = Vec::new();
     let mut chasing = None;
@@ -220,11 +237,15 @@ pub(crate) fn test_roster(
     let mut graphics = 0;
     let mut with_skills = 0;
     let mut destructibles = 0;
+    let mut stationary = 0;
     for (idx, actor) in roster.iter().enumerate() {
         let fixed = stats[idx].behavior == opend3_sim::combat::MonsterBehavior::Destructible;
         let required: &[usize] = if fixed {
             destructibles += 1;
             &[ANIM_IDLE, ANIM_DEATH]
+        } else if stats[idx].behavior == opend3_sim::combat::MonsterBehavior::StationaryMelee {
+            stationary += 1;
+            &[ANIM_IDLE, ANIM_ATTACK1, ANIM_DEATH]
         } else {
             &[ANIM_IDLE, ANIM_RUN, ANIM_ATTACK1, ANIM_DEATH]
         };
@@ -255,12 +276,111 @@ pub(crate) fn test_roster(
         with_skills += usize::from(!loadouts[idx].is_empty());
     }
     let total = roster.len();
-    let report = format!("--test-roster | actors={total} matching_deaths={victories} visual_cycles={graphics} with_skills={with_skills} destructibles={destructibles}");
+    let report = format!("--test-roster | actors={total} matching_deaths={victories} visual_cycles={graphics} with_skills={with_skills} destructibles={destructibles} stationary={stationary}");
     if victories != total || graphics != total {
         return Err(report);
     }
     println!("PASS {report}");
     Ok(())
+}
+
+/// Keep post-encounter minions out of the original objective's death count.
+/// Only attack living threats that actually prevent a normal interaction.
+fn approach_target(world: &mut CombatWorld, dest: [f32; 3]) -> Result<(usize, usize), String> {
+    let mut ticks = 0;
+    for cleared in 0..=32 {
+        ticks += walk_to(world, dest, |w| !crate::world::can_interact(w))?;
+        if !world.hero.is_alive() {
+            return Err("hero died before interaction".into());
+        }
+        if crate::world::can_interact(world) {
+            return Ok((ticks, cleared));
+        }
+        let Some(i) = world.nearest_alive_monster(world.hero.pos, HERO_CLEAVE_RANGE + 2.) else {
+            return Err("blocked without an attackable target".into());
+        };
+        if cleared == 32 {
+            break;
+        }
+        let id = world.monsters[i].id;
+        if world.monsters[i].is_boss {
+            return Err("active boss blocks interaction".into());
+        }
+        let defeated = fight_targets(world, BTreeSet::from([id]))?;
+        if defeated.len() != 1 {
+            return Err("missing blocking monster death".into());
+        }
+    }
+    Err("interaction route still blocked after clearing enemies".into())
+}
+
+/// Equip only actual, level-eligible upgrades from loot or quest rewards.
+/// Use the same comparison and inventory commands as the client. Do not
+/// discard or sell excess gear to make the route succeed.
+fn equip_upgrades(world: &mut CombatWorld, ui: &mut UiState) -> Result<usize, String> {
+    use opend3_sim::items::compare_item_deltas;
+    if !world.hero.is_alive() || ui.is_open() {
+        return Ok(0);
+    }
+    let (base, growth) = world.hero.class.base_and_growth_stats();
+    let mut changed = 0;
+    // Work backwards: equipping in an empty slot shifts the rest of the bag.
+    for index in (0..world.hero.inventory.bag.len()).rev() {
+        let h = &world.hero;
+        let candidate = &h.inventory.bag[index];
+        if u32::from(candidate.req_level) > h.level {
+            continue;
+        }
+        let delta = compare_item_deltas(
+            h.level,
+            &h.inventory,
+            h.default_weapon_app_sno,
+            h.class.primary_attr_idx(),
+            base,
+            growth,
+            candidate,
+        );
+        if !delta.is_net_upgrade()
+            || delta.dmg_pct < 0.
+            || delta.tough_pct < 0.
+            || delta.recov_pct < 0.
+        {
+            continue;
+        }
+        let uid = candidate.uid;
+        let count = |w: &CombatWorld| {
+            w.hero.inventory.equipped.iter().flatten().count() + w.hero.inventory.bag.len()
+        };
+        let before = count(world);
+        ui.open(UiPanel::Inventory, world);
+        ui.toggle_tab(world);
+        for _ in 0..index / 2 {
+            ui.move_cursor(0, 1, world);
+        }
+        if index % 2 == 1 {
+            ui.move_cursor(1, 0, world);
+        }
+        if ui.cursor != index {
+            return Err(format!("inventory did not select item {uid}"));
+        }
+        ui.confirm(world);
+        ui.close();
+        if !world
+            .hero
+            .inventory
+            .equipped
+            .iter()
+            .flatten()
+            .any(|it| it.uid == uid)
+            || count(world) != before
+        {
+            return Err(format!(
+                "equipment transaction lost or failed to equip item {uid}"
+            ));
+        }
+        changed += 1;
+    }
+    Ok(changed)
 }
 
 impl Driver<'_> {
@@ -301,7 +421,14 @@ impl Driver<'_> {
                 Some(spawn) if meta.nav.is_walkable(spawn[0], spawn[1]) => {
                     self.npcs = self.npcs_base.to_vec();
                     self.gizmos = self.gizmos_base.to_vec();
-                    place_unanchored(&mut self.npcs, &mut self.gizmos, area, &meta.nav, spawn);
+                    place_unanchored(
+                        &mut self.npcs,
+                        &mut self.gizmos,
+                        area,
+                        &meta.nav,
+                        spawn,
+                        &meta.tiles,
+                    );
                     if let Err(e) = meta
                         .nav
                         .component(spawn)
@@ -404,7 +531,10 @@ impl Driver<'_> {
                 })
                 .ok_or_else(|| format!("{id} is shadowed by another target in {area}"))?
         };
-        let ticks = walk_to(&mut self.world, target)?;
+        let (ticks, cleared) = approach_target(&mut self.world, target)?;
+        if cleared > 0 {
+            *self.t.actions.entry("cleared_blockers").or_default() += cleared;
+        }
         if !crate::world::can_interact(&self.world) {
             return Err(format!("{id} in {area}: interaction blocked by combat"));
         }
@@ -443,6 +573,8 @@ impl Driver<'_> {
         request: &SpawnRequest,
     ) -> Result<Option<QuestEvent>, String> {
         let world = &mut self.world;
+        let changed = equip_upgrades(world, &mut self.ui)?;
+        *self.t.actions.entry("equipped").or_default() += changed;
         let first = world.monsters.len();
         let pool = area_monster_pool(self.pack, &self.area);
         let archetypes = self.pack.world.monsters();
@@ -570,6 +702,33 @@ impl Driver<'_> {
         }
         if self.area != area || !self.t.problems.is_empty() {
             return None;
+        }
+        if o.kind == ObjectiveKind::Trigger {
+            if let Some(gizmo) = self
+                .gizmos
+                .iter()
+                .find(|g| g.id == gid && g.area_id == area && !g.volumes.is_empty())
+            {
+                let inside =
+                    |w: &CombatWorld| crate::world::active_volume(&self.gizmos, w, qlog).is_some();
+                let ticks = match walk_to(&mut self.world, gizmo.pos, inside) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.t.problems.push(e);
+                        return None;
+                    }
+                };
+                let Some(hit) = crate::world::active_volume(&self.gizmos, &self.world, qlog) else {
+                    self.t
+                        .problems
+                        .push(format!("no volume entered at {gid} in {area}"));
+                    return None;
+                };
+                *self.t.actions.entry("walk_ticks").or_default() += ticks;
+                *self.t.actions.entry("entered_trigger").or_default() += 1;
+                println!("  volume {} @ {} ticks={ticks}", hit.id, area);
+                return qlog.on_trigger(&hit.id);
+            }
         }
         if matches!(
             o.kind,
@@ -973,11 +1132,12 @@ mod tests {
             name: String::new(),
             pos,
             app_sno: 0,
+            volumes: vec![],
         };
         let authored = [1.1, 0.6, 4.];
         let mut gizmos = [gizmo(authored), gizmo([f32::NAN; 3]), gizmo([90., 1., 4.])];
         assert!(validate_actors(&component, "a", &npcs, &[]).is_err());
-        place_unanchored(&mut npcs, &mut gizmos, "a", &nav, spawn);
+        place_unanchored(&mut npcs, &mut gizmos, "a", &nav, spawn, &[]);
         assert_eq!(validate_actors(&component, "a", &npcs, &gizmos).unwrap(), 4);
         assert_eq!(gizmos[0].pos, authored);
         assert_eq!(npcs[0].pos, [3.75, 1.25, 4.]);
@@ -1043,6 +1203,152 @@ mod tests {
         world.monster_loadouts = vec![vec![], vec![]];
         world.add_encounter(&table, &[1], count);
         world
+    }
+
+    #[test]
+    fn movement_enters_only_the_active_reachable_instance_of_a_trigger() {
+        use crate::world::active_volume;
+        use opend3_pack::trigger::{TriggerShape, TriggerVolume};
+        use opend3_sim::story::{Objective, ObjectiveSet, Quest, Step};
+        let mut world = encounter(0, 1.);
+        let start = world.hero.pos;
+        let mut log = QuestLog::new(Story {
+            quests: vec![Quest {
+                id: "q".into(),
+                sno: 1,
+                act: 1,
+                title: "q".into(),
+                description: String::new(),
+                first_step: 1,
+                steps: vec![Step {
+                    id: 1,
+                    title: "step".into(),
+                    area: "test".into(),
+                    sets: vec![ObjectiveSet {
+                        next_step: -1,
+                        objectives: vec![Objective {
+                            id: 1,
+                            kind: ObjectiveKind::Trigger,
+                            target: "arch".into(),
+                            area: "test".into(),
+                            needed: 1,
+                            optional: false,
+                            approximation: String::new(),
+                            conversation: -1,
+                            text: String::new(),
+                        }],
+                    }],
+                }],
+            }],
+            conversations: vec![],
+        });
+        log.on_enter_area("test");
+        let zone = TriggerVolume {
+            scene: 8,
+            center: [5., 5., 0.],
+            shape: TriggerShape::Circle(4.),
+        };
+        let gz = PackedGizmo {
+            id: "arch".into(),
+            area_id: "test".into(),
+            name: "arch".into(),
+            app_sno: -1,
+            pos: [f32::NAN; 3],
+            volumes: vec![zone],
+        };
+        let mut missing = [gz.clone()];
+        place_unanchored(
+            &mut [],
+            &mut missing,
+            "test",
+            &world.nav,
+            start,
+            &[(7, [10., 10.])],
+        );
+        assert!(missing[0].volumes.is_empty());
+        let mut placed = [gz];
+        place_unanchored(
+            &mut [],
+            &mut placed,
+            "test",
+            &world.nav,
+            start,
+            &[(8, [10., 10.]), (8, [500., 1.])],
+        );
+        assert_eq!(placed[0].volumes.len(), 1);
+        assert_eq!(placed[0].volumes[0].center, [15., 15., 0.]);
+        assert!(active_volume(&placed, &world, &log).is_none());
+        let ticks = walk_to(&mut world, placed[0].pos, |w| {
+            active_volume(&placed, w, &log).is_some()
+        })
+        .unwrap();
+        assert!(ticks > 0);
+        assert!(interaction_at(&[], &placed, "test", world.hero.pos, &log).is_none());
+        assert!(active_volume(&placed, &world, &log).is_some());
+        world.hero.hp = 0.;
+        assert!(active_volume(&placed, &world, &log).is_none());
+        world.hero.hp = 1.;
+        log.on_enter_area("other");
+        assert!(active_volume(&placed, &world, &log).is_none());
+        log.on_enter_area("test");
+        assert!(matches!(
+            log.on_trigger("arch"),
+            Some(QuestEvent::QuestCompleted { .. })
+        ));
+        assert!(active_volume(&placed, &world, &log).is_none());
+        assert!(log.on_trigger("arch").is_none());
+    }
+
+    #[test]
+    fn interaction_requires_beating_blockers_and_returning_to_the_target() {
+        let mut world = encounter(1, 1.);
+        let start = world.hero.pos;
+        let offset = if start[0] < 55. { 1. } else { -1. };
+        world.monsters[0].pos = [start[0] + offset * 2., start[1], start[2]];
+        let goal = [start[0] + offset * 15., start[1], start[2]];
+        assert!(!crate::world::can_interact(&world));
+        let (ticks, cleared) = approach_target(&mut world, goal).unwrap();
+        assert_eq!((cleared, world.hero.kills), (1, 1));
+        assert!(ticks > 0 && distance(world.hero.pos, goal) < 0.05);
+        assert!(crate::world::can_interact(&world));
+        world.hero.hp = 0.;
+        assert!(approach_target(&mut world, goal).is_err());
+    }
+
+    #[test]
+    fn quest_equipment_uses_the_ui_without_unlocking_or_discarding_items() {
+        use opend3_sim::items::{roll_item_for_slot, EquipSlot, ItemRarity};
+        let mut world = encounter(0, 1.);
+        let mut ui = UiState::new();
+        let mut rng = 18;
+        for uid in 1..=4 {
+            let mut item = roll_item_for_slot(
+                &mut rng,
+                uid,
+                1,
+                EquipSlot::Chest,
+                ItemRarity::Common,
+                &[],
+                &[],
+            );
+            item.req_level = if uid == 4 { 3 } else { 1 };
+            item.armor = 500. * uid as f32;
+            assert!(world.hero.inventory.add_to_bag(item));
+        }
+        assert_eq!(equip_upgrades(&mut world, &mut ui).unwrap(), 1);
+        assert_eq!(
+            world
+                .hero
+                .inventory
+                .equipped_at(EquipSlot::Chest)
+                .unwrap()
+                .armor,
+            1500.
+        );
+        assert_eq!(world.hero.inventory.bag.len(), 3);
+        assert!(world.hero.inventory.bag.iter().any(|it| it.req_level == 3));
+        assert!(!ui.is_open());
+        assert_eq!(equip_upgrades(&mut world, &mut ui).unwrap(), 0);
     }
 
     #[test]

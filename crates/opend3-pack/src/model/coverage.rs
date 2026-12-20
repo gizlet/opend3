@@ -87,9 +87,63 @@ pub struct LootSources {
     inventory_tables: usize,
     empty_inventory_tables: usize,
     other_balance_tables: usize,
+    required_rows: usize,
+    required_nonempty: usize,
+    salvage_rows: usize,
+    salvage_refs: usize,
+    salvage_toc_matches: usize,
+    salvage_item_matches: usize,
+    salvage_ids: std::collections::BTreeMap<i32, usize>,
+    item_ids: BTreeSet<i32>,
 }
 
 impl LootSources {
+    fn level_data(&mut self, name: &str, table: &GameBalanceTable) {
+        match table {
+            GameBalanceTable::Items(items) => self.item_ids.extend(items.iter().map(|i| i.hash)),
+            GameBalanceTable::ItemLevels(rows)
+                if name.eq_ignore_ascii_case("ItemRequiredLevels") =>
+            {
+                self.required_rows += rows.len();
+                self.required_nonempty += rows
+                    .iter()
+                    .flat_map(|r| r.references)
+                    .filter(|&id| id != -1)
+                    .count();
+            }
+            GameBalanceTable::ItemLevels(rows)
+                if name.eq_ignore_ascii_case("ItemSalvageLevels") =>
+            {
+                self.salvage_rows += rows.len();
+                for id in rows
+                    .iter()
+                    .flat_map(|r| r.references)
+                    .filter(|&id| id != -1)
+                {
+                    self.salvage_refs += 1;
+                    *self.salvage_ids.entry(id).or_default() += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_levels(&mut self, in_toc: impl Fn(i32) -> bool) {
+        self.salvage_toc_matches = self
+            .salvage_ids
+            .iter()
+            .filter(|(id, _)| in_toc(**id))
+            .map(|(_, n)| *n)
+            .sum();
+        self.salvage_item_matches = self
+            .salvage_ids
+            .iter()
+            .filter(|(id, _)| self.item_ids.contains(id))
+            .map(|(_, n)| *n)
+            .sum();
+        self.item_ids.clear();
+    }
+
     fn observe(&mut self, table: &GameBalance, bytes: &[u8]) {
         self.other_balance_tables +=
             usize::from(matches!(table.table, GameBalanceTable::Other { .. }));
@@ -319,6 +373,7 @@ pub fn client_record_categories(
         emitted,
         inventory,
     );
+    inventory.finish_levels(|id| arc.toc_entry(id).is_some());
     out.extend([sources, rows, linked, components, chains, localized, used]);
     out
 }
@@ -350,6 +405,7 @@ fn item_categories(
             }
             let table = GameBalance::parse(&buf)?;
             inventory.observe(&table, &buf);
+            inventory.level_data(&e.name, &table.table);
             Ok(table)
         });
         let label = |reason: &str| format!("{} {} ({reason})", e.sno_id, e.name);
@@ -703,7 +759,7 @@ pub fn render_text(rows: &[ActCoverage], verbose: bool) -> String {
         if names.contains(&"combat_monsters") {
             s.push_str("\nMonster counts are unique per act. Raw counts use all placements and the original first-slot plus name links.\n");
             s.push_str("Combat candidates use creature type, family, role and actor/appearance labels to omit civilians, allies, critters and environmental props.\n");
-            s.push_str("Combat readiness requires stats, appearance and idle/move/attack/death clips. Basic attacks can use the actor's clips without a named skill.\n");
+            s.push_str("Combat readiness requires stats, appearance and idle/move/attack/death clips. Stationary melee instead requires a verified stationary role and distinct idle, strike and death clips. Basic attacks can use the actor's clips without a named skill.\n");
             s.push_str("Combat powers include all eight slots and name links, excluding AI and presentation actions. Unresolved powers and unsupported death triggers are gaps.\n");
         }
         for r in rows {
@@ -745,6 +801,7 @@ pub fn render_map_text(map: &MapCoverage, verbose: bool) -> String {
     }
     let src = &map.loot_sources;
     let _ = writeln!(s, "Loot sources across {} TOC entries: {} TreasureClass entries, {} Inventory tables ({} empty), {} GameBalance tables without a typed decoder. Drop and vendor weights use the offline policy.", src.toc_entries, src.treasure_classes, src.inventory_tables, src.empty_inventory_tables, src.other_balance_tables);
+    let _ = writeln!(s,"ItemRequiredLevels contains {} rows with {} populated cells. ItemSalvageLevels contains {} rows with {} references, {} TOC and {} item ID matches. Material links alone do not establish quantities granted. Salvage yields use the offline policy.",src.required_rows,src.required_nonempty,src.salvage_rows,src.salvage_refs,src.salvage_toc_matches,src.salvage_item_matches);
     s
 }
 
@@ -818,12 +875,18 @@ pub fn render_report_json(rows: &[ActCoverage], map: &MapCoverage, economy: &[Ca
     let src = &map.loot_sources;
     let _ = write!(
         s,
-        r#"}},"loot_sources":{{"toc_entries":{},"treasure_class_entries":{},"inventory_tables":{},"empty_inventory_tables":{},"untyped_balance_tables":{},"vendor_weights":"offline_policy"}},"economy":{{"#,
+        r#"}},"loot_sources":{{"toc_entries":{},"treasure_class_entries":{},"inventory_tables":{},"empty_inventory_tables":{},"untyped_balance_tables":{},"vendor_weights":"offline_policy","salvage_yields":"offline_policy","required_level_rows":{},"required_nonempty_cells":{},"salvage_level_rows":{},"salvage_references":{},"salvage_toc_matches":{},"salvage_item_matches":{}}},"economy":{{"#,
         src.toc_entries,
         src.treasure_classes,
         src.inventory_tables,
         src.empty_inventory_tables,
-        src.other_balance_tables
+        src.other_balance_tables,
+        src.required_rows,
+        src.required_nonempty,
+        src.salvage_rows,
+        src.salvage_refs,
+        src.salvage_toc_matches,
+        src.salvage_item_matches
     );
     category_fields(&mut s, economy);
     s.push_str(r#"},"loot_weights":"offline_policy"}"#);
@@ -939,6 +1002,31 @@ mod tests {
         assert!(json.contains(r#""power_components":{"supported":1,"total":16"#));
         assert!(render_map_text(&map, true).contains("read: not found: absent"));
         assert!(!render_map_text(&map, false).contains("read: not found: absent"));
+    }
+
+    #[test]
+    fn salvage_reference_counts_follow_the_named_table_and_preserve_multiplicity() {
+        use opend3_formats::gamebalance::ItemLevelRow;
+        let mut src = LootSources::default();
+        let rows = GameBalanceTable::ItemLevels(vec![ItemLevelRow {
+            level: 1,
+            references: [-1, 101, 101, -88],
+        }]);
+        src.level_data("ItemRequiredLevels", &rows);
+        src.level_data("ItemSalvageLevels", &rows);
+        src.level_data("Unknown", &rows);
+        src.item_ids.insert(-88);
+        src.finish_levels(|id| id == 101);
+        assert_eq!((src.required_rows, src.required_nonempty), (1, 3));
+        assert_eq!(
+            (
+                src.salvage_rows,
+                src.salvage_refs,
+                src.salvage_toc_matches,
+                src.salvage_item_matches
+            ),
+            (1, 3, 2, 1)
+        );
     }
 
     #[test]

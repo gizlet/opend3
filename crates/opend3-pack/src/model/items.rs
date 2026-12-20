@@ -58,6 +58,8 @@ pub struct ItemData {
     pub armor_delta: f32,
     /// Item type GBID and its ancestors.
     pub type_hashes: Vec<i32>,
+    /// Complete supported attribute block embedded in the item itself.
+    pub intrinsic: Vec<AffixModifier>,
     /// Whether the current hero stance supports this weapon appearance.
     pub weapon_visual: bool,
     /// Equipment stats can be used independently of the appearance.
@@ -524,6 +526,8 @@ pub fn build_economy_with_recipe_rules(
             effects,
         });
     }
+    let mut intrinsic_cov = Category::new("item_intrinsic_rows");
+    let mut links_cov = Category::new("item_material_links");
     for (row, hint) in &item_rows {
         if is_junk(&row.name) {
             excluded_items.add(false, || format!("{} (non-production)", row.name));
@@ -598,6 +602,40 @@ pub fn build_economy_with_recipe_rules(
         } else {
             *hint
         };
+        // Keep partial attribute blocks out of combat. A usable base item and
+        // a complete embedded modifier row are separate coverage claims.
+        let intrinsic = row
+            .inline_specs
+            .iter()
+            .map(effect)
+            .collect::<Option<Vec<_>>>()
+            .filter(|mods| {
+                AffixModifier::is_valid_row(mods)
+                    && mods.iter().all(|m| supports_modifier(m, &active_skills))
+            })
+            .unwrap_or_default();
+        if !row.inline_specs.is_empty() {
+            intrinsic_cov.add(!intrinsic.is_empty(), || {
+                format!("{} (incomplete item attributes)", row.name)
+            });
+        }
+        // The two quantity lists establish material identity, not whether the
+        // transfer is a debit or a credit. Never grant them as salvage here.
+        for list in &row.material_lists {
+            match list {
+                Some(entries) => {
+                    for &(id, _) in entries {
+                        let linked = !ambiguous_items.contains(&id)
+                            && (base_rows
+                                .get(&id)
+                                .is_some_and(|t| material_slot(&t.name).is_some())
+                                || gem_by_hash.contains_key(&id));
+                        links_cov.add(linked, || format!("{} (material {id})", row.name));
+                    }
+                }
+                None => links_cov.add(false, || format!("{} (invalid material list)", row.name)),
+            }
+        }
         let idx = items.len();
         by_hash.insert(row.hash, idx);
         items.push(ItemData {
@@ -617,6 +655,7 @@ pub fn build_economy_with_recipe_rules(
             weapon_visual: slot == EquipSlot::Weapon as u8
                 && one_hand_melee(&types, row.item_type_hash),
             type_hashes: type_chain(&types, row.item_type_hash),
+            intrinsic,
             usable: true,
         });
     }
@@ -835,7 +874,8 @@ pub fn build_economy_with_recipe_rules(
                     ItemRarity::from_u8(rarity),
                     item.item_level,
                     &item.type_hashes,
-                ) && !fixed_affixes.contains(&a.id)
+                ) && !a.overlaps(&item.intrinsic)
+                    && !fixed_affixes.contains(&a.id)
                     && (matches!(a.group, 0 | -1) || groups.insert(a.group))
             })
             .take(random_affixes as usize)
@@ -876,6 +916,8 @@ pub fn build_economy_with_recipe_rules(
         gem_recipes,
         coverage: vec![
             items_cov,
+            intrinsic_cov,
+            links_cov,
             affix_cov,
             gem_cov,
             smith_cov,

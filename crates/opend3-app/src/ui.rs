@@ -27,6 +27,21 @@ pub enum UiPanel {
     WorldMap,
 }
 
+fn salvage_summary(g: opend3_sim::items::CraftingMaterials) -> String {
+    [
+        (g.reusable_parts, "零件"),
+        (g.arcane_dust, "奥尘"),
+        (g.veiled_crystal, "水晶"),
+        (g.forgotten_soul, "遗忘之魂"),
+        (g.deaths_breath, "死亡之息"),
+    ]
+    .into_iter()
+    .filter(|(amount, _)| *amount > 0)
+    .map(|(amount, name)| format!("+{amount}{name}"))
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
 impl UiPanel {
     pub fn parse(s: &str) -> Self {
         match s.to_ascii_lowercase().as_str() {
@@ -261,13 +276,14 @@ impl UiState {
                 }
             }
             (UiPanel::Blacksmith, 0) => {
-                if let Some((name, g)) = world.hero.inventory.salvage_from_bag(self.cursor) {
+                if let Some((name, g)) = world
+                    .hero
+                    .inventory
+                    .salvage_with_policy(self.cursor, &world.drop_policy)
+                {
                     world.sound_events.push(SoundEvent::ItemEquip);
                     world.push_toast(
-                        format!(
-                            "分解 {name}: +{}零件 +{}奥尘 +{}水晶",
-                            g.reusable_parts, g.arcane_dust, g.veiled_crystal
-                        ),
+                        format!("分解 {name} {}", salvage_summary(g)),
                         [0.45, 0.88, 1.0, 1.0],
                     );
                 }
@@ -370,14 +386,14 @@ impl UiState {
         if !matches!(self.panel, UiPanel::Inventory | UiPanel::Blacksmith) {
             return;
         }
-        let (n, g) = world.hero.inventory.salvage_all_common_magic();
+        let (n, g) = world
+            .hero
+            .inventory
+            .salvage_bulk_with_policy(&world.drop_policy);
         if n > 0 {
             world.sound_events.push(SoundEvent::ItemEquip);
             world.push_toast(
-                format!(
-                    "批量分解 {n} 件：+{}零件 +{}奥尘",
-                    g.reusable_parts, g.arcane_dust
-                ),
+                format!("批量分解 {n} 件 {}", salvage_summary(g)),
                 [0.45, 0.88, 1.0, 1.0],
             );
             self.cursor = self

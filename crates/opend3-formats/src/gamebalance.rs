@@ -22,6 +22,7 @@ pub mod gb_type {
     pub const MONSTER_AFFIXES: i32 = 18;
     pub const MONSTER_NAMES: i32 = 19;
     pub const HANDICAP_LEVELS: i32 = 28;
+    pub const ITEM_LEVELS: i32 = 29;
     pub const RECIPES: i32 = 32;
     pub const SET_ITEM_BONUSES: i32 = 33;
     pub const SOCKETED_EFFECTS: i32 = 21;
@@ -29,6 +30,8 @@ pub mod gb_type {
 
 const ITEM_TYPE_STRIDE: usize = 336;
 const ITEM_STRIDE: usize = 1408;
+const ITEM_LEVEL_STRIDE: usize = 16;
+const BALANCE_HEADER_SIZE: usize = 0x238;
 const EXP_STRIDE: usize = 496;
 const MONSTER_LEVEL_STRIDE: usize = 240;
 const HERO_STRIDE: usize = 504;
@@ -60,6 +63,16 @@ pub struct ItemTypeRow {
     pub equip_slots: [i32; 4],
 }
 
+/// Type 29 is shared by `ItemRequiredLevels` and `ItemSalvageLevels`.
+/// Identify the table by its TOC entry. The four columns have no labels here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemLevelRow {
+    /// One-based position in the source table.
+    pub level: u32,
+    /// Signed references in source order. `-1` is empty. These are not quantities.
+    pub references: [i32; 4],
+}
+
 #[derive(Clone, Debug)]
 pub struct ItemRow {
     pub name: String,
@@ -70,6 +83,14 @@ pub struct ItemRow {
     pub item_level: i32,
     pub base_gold: u32,
     pub required_level: i32,
+    /// Adjacent level field, distinct from the equip requirement on some rows.
+    pub level_154: i32,
+    /// Two independent counted (item GBID, quantity) lists at 0x470 and 0x4a4.
+    /// None means malformed. The direction of these transfers is unknown.
+    pub material_lists: [Option<Vec<(i32, u32)>>; 2],
+    /// Populated slots in the first inline attribute block, in source order.
+    /// A missing or unsupported expression keeps its slot with a `None` range.
+    pub inline_specs: Vec<AffixSpec>,
     pub weapon_dmg_min: f32,
     pub weapon_dmg_delta: f32,
     pub attacks_per_sec: f32,
@@ -184,9 +205,13 @@ pub fn eval_affix_formula(code: &[u8]) -> Option<(f32, f32)> {
 }
 
 fn read_spec(buf: &[u8], row: &[u8], base: usize) -> Result<AffixSpec> {
+    read_spec_after(buf, row, base, 0)
+}
+
+fn read_spec_after(buf: &[u8], row: &[u8], base: usize, start_offset: usize) -> Result<AffixSpec> {
     let offset = read_i32(row, base + 16)?;
     let size = read_i32(row, base + 20)?;
-    let range = (offset > 0 && size > 0)
+    let range = (offset > 0 && offset as usize >= start_offset && size > 0)
         .then(|| {
             let start = 0x10usize.checked_add(offset as usize)?;
             eval_affix_formula(buf.get(start..start.checked_add(size as usize)?)?)
@@ -226,7 +251,7 @@ pub struct RecipeRecord {
     pub sno_id: i32,
     /// Result item GBID.
     pub item: i32,
-    /// Distinct fixed affix GBIDs in slot order (`-1` or `0` empty).
+    /// Active fixed affix GBIDs in declared slot order.
     pub fixed_affixes: Vec<i32>,
     /// Random affixes rolled on top.
     pub random_affixes: i32,
@@ -234,19 +259,29 @@ pub struct RecipeRecord {
 
 impl RecipeRecord {
     pub fn parse(buf: &[u8]) -> Result<Self> {
-        let (_, sno_id) = read_sno_header(buf)?;
+        let (version, sno_id) = read_sno_header(buf)?;
         let w = |i: usize| read_i32(buf, 0x10 + i * 4);
         let item = w(3)?;
         if matches!(item, 0 | -1) {
             return Err(FormatError::Invalid("missing recipe result GBID".into()));
         }
+        // Only v35 has a verified fixed-slot count. Trailing slots frequently
+        // contain valid but inactive IDs. Never promote them into a recipe.
+        let count = if version == 35 { w(4)? } else { 6 };
+        if !(0..=6).contains(&count) {
+            return Err(FormatError::Invalid(format!(
+                "invalid fixed affix count {count}"
+            )));
+        }
         let mut fixed = Vec::new();
-        for i in 5..11 {
-            let v = w(i)?;
-            // Several real records repeat the same GBID in adjacent slots.
-            // A fixed choice is unique and still excludes its group exactly once.
+        for i in 0..count as usize {
+            let v = w(5 + i)?;
             if v != -1 && v != 0 && !fixed.contains(&v) {
                 fixed.push(v);
+            } else if version == 35 {
+                return Err(FormatError::Invalid(format!(
+                    "empty or duplicate fixed affix slot {i}"
+                )));
             }
         }
         let random_affixes = w(11)?;
@@ -289,6 +324,7 @@ pub enum GameBalanceTable {
     MonsterAffixes(Vec<NamedRow>),
     MonsterNames(Vec<NamedRow>),
     HandicapLevels(Vec<HandicapRow>),
+    ItemLevels(Vec<ItemLevelRow>),
     Recipes(Vec<RecipeRow>),
     SocketedEffects(Vec<SocketedEffectRow>),
     Other { gb_type: i32, table_bytes: usize },
@@ -309,6 +345,13 @@ impl GameBalance {
             return Err(FormatError::Invalid("GameBalance SNO too short".into()));
         }
         let kind = read_i32(buf, 0x10 + 0x0C)?;
+        if matches!(kind, gb_type::ITEMS | gb_type::ITEM_LEVELS)
+            && version != EXPECTED_GAMEBALANCE_VERSION
+        {
+            return Err(FormatError::Unsupported(format!(
+                "GameBalance type {kind} version {version}"
+            )));
+        }
         let table = match kind {
             gb_type::ITEM_TYPES => {
                 let data = read_slot(buf, 0x18)?;
@@ -334,8 +377,38 @@ impl GameBalance {
                 }
                 GameBalanceTable::ItemTypes(rows)
             }
+            gb_type::ITEM_LEVELS => {
+                let slot = SerData::read(buf, 0x10 + 0x148)?;
+                let data = slot.slice(buf)?;
+                let (chunks, tail) = data.as_chunks::<ITEM_LEVEL_STRIDE>();
+                // This table is a flat array with no trailing formula payload.
+                if slot.offset as usize != BALANCE_HEADER_SIZE
+                    || chunks.is_empty()
+                    || !tail.is_empty()
+                    || buf.len() != 0x10 + BALANCE_HEADER_SIZE + data.len()
+                {
+                    return Err(FormatError::Invalid(
+                        "invalid item level table bounds".into(),
+                    ));
+                }
+                let mut rows = Vec::with_capacity(chunks.len());
+                for (index, chunk) in chunks.iter().enumerate() {
+                    rows.push(ItemLevelRow {
+                        level: index as u32 + 1,
+                        references: [
+                            read_i32(chunk, 0)?,
+                            read_i32(chunk, 4)?,
+                            read_i32(chunk, 8)?,
+                            read_i32(chunk, 12)?,
+                        ],
+                    });
+                }
+                GameBalanceTable::ItemLevels(rows)
+            }
             gb_type::ITEMS => {
-                let data = read_slot(buf, 0x28)?;
+                let slot = SerData::read(buf, 0x10 + 0x28)?;
+                let data = slot.slice(buf)?;
+                let formula_start = slot.offset as usize + data.len();
                 let mut rows = Vec::with_capacity(data.len() / ITEM_STRIDE);
                 for chunk in data.as_chunks::<ITEM_STRIDE>().0 {
                     let name = read_fixed_str(chunk, 0, 256)?;
@@ -354,6 +427,9 @@ impl GameBalance {
                         // 0x144 scales past the hero level cap (often 2–3 times the
                         // item level). The equip requirement belongs to the level pair.
                         required_level: read_i32(chunk, 0x150)?.max(0),
+                        level_154: read_i32(chunk, 0x154)?,
+                        material_lists: [0x470, 0x4a4].map(|base| item_materials(chunk, base)),
+                        inline_specs: item_specs(buf, chunk, formula_start)?,
                         weapon_dmg_min: finite_pos(read_f32(chunk, 0x1BC)?),
                         weapon_dmg_delta: finite_pos(read_f32(chunk, 0x1C0)?),
                         attacks_per_sec: finite_pos(read_f32(chunk, 0x1CC)?),
@@ -559,6 +635,32 @@ impl GameBalance {
     }
 }
 
+fn item_materials(row: &[u8], base: usize) -> Option<Vec<(i32, u32)>> {
+    let count = read_i32(row, base).ok()?;
+    if !(0..=6).contains(&count) {
+        return None;
+    }
+    (0..count as usize)
+        .map(|i| {
+            let gbid = read_i32(row, base + 4 + i * 8).ok()?;
+            let quantity = read_i32(row, base + 8 + i * 8).ok()?;
+            (!matches!(gbid, 0 | -1) && quantity > 0).then_some((gbid, quantity as u32))
+        })
+        .collect()
+}
+
+fn item_specs(buf: &[u8], row: &[u8], formula_start: usize) -> Result<Vec<AffixSpec>> {
+    let mut specs = Vec::new();
+    for base in (0x1f8..0x378).step_by(24) {
+        if read_i32(row, base)? == -1 {
+            continue;
+        }
+        // Formula offsets are relative to the SNO body, after all item rows.
+        specs.push(read_spec_after(buf, row, base, formula_start)?);
+    }
+    Ok(specs)
+}
+
 fn read_slot(buf: &[u8], rel_offset: usize) -> Result<&[u8]> {
     let pos = 0x10 + rel_offset;
     if pos + 8 > buf.len() {
@@ -596,6 +698,143 @@ mod tests {
     use super::*;
     use crate::SNO_MAGIC;
 
+    fn put(buf: &mut [u8], offset: usize, value: i32) {
+        buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn balance(kind: i32, slot: usize, size: usize) -> Vec<u8> {
+        let mut buf = vec![0; 0x248 + size];
+        put(&mut buf, 0, SNO_MAGIC as i32);
+        put(&mut buf, 4, EXPECTED_GAMEBALANCE_VERSION as i32);
+        put(&mut buf, 0x1c, kind);
+        put(&mut buf, slot, 0x238);
+        put(&mut buf, slot + 4, size as i32);
+        buf
+    }
+
+    #[test]
+    fn item_levels_keep_empty_rows_and_ordered_references() {
+        let mut buf = balance(29, 0x158, 32);
+        for (i, value) in [-1, -1, -1, -1, 13, -1, 17, 13].into_iter().enumerate() {
+            put(&mut buf, 0x248 + i * 4, value);
+        }
+        let GameBalanceTable::ItemLevels(rows) = GameBalance::parse(&buf).unwrap().table else {
+            panic!("expected item levels");
+        };
+        assert_eq!(
+            rows,
+            [
+                ItemLevelRow {
+                    level: 1,
+                    references: [-1; 4]
+                },
+                ItemLevelRow {
+                    level: 2,
+                    references: [13, -1, 17, 13]
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn item_tables_reject_unknown_versions_and_bad_level_boundaries() {
+        for kind in [gb_type::ITEMS, gb_type::ITEM_LEVELS] {
+            let mut buf = balance(kind, 0x158, 16);
+            put(&mut buf, 4, 1);
+            assert!(matches!(
+                GameBalance::parse(&buf),
+                Err(FormatError::Unsupported(_))
+            ));
+        }
+        for size in [0, 15, 17] {
+            assert!(GameBalance::parse(&balance(29, 0x158, size)).is_err());
+        }
+        let mut buf = balance(29, 0x158, 16);
+        for end in [0x15f, 0x248, buf.len() - 1] {
+            assert!(GameBalance::parse(&buf[..end]).is_err());
+        }
+        buf.push(0);
+        assert!(GameBalance::parse(&buf).is_err());
+        for offset in [0, 0x228, 0x239, -1] {
+            put(&mut buf, 0x158, offset);
+            assert!(GameBalance::parse(&buf).is_err());
+        }
+    }
+
+    #[test]
+    fn item_fields_keep_levels_lists_and_incomplete_formulas_separate() {
+        let mut buf = balance(2, 0x38, ITEM_STRIDE);
+        let end = buf.len() - 0x10;
+        let row = &mut buf[0x248..];
+        row[0] = b'X';
+        for (off, value) in [
+            (0x11c, 33),
+            (0x144, 99),
+            (0x150, 31),
+            (0x154, 32),
+            (0x470, 2),
+            (0x474, -7),
+            (0x478, 3),
+            (0x47c, 8),
+            (0x480, 1),
+            (0x4a4, 1),
+            (0x4a8, 9),
+            (0x4ac, 5),
+        ] {
+            put(row, off, value);
+        }
+        for base in (0x1f8..0x378).step_by(24) {
+            put(row, base, -1);
+        }
+        for (base, offset) in [(0x1f8, end), (0x228, end - 12), (0x270, end + 4)] {
+            put(row, base, 73);
+            put(row, base + 4, -1);
+            put(row, base + 16, offset as i32);
+            put(row, base + 20, 12);
+        }
+        let code = [6, 7f32.to_bits() as i32, 0].map(i32::to_le_bytes);
+        row[ITEM_STRIDE - 12..].copy_from_slice(code.as_flattened());
+        buf.extend_from_slice(code.as_flattened());
+        let parse = |bytes: &[u8]| {
+            let GameBalanceTable::Items(mut rows) = GameBalance::parse(bytes).unwrap().table else {
+                panic!("expected items");
+            };
+            rows.pop().unwrap()
+        };
+        let row = parse(&buf);
+        assert_eq!(
+            (row.item_level, row.required_level, row.level_154),
+            (33, 31, 32)
+        );
+        assert_eq!(
+            row.material_lists,
+            [Some(vec![(-7, 3), (8, 1)]), Some(vec![(9, 5)])]
+        );
+        assert_eq!(row.inline_specs.len(), 3);
+        assert_eq!(
+            row.inline_specs[0],
+            AffixSpec {
+                attribute: 73,
+                param: -1,
+                range: Some((7., 7.))
+            }
+        );
+        assert_eq!(row.inline_specs[1].range, None);
+        assert_eq!(row.inline_specs[2].range, None);
+        for (off, value) in [
+            (0x470, -1),
+            (0x470, 7),
+            (0x47c, -1),
+            (0x47c, 0),
+            (0x480, 0),
+            (0x480, -1),
+        ] {
+            let mut bad = buf.clone();
+            put(&mut bad, 0x248 + off, value);
+            assert_eq!(parse(&bad).material_lists, [None, Some(vec![(9, 5)])]);
+        }
+    }
+
     #[test]
     fn formula_bounds_respect_independent_rolls_and_invalid_code() {
         let eval = |words: &[i32]| {
@@ -618,6 +857,34 @@ mod tests {
     }
 
     #[test]
+    fn recipe_v35_binds_only_declared_slots_without_compacting_holes() {
+        let parse = |count: i32, slots: [i32; 6]| {
+            let mut buf = [0u8; 88];
+            buf[..4].copy_from_slice(&SNO_MAGIC.to_le_bytes());
+            buf[4..8].copy_from_slice(&35u32.to_le_bytes());
+            buf[0x1c..0x20].copy_from_slice(&17i32.to_le_bytes());
+            buf[0x20..0x24].copy_from_slice(&count.to_le_bytes());
+            for (dst, id) in buf[0x24..0x3c].as_chunks_mut::<4>().0.iter_mut().zip(slots) {
+                dst.copy_from_slice(&id.to_le_bytes());
+            }
+            buf[0x3c..0x40].copy_from_slice(&4i32.to_le_bytes());
+            RecipeRecord::parse(&buf)
+        };
+        let slots = [-24, 19, 21, 19, 0, -1];
+        assert!(parse(0, slots).unwrap().fixed_affixes.is_empty());
+        let rec = parse(2, slots).unwrap();
+        assert_eq!(rec.fixed_affixes, [-24, 19]);
+        assert_eq!(rec.random_affixes, 4);
+        assert!(parse(4, slots).is_err());
+        for bad in [0, -1, 7] {
+            assert!(parse(2, [7, bad, 9, -1, -1, -1]).is_err());
+        }
+        for count in [-1, 7] {
+            assert!(parse(count, slots).is_err());
+        }
+    }
+
+    #[test]
     fn recipe_keeps_distinct_signed_ids_and_the_authored_random_count() {
         let mut buf = vec![0u8; 88];
         buf[..4].copy_from_slice(&SNO_MAGIC.to_le_bytes());
@@ -627,7 +894,8 @@ mod tests {
         };
         put(&mut buf, 0, 31);
         put(&mut buf, 3, -77);
-        for (i, id) in [-23, -23, 0, -1, 19, -24].into_iter().enumerate() {
+        put(&mut buf, 4, 3);
+        for (i, id) in [-23, 19, -24, 0, -1, 777].into_iter().enumerate() {
             put(&mut buf, 5 + i, id);
         }
         put(&mut buf, 11, 4);

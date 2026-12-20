@@ -897,6 +897,8 @@ pub struct ItemTemplate {
     pub armor_delta: f32,
     /// Item type GBID and its ancestors (matches affix item types).
     pub type_hashes: Vec<i32>,
+    /// Ordered attributes supplied by the item row itself.
+    pub intrinsic: Vec<AffixModifier>,
     /// Eligible for stat rolls, independent of model availability.
     pub usable: bool,
 }
@@ -1311,47 +1313,41 @@ impl Inventory {
     }
 
     pub fn salvage_from_bag(&mut self, bag_idx: usize) -> Option<(String, CraftingMaterials)> {
-        if bag_idx >= self.bag.len() {
-            return None;
-        }
+        self.salvage_with_policy(bag_idx, default_drop_policy())
+    }
+
+    pub fn salvage_with_policy(
+        &mut self,
+        bag_idx: usize,
+        policy: &DropPolicy,
+    ) -> Option<(String, CraftingMaterials)> {
+        let gain = policy.salvage_yield(self.bag.get(bag_idx)?.rarity);
         let item = self.bag.remove(bag_idx);
-        let gain = salvage_yield(item.rarity);
-        self.materials.reusable_parts = self
-            .materials
-            .reusable_parts
-            .saturating_add(gain.reusable_parts);
-        self.materials.arcane_dust = self.materials.arcane_dust.saturating_add(gain.arcane_dust);
-        self.materials.veiled_crystal = self
-            .materials
-            .veiled_crystal
-            .saturating_add(gain.veiled_crystal);
-        self.materials.forgotten_soul = self
-            .materials
-            .forgotten_soul
-            .saturating_add(gain.forgotten_soul);
+        self.materials.add(gain);
+        for gem in &item.gems {
+            self.add_gems(gem, 1);
+        }
         Some((item.display_name(), gain))
     }
 
     pub fn salvage_all_common_magic(&mut self) -> (usize, CraftingMaterials) {
-        let mut count = 0usize;
+        self.salvage_bulk_with_policy(default_drop_policy())
+    }
+
+    pub fn salvage_bulk_with_policy(&mut self, policy: &DropPolicy) -> (usize, CraftingMaterials) {
         let mut total = CraftingMaterials::default();
-        let mut kept = Vec::with_capacity(self.bag.len());
-        for item in self.bag.drain(..) {
-            if matches!(item.rarity, ItemRarity::Common | ItemRarity::Magic) {
-                let g = salvage_yield(item.rarity);
-                total.reusable_parts += g.reusable_parts;
-                total.arcane_dust += g.arcane_dust;
-                count += 1;
-            } else {
-                kept.push(item);
+        let mut count = 0;
+        for index in (0..self.bag.len()).rev() {
+            if matches!(
+                self.bag[index].rarity,
+                ItemRarity::Common | ItemRarity::Magic
+            ) {
+                if let Some((_, gain)) = self.salvage_with_policy(index, policy) {
+                    total.add(gain);
+                    count += 1;
+                }
             }
         }
-        self.bag = kept;
-        self.materials.reusable_parts = self
-            .materials
-            .reusable_parts
-            .saturating_add(total.reusable_parts);
-        self.materials.arcane_dust = self.materials.arcane_dust.saturating_add(total.arcane_dust);
         (count, total)
     }
 
@@ -1595,37 +1591,18 @@ impl Inventory {
     }
 }
 
-pub const fn salvage_yield(rarity: ItemRarity) -> CraftingMaterials {
-    match rarity {
-        ItemRarity::Common => CraftingMaterials {
-            reusable_parts: 2,
-            arcane_dust: 0,
-            veiled_crystal: 0,
-            forgotten_soul: 0,
-            deaths_breath: 0,
-        },
-        ItemRarity::Magic => CraftingMaterials {
-            reusable_parts: 1,
-            arcane_dust: 1,
-            veiled_crystal: 0,
-            forgotten_soul: 0,
-            deaths_breath: 0,
-        },
-        ItemRarity::Rare => CraftingMaterials {
-            reusable_parts: 1,
-            arcane_dust: 1,
-            veiled_crystal: 1,
-            forgotten_soul: 0,
-            deaths_breath: 0,
-        },
-        ItemRarity::Set | ItemRarity::Legendary => CraftingMaterials {
-            reusable_parts: 0,
-            arcane_dust: 0,
-            veiled_crystal: 1,
-            forgotten_soul: 1,
-            deaths_breath: 0,
-        },
+impl CraftingMaterials {
+    fn add(&mut self, other: Self) {
+        self.reusable_parts = self.reusable_parts.saturating_add(other.reusable_parts);
+        self.arcane_dust = self.arcane_dust.saturating_add(other.arcane_dust);
+        self.veiled_crystal = self.veiled_crystal.saturating_add(other.veiled_crystal);
+        self.forgotten_soul = self.forgotten_soul.saturating_add(other.forgotten_soul);
+        self.deaths_breath = self.deaths_breath.saturating_add(other.deaths_breath);
     }
+}
+
+pub fn salvage_yield(rarity: ItemRarity) -> CraftingMaterials {
+    default_drop_policy().salvage_yield(rarity)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -2176,6 +2153,7 @@ pub struct DropPolicy {
     pub(crate) globe: GlobeDrop,
     pub(crate) deaths_breath: BreathDrop,
     pub(crate) gems: DropChance,
+    salvage: [CraftingMaterials; 5],
     pub bonuses: Vec<(BonusSource, Option<EquipSlot>, ItemRarity)>,
 }
 
@@ -2219,6 +2197,7 @@ impl DropPolicy {
         let mut globe = None;
         let mut deaths_breath = None;
         let mut gems = None;
+        let mut salvage = [None; 5];
         let mut bonuses = Vec::new();
         let rarity = |s: &str| {
             s.parse::<u8>()
@@ -2307,6 +2286,21 @@ impl DropPolicy {
                         elite: percent(elite)?,
                     });
                 }
+                ["salvage", tier, parts, dust, crystal, soul, breath] => {
+                    let index = rarity(tier).ok_or_else(invalid)? as usize;
+                    let counts = CraftingMaterials {
+                        reusable_parts: parts.parse().map_err(|_| invalid())?,
+                        arcane_dust: dust.parse().map_err(|_| invalid())?,
+                        veiled_crystal: crystal.parse().map_err(|_| invalid())?,
+                        forgotten_soul: soul.parse().map_err(|_| invalid())?,
+                        deaths_breath: breath.parse().map_err(|_| invalid())?,
+                    };
+                    if counts == CraftingMaterials::default()
+                        || salvage[index].replace(counts).is_some()
+                    {
+                        return Err(invalid());
+                    }
+                }
                 ["bonus", source, slot, tier] if bonuses.len() < 64 => {
                     let source = match *source {
                         "chest" => BonusSource::Chest,
@@ -2342,7 +2336,16 @@ impl DropPolicy {
         let (normal_chance, elite_count) = rates
             .or_else(|| defaults.map(|d| (d.normal_chance, d.elite_count)))
             .ok_or("missing equipment rates")?;
+        let mut yields = defaults.map(|p| p.salvage).unwrap_or_default();
+        for (i, row) in salvage.into_iter().enumerate() {
+            if let Some(value) = row {
+                yields[i] = value;
+            } else if defaults.is_none() {
+                return Err(format!("missing salvage tier {i}"));
+            }
+        }
         Ok(Self {
+            salvage: yields,
             quest_rewards: quest
                 .or_else(|| defaults.map(|d| d.quest_rewards))
                 .ok_or("missing quest rewards")?,
@@ -2366,6 +2369,10 @@ impl DropPolicy {
             elite: elite.ok_or("missing elite")?,
             vendor,
         })
+    }
+
+    pub fn salvage_yield(&self, rarity: ItemRarity) -> CraftingMaterials {
+        self.salvage[rarity as usize]
     }
 
     pub fn roll_slot(&self, rng: &mut u64) -> EquipSlot {
@@ -2519,31 +2526,55 @@ impl AffixDef {
             && self.valid_range()
     }
 
-    fn roll_into(&self, rng: &mut u64, out: &mut Vec<ItemAffix>) {
-        let mut roll = |kind: AffixKind, min: f32, max: f32, power_sno: i32| {
-            let u = next_rand_f32(rng);
-            let value = if !kind.is_percent() && min.fract() == 0.0 && max.fract() == 0.0 {
-                min + ((max - min + 1.0) * u).floor()
+    /// Exclude random effects already supplied by the item, retaining
+    /// distinct elemental and per-power targets of the same attribute.
+    pub fn overlaps(&self, intrinsic: &[AffixModifier]) -> bool {
+        intrinsic.iter().any(|m| {
+            if self.modifiers.is_empty() {
+                self.kind == m.kind
             } else {
-                min + (max - min) * u
-            };
-            out.push(ItemAffix {
-                power_sno,
-                kind,
-                value: value.clamp(min, max),
-            });
-        };
+                self.modifiers
+                    .iter()
+                    .any(|a| (a.attribute, a.param) == (m.attribute, m.param))
+            }
+        })
+    }
+
+    fn roll_into(&self, rng: &mut u64, out: &mut Vec<ItemAffix>) {
         if self.modifiers.is_empty() {
-            roll(self.kind, self.min, self.max, -1);
+            out.push(roll_modifier(rng, self.kind, self.min, self.max, -1));
         }
-        for m in &self.modifiers {
-            roll(
-                m.kind,
-                m.min,
-                m.max,
-                if m.kind.targets_power() { m.param } else { -1 },
-            );
-        }
+        out.extend(self.modifiers.iter().map(|m| m.roll(rng)));
+    }
+}
+
+impl AffixModifier {
+    fn roll(&self, rng: &mut u64) -> ItemAffix {
+        roll_modifier(
+            rng,
+            self.kind,
+            self.min,
+            self.max,
+            if self.kind.targets_power() {
+                self.param
+            } else {
+                -1
+            },
+        )
+    }
+}
+
+fn roll_modifier(rng: &mut u64, kind: AffixKind, min: f32, max: f32, power_sno: i32) -> ItemAffix {
+    let u = next_rand_f32(rng);
+    let value = if !kind.is_percent() && min.fract() == 0.0 && max.fract() == 0.0 {
+        min + ((max - min + 1.0) * u).floor()
+    } else {
+        min + (max - min) * u
+    };
+    ItemAffix {
+        power_sno,
+        kind,
+        value: value.clamp(min, max),
     }
 }
 
@@ -2558,7 +2589,7 @@ pub fn roll_data_affixes(
     count: usize,
     out: &mut Vec<ItemAffix>,
 ) {
-    roll_affixes(rng, rarity, ilvl, type_hashes, pool, count, &[], out);
+    roll_affixes(rng, rarity, ilvl, type_hashes, pool, count, &[], &[], out);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2570,6 +2601,7 @@ fn roll_affixes(
     pool: &[AffixDef],
     count: usize,
     fixed: &[&AffixDef],
+    intrinsic: &[AffixModifier],
     out: &mut Vec<ItemAffix>,
 ) -> usize {
     if count == 0 {
@@ -2579,6 +2611,7 @@ fn roll_affixes(
         .iter()
         .filter(|a| {
             a.eligible(rarity, ilvl, type_hashes)
+                && !a.overlaps(intrinsic)
                 && !fixed.iter().any(|f| f.id == a.id || f.same_group(a))
         })
         .collect();
@@ -2611,6 +2644,7 @@ impl ItemTemplate {
         self.usable
             && (self.rarity_hint < ItemRarity::Set || self.rarity_hint == rarity)
             && !self.id.is_empty()
+            && (self.intrinsic.is_empty() || AffixModifier::is_valid_row(&self.intrinsic))
             && u32::from(self.req_level) <= level
             && u32::from(self.item_level) <= level.saturating_add(3)
     }
@@ -2742,6 +2776,12 @@ fn instantiate_item(
         |n| n as usize,
     );
     let mut affixes = Vec::new();
+    if let Some(t) = chosen {
+        if !t.intrinsic.is_empty() && !AffixModifier::is_valid_row(&t.intrinsic) {
+            return None;
+        }
+        affixes.extend(t.intrinsic.iter().map(|m| m.roll(rng)));
+    }
     for a in fixed {
         a.roll_into(rng, &mut affixes);
     }
@@ -2754,6 +2794,7 @@ fn instantiate_item(
             affix_pool,
             count,
             fixed,
+            &template.intrinsic,
             &mut affixes,
         );
         if random_affixes.is_some() && selected != count {
@@ -2843,6 +2884,7 @@ mod tests {
             armor_delta: 0.0,
             aps: 0.0,
             type_hashes: vec![3, 7],
+            intrinsic: vec![],
             usable: true,
         }
     }
@@ -3026,6 +3068,65 @@ mod tests {
             (6., 17., 18.)
         );
         assert_eq!((s.cc_reduction, s.life_steal), (0., 0.));
+    }
+
+    #[test]
+    fn intrinsic_effects_are_atomic_and_remove_only_matching_random_modifiers() {
+        let mut base = template();
+        let targeted = AffixModifier {
+            attribute: 1196,
+            param: 501,
+            kind: AffixKind::PowerDamagePct,
+            min: 10.,
+            max: 20.,
+        };
+        base.intrinsic = vec![targeted];
+        let other = AffixModifier {
+            param: 502,
+            ..targeted
+        };
+        let effect = |m: AffixModifier| AffixDef {
+            id: format!("key-{}", m.param),
+            modifiers: vec![m],
+            kind: m.kind,
+            min: m.min,
+            max: m.max,
+            group: -1,
+            ..affix()
+        };
+        let pool = [effect(targeted), effect(other)];
+        assert!(pool[0].overlaps(&base.intrinsic));
+        assert!(!pool[1].overlaps(&base.intrinsic));
+        let mut rng = 123;
+        let mut roll = |t: &ItemTemplate, rarity| {
+            try_roll_item_for_slot(
+                &mut rng,
+                1,
+                8,
+                t.slot,
+                rarity,
+                std::slice::from_ref(t),
+                &pool,
+            )
+        };
+        let plain = roll(&base, ItemRarity::Common).unwrap();
+        assert_eq!(plain.affixes.len(), 1);
+        for _ in 0..8 {
+            let item = roll(&base, ItemRarity::Rare).unwrap();
+            assert_eq!(
+                item.affixes.iter().map(|m| m.power_sno).collect::<Vec<_>>(),
+                [501, 502]
+            );
+            assert!(item.affixes.iter().all(|m| (10.0..=20.).contains(&m.value)));
+        }
+        base.intrinsic.push(AffixModifier {
+            attribute: 1148,
+            param: -1,
+            kind: AffixKind::BleedChancePct,
+            min: 50.,
+            max: 50.,
+        });
+        assert!(roll(&base, ItemRarity::Rare).is_none());
     }
 
     #[test]
@@ -3614,6 +3715,56 @@ mod tests {
     }
 
     #[test]
+    fn salvage_rules_share_single_and_bulk_credits_and_return_gems() {
+        for bad in [
+            "salvage 5 1 1 1 1 1",
+            "salvage 1 0 0 0 0 0",
+            "salvage 0 1 -2 3 4 5",
+            "salvage 3 1 2 3 4",
+            "salvage 1 1 1 1 1 1\nsalvage 1 1 2 3 4 5",
+        ] {
+            assert!(DropPolicy::parse(&format!("{OLD_WEIGHTS}\n{bad}")).is_err());
+        }
+        let p = DropPolicy::parse(&format!("{OLD_WEIGHTS}\nsalvage 1 1 2 3 4 5")).unwrap();
+        assert_eq!(
+            p.salvage_yield(ItemRarity::Legendary),
+            salvage_yield(ItemRarity::Legendary)
+        );
+        let mut inv = Inventory::new();
+        let mut item = try_roll_item_for_slot(
+            &mut 1,
+            1,
+            8,
+            EquipSlot::Boots,
+            ItemRarity::Magic,
+            &[template()],
+            &[],
+        )
+        .unwrap();
+        item.gems.push("ruby".into());
+        inv.add_to_bag(item.clone());
+        inv.add_to_bag(item);
+        let mut individual = inv.clone();
+        for _ in 0..2 {
+            individual.salvage_with_policy(0, &p).unwrap();
+        }
+        let (n, total) = inv.salvage_bulk_with_policy(&p);
+        assert_eq!(n, 2);
+        assert_eq!(inv, individual);
+        assert_eq!(inv.gem_count("ruby"), 2);
+        assert_eq!(
+            total,
+            CraftingMaterials {
+                reusable_parts: 2,
+                arcane_dust: 4,
+                veiled_crystal: 6,
+                forgotten_soul: 8,
+                deaths_breath: 10
+            }
+        );
+    }
+
+    #[test]
     fn policy_selects_only_configured_and_eligible_stock() {
         let text = "slots 0 0 0 0 0 0 0 0 1 0 0 0 0\nnormal 1 0 0 0 0\nelite 0 0 1 0 0\nvendor 8 0 1 0 0 0\nvendor 2 0 0 1 0 0";
         let policy = DropPolicy::parse(text).unwrap();
@@ -3726,6 +3877,7 @@ mod tests {
             armor: 0.0,
             armor_delta: 0.0,
             type_hashes: Vec::new(),
+            intrinsic: vec![],
             usable: true,
         }];
         let before = DerivedStats::compute(1, &inv, 12704);

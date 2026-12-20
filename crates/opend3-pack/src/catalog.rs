@@ -37,6 +37,7 @@ const MAX_PACKED_WEAPON_APPS: usize = 12;
 pub const TAG_LOOT_POLICY: [u8; 4] = *b"LOOT";
 pub const TAG_ITEMS: [u8; 4] = *b"ITM2";
 const LEGACY_ITEMS: [u8; 4] = *b"ITEM";
+const TAG_INTRINSIC: [u8; 4] = *b"IATR";
 /// Affixes from data.
 pub const TAG_AFFIXES: [u8; 4] = *b"AFX2";
 const LEGACY_AFFIXES: [u8; 4] = *b"AFFX";
@@ -63,6 +64,7 @@ pub const TAG_STORY: [u8; 4] = *b"STRY";
 pub const TAG_LORE: [u8; 4] = *b"LORE";
 pub const TAG_BOSSES: [u8; 4] = *b"BOSS";
 pub const TAG_GIZMOS: [u8; 4] = *b"GZMO";
+const TAG_TRIGGER_VOLUMES: [u8; 4] = *b"QTRG";
 pub const TAG_LIGHTS: [u8; 4] = *b"LGHT";
 pub const TAG_WEATHER: [u8; 4] = *b"WTHR";
 pub const TAG_PARTICLES: [u8; 4] = *b"PART";
@@ -116,6 +118,7 @@ pub struct PackedItemTemplate {
     pub armor_delta: f32,
     /// Item type GBID and its ancestors.
     pub type_hashes: Vec<i32>,
+    pub intrinsic: Vec<AffixModifier>,
     /// Eligible stat template even if the model is unavailable.
     pub usable: bool,
 }
@@ -310,6 +313,8 @@ pub struct PackedGizmo {
     /// Non-finite when the runtime places it (stitched areas).
     pub pos: [f32; 3],
     pub app_sno: i32,
+    /// Empty for manual interactions and legacy catalogs.
+    pub volumes: Vec<crate::trigger::TriggerVolume>,
 }
 
 impl PackedGizmo {
@@ -456,6 +461,31 @@ pub struct CatalogPack {
     sections: BTreeMap<[u8; 4], Vec<u8>>,
 }
 
+fn write_modifiers(w: &mut BinWriter, mods: &[AffixModifier]) {
+    w.write_u8(u8::try_from(mods.len()).expect("too many modifiers"));
+    for m in mods {
+        w.write_i32(m.attribute);
+        w.write_i32(m.param);
+        w.write_u8(m.kind as u8);
+        w.write_f32(m.min);
+        w.write_f32(m.max);
+    }
+}
+
+fn read_modifiers(r: &mut BinReader<'_>) -> Option<Vec<AffixModifier>> {
+    let mut mods = Vec::new();
+    for _ in 0..r.read_u8().ok()? {
+        mods.push(AffixModifier {
+            attribute: r.read_i32().ok()?,
+            param: r.read_i32().ok()?,
+            kind: AffixKind::from_u8(r.read_u8().ok()?)?,
+            min: r.read_f32().ok()?,
+            max: r.read_f32().ok()?,
+        });
+    }
+    (mods.is_empty() || AffixModifier::is_valid_row(&mods)).then_some(mods)
+}
+
 impl CatalogPack {
     pub fn set_section(&mut self, tag: [u8; 4], bytes: Vec<u8>) {
         self.sections.insert(tag, bytes);
@@ -542,6 +572,21 @@ impl CatalogPack {
             w.write_bool(it.usable);
         }
         self.set_section(TAG_ITEMS, w.into_bytes());
+        // A sparse companion keeps the legacy ITM2 layout. A reordered or
+        // stale entry cannot attach effects to the wrong template.
+        let mut extra = BinWriter::with_capacity(512);
+        let count = items.iter().filter(|it| !it.intrinsic.is_empty()).count();
+        extra.write_u32(count as u32);
+        for (index, item) in items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| !it.intrinsic.is_empty())
+        {
+            extra.write_u32(index as u32);
+            extra.write_str(&item.id);
+            write_modifiers(&mut extra, &item.intrinsic);
+        }
+        self.set_section(TAG_INTRINSIC, extra.into_bytes());
     }
 
     pub fn set_affixes(&mut self, rows: &[PackedAffix]) {
@@ -560,14 +605,7 @@ impl CatalogPack {
             for &t in a.item_types.iter().take(255) {
                 w.write_i32(t);
             }
-            w.write_u8(u8::try_from(a.modifiers.len()).expect("too many affix modifiers"));
-            for m in &a.modifiers {
-                w.write_i32(m.attribute);
-                w.write_i32(m.param);
-                w.write_u8(m.kind as u8);
-                w.write_f32(m.min);
-                w.write_f32(m.max);
-            }
+            write_modifiers(&mut w, &a.modifiers);
         }
         self.set_section(TAG_AFFIXES, w.into_bytes());
     }
@@ -592,25 +630,11 @@ impl CatalogPack {
             for _ in 0..n {
                 item_types.push(r.read_i32().ok()?);
             }
-            let mut modifiers = Vec::new();
-            if current.is_some() {
-                for _ in 0..r.read_u8().ok()? {
-                    let m = AffixModifier {
-                        attribute: r.read_i32().ok()?,
-                        param: r.read_i32().ok()?,
-                        kind: AffixKind::from_u8(r.read_u8().ok()?)?,
-                        min: r.read_f32().ok()?,
-                        max: r.read_f32().ok()?,
-                    };
-                    if !m.is_valid() {
-                        return None;
-                    }
-                    modifiers.push(m);
-                }
-                if !modifiers.is_empty() && !AffixModifier::is_valid_row(&modifiers) {
-                    return None;
-                }
-            }
+            let modifiers = if current.is_some() {
+                read_modifiers(r)?
+            } else {
+                Vec::new()
+            };
             Some(PackedAffix {
                 modifiers,
                 id,
@@ -813,6 +837,9 @@ impl CatalogPack {
         let Ok(n) = r.read_u32() else {
             return Vec::new();
         };
+        if n as usize > r.remaining() / 24 {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(n as usize);
         for _ in 0..n {
             let Ok(id) = r.read_str() else { break };
@@ -858,8 +885,34 @@ impl CatalogPack {
                 armor,
                 armor_delta,
                 type_hashes,
+                intrinsic: vec![],
                 usable,
             });
+        }
+        if let Some(buf) = self.section(TAG_INTRINSIC) {
+            let mut r = BinReader::new(buf);
+            let Ok(count) = r.read_u32() else {
+                return Vec::new();
+            };
+            if count > n || out.len() != n as usize {
+                return Vec::new();
+            }
+            for _ in 0..count {
+                let Some(item) = r.read_u32().ok().and_then(|i| out.get_mut(i as usize)) else {
+                    return Vec::new();
+                };
+                if !item.intrinsic.is_empty() || r.read_str().ok().as_ref() != Some(&item.id) {
+                    return Vec::new();
+                }
+                let Some(mods) = read_modifiers(&mut r).filter(|m| (1..=16).contains(&m.len()))
+                else {
+                    return Vec::new();
+                };
+                item.intrinsic = mods;
+            }
+            if r.remaining() != 0 {
+                return Vec::new();
+            }
         }
         out
     }
@@ -1377,6 +1430,17 @@ impl CatalogPack {
             w.write_i32(g.app_sno);
         }
         self.set_section(TAG_GIZMOS, w.into_bytes());
+        let mut zones = BinWriter::with_capacity(rows.len() * 16);
+        zones.write_u32(rows.len() as u32);
+        for g in rows {
+            zones.write_str(&g.area_id);
+            zones.write_str(&g.id);
+            zones.write_u32(g.volumes.len() as u32);
+            for z in &g.volumes {
+                z.write(&mut zones);
+            }
+        }
+        self.set_section(TAG_TRIGGER_VOLUMES, zones.into_bytes());
     }
 
     pub fn gizmos(&self) -> Vec<PackedGizmo> {
@@ -1387,6 +1451,13 @@ impl CatalogPack {
         let Ok(n) = r.read_u32() else {
             return Vec::new();
         };
+        if n as usize > r.remaining() / 16 {
+            return Vec::new();
+        }
+        let mut zones = self.section(TAG_TRIGGER_VOLUMES).map(BinReader::new);
+        if zones.as_mut().is_some_and(|z| z.read_u32().ok() != Some(n)) {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(n as usize);
         for _ in 0..n {
             let (Ok(id), Ok(area_id), Ok(name), Ok(px), Ok(py), Ok(pz), Ok(app_sno)) = (
@@ -1398,15 +1469,39 @@ impl CatalogPack {
                 r.read_f32(),
                 r.read_i32(),
             ) else {
-                break;
+                return Vec::new();
             };
+            let mut volumes = Vec::new();
+            if let Some(z) = zones.as_mut() {
+                if z.read_str().ok().as_ref() != Some(&area_id)
+                    || z.read_str().ok().as_ref() != Some(&id)
+                {
+                    return Vec::new();
+                }
+                let Ok(count) = z.read_u32() else {
+                    return Vec::new();
+                };
+                if count as usize > z.remaining() / 21 {
+                    return Vec::new();
+                }
+                for _ in 0..count {
+                    let Some(volume) = crate::trigger::TriggerVolume::read(z) else {
+                        return Vec::new();
+                    };
+                    volumes.push(volume);
+                }
+            }
             out.push(PackedGizmo {
                 id,
                 area_id,
                 name,
                 pos: [px, py, pz],
                 app_sno,
+                volumes,
             });
+        }
+        if r.remaining() != 0 || zones.is_some_and(|z| z.remaining() != 0) {
+            return Vec::new();
         }
         out
     }
@@ -3055,6 +3150,11 @@ pub fn story_actors_to_packed(
             .or_else(|| (!a.label.is_empty()).then(|| a.label.clone()))
             .unwrap_or_else(|| a.id.clone());
         gizmos.push(PackedGizmo {
+            volumes: story
+                .volumes
+                .get(&(a.area_id.clone(), a.id.clone()))
+                .cloned()
+                .unwrap_or_default(),
             id: a.id.clone(),
             area_id: a.area_id.clone(),
             name,
@@ -3117,6 +3217,7 @@ pub fn economy_to_packed(
             armor: it.armor,
             armor_delta: it.armor_delta,
             type_hashes: it.type_hashes.clone(),
+            intrinsic: it.intrinsic.clone(),
             usable: it.usable,
         });
     }
@@ -3223,6 +3324,40 @@ pub(crate) fn snap_to_area_walkable(area: &PackedArea, hint: [f32; 2]) -> [f32; 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trigger_bounds_round_trip_and_cannot_leak_across_areas() {
+        use crate::trigger::{TriggerShape, TriggerVolume};
+        let mut c = CatalogPack::default();
+        let mut g = PackedGizmo {
+            id: "gate".into(),
+            area_id: "room".into(),
+            name: "entry".into(),
+            pos: [0.; 3],
+            app_sno: -1,
+            volumes: vec![TriggerVolume {
+                scene: 42,
+                center: [3., 4., 0.],
+                shape: TriggerShape::Circle(3.),
+            }],
+        };
+        c.set_gizmos(std::slice::from_ref(&g));
+        assert_eq!(c.gizmos(), [g.clone()]);
+        let mut old = CatalogPack::default();
+        old.set_section(TAG_GIZMOS, c.section(TAG_GIZMOS).unwrap().to_vec());
+        assert!(old.gizmos()[0].volumes.is_empty());
+        g.area_id = "other".into();
+        c.set_gizmos(&[g]);
+        old.set_section(
+            TAG_TRIGGER_VOLUMES,
+            c.section(TAG_TRIGGER_VOLUMES).unwrap().to_vec(),
+        );
+        assert!(old.gizmos().is_empty());
+        let mut bad = c.section(TAG_TRIGGER_VOLUMES).unwrap().to_vec();
+        bad.pop();
+        c.set_section(TAG_TRIGGER_VOLUMES, bad);
+        assert!(c.gizmos().is_empty());
+    }
 
     #[test]
     fn encounter_weights_are_paired_with_their_original_area() {
@@ -3376,6 +3511,13 @@ mod tests {
             armor: 0.0,
             armor_delta: 1.25,
             type_hashes: vec![109694, 485534122],
+            intrinsic: vec![AffixModifier {
+                attribute: 1208,
+                param: -1,
+                kind: AffixKind::Strength,
+                min: 1.,
+                max: 5.,
+            }],
             usable: true,
         }]);
         let affix = PackedAffix {
@@ -3448,6 +3590,15 @@ mod tests {
 
         assert_eq!(got.items().len(), 1);
         assert_eq!(got.items()[0].name, "手斧");
+        assert_eq!(got.items()[0].intrinsic, cat.items()[0].intrinsic);
+        assert_eq!(got.items()[0].intrinsic[0].max, 5.);
+        let mut legacy = CatalogPack::default();
+        legacy.set_section(TAG_ITEMS, got.section(TAG_ITEMS).unwrap().to_vec());
+        assert!(legacy.items()[0].intrinsic.is_empty());
+        let mut corrupt = got.section(TAG_INTRINSIC).unwrap().to_vec();
+        corrupt[4] = 1;
+        legacy.set_section(TAG_INTRINSIC, corrupt);
+        assert!(legacy.items().is_empty());
         assert_eq!(got.exp_table(), vec![280, 2700, 4500]);
         assert_eq!(got.monster_levels().len(), 2);
         assert_eq!(got.section(*b"CUST"), Some(b"hello".as_slice()));

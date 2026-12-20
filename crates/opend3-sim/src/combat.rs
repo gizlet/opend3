@@ -96,9 +96,15 @@ pub enum MonsterBehavior {
     Goblin = 8,
     /// Damageable quest scenery with an idle and a destruction clip.
     Destructible = 9,
+    /// Strikes from its placement and waits in idle between attacks.
+    StationaryMelee = 10,
 }
 
 impl MonsterBehavior {
+    pub const fn is_fixed(self) -> bool {
+        matches!(self, Self::Destructible | Self::StationaryMelee)
+    }
+
     pub const fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::Ranged,
@@ -110,6 +116,7 @@ impl MonsterBehavior {
             7 => Self::Shielded,
             8 => Self::Goblin,
             9 => Self::Destructible,
+            10 => Self::StationaryMelee,
             _ => Self::Melee,
         }
     }
@@ -808,7 +815,7 @@ pub struct MonsterSim {
 
 impl MonsterSim {
     fn can_separate(&self) -> bool {
-        self.immobilize_timer <= 0. && self.behavior != MonsterBehavior::Destructible
+        self.immobilize_timer <= 0. && !self.behavior.is_fixed()
     }
 
     #[inline]
@@ -1522,6 +1529,26 @@ impl CombatWorld {
         if table.is_empty() || count == 0 {
             return;
         }
+        // A caller with no area list must still request stationary actors explicitly.
+        let ambient: Vec<_>;
+        let allowed_indices = if allowed_indices.is_empty()
+            && table
+                .iter()
+                .any(|m| m.behavior == MonsterBehavior::StationaryMelee)
+        {
+            ambient = table
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.behavior != MonsterBehavior::StationaryMelee)
+                .map(|(i, _)| i)
+                .collect();
+            if ambient.is_empty() {
+                return;
+            }
+            &ambient[..]
+        } else {
+            allowed_indices
+        };
         self.wave += 1;
         self.set_minion_pool(table, allowed_indices);
         self.monsters.clear();
@@ -1630,8 +1657,8 @@ impl CombatWorld {
                 }
             };
             let st = table[kind_idx];
-            let is_elite = st.behavior != MonsterBehavior::Destructible
-                && (idx == count.min(4) || (idx > 0 && idx % 9 == 0));
+            let is_elite =
+                !st.behavior.is_fixed() && (idx == count.min(4) || (idx > 0 && idx % 9 == 0));
             let hp_mul = wave_scale * if is_elite { 1.85 } else { 1.0 };
             let dmg_mul = (1.0 + (self.wave.saturating_sub(1) as f32) * 0.14)
                 * if is_elite { 1.35 } else { 1.0 };
@@ -1727,10 +1754,10 @@ impl CombatWorld {
     }
 
     pub fn set_minion_pool(&mut self, table: &[MonsterStats], allowed: &[usize]) {
-        let candidates = table.iter().enumerate().filter(|(i, m)| {
-            m.behavior != MonsterBehavior::Destructible
-                && (allowed.is_empty() || allowed.contains(i))
-        });
+        let candidates = table
+            .iter()
+            .enumerate()
+            .filter(|(i, m)| !m.behavior.is_fixed() && (allowed.is_empty() || allowed.contains(i)));
         self.minion = candidates
             .min_by_key(|(_, m)| (!m.is_skeleton, m.behavior != MonsterBehavior::Melee))
             .map(|(index, m)| (index, *m));
@@ -3039,7 +3066,7 @@ impl CombatWorld {
                             m.slow_timer = m.slow_timer.max(slow_secs * resist);
                             m.slow_frac = m.slow_frac.max(0.40);
                         }
-                        if pull && m.behavior != MonsterBehavior::Destructible {
+                        if pull && !m.behavior.is_fixed() {
                             let (px, py) = norm_xy(hpos[0] - m.pos[0], hpos[1] - m.pos[1]);
                             let mut p = m.pos;
                             slide_move(&self.nav, &mut p, px, py, 6.5 * resist, 1.0);
@@ -3562,7 +3589,7 @@ impl CombatWorld {
             };
             m.hp = (m.hp - eff_dmg).max(0.0);
             m.hit_flash = 0.12;
-            let fixed = m.behavior == MonsterBehavior::Destructible;
+            let fixed = m.behavior.is_fixed();
             if !fixed && m.state == AnimState::Idle {
                 m.state = AnimState::Run;
                 m.state_time = 0.0;
@@ -3925,7 +3952,8 @@ impl CombatWorld {
                 }
                 continue;
             }
-            let rooted = m.immobilize_timer > 0.;
+            let stationary = m.behavior == MonsterBehavior::StationaryMelee;
+            let rooted = stationary || m.immobilize_timer > 0.;
             let disabled = m.fear_timer > 0. || m.blind_timer > 0.;
             // Cancel committed movement as well as preventing new casts. Roots
             // leave stationary attacks available, including a pending volley.
@@ -3933,7 +3961,11 @@ impl CombatWorld {
                 m.charge_timer = 0.;
                 if m.boss_telegraph.is_some_and(|tg| disabled || tg.kind == 2) {
                     m.boss_telegraph = None;
-                    m.state = AnimState::Run;
+                    m.state = if stationary {
+                        AnimState::Idle
+                    } else {
+                        AnimState::Run
+                    };
                     m.state_time = 0.;
                 }
             }
@@ -4426,6 +4458,17 @@ impl CombatWorld {
             }
 
             match m.state {
+                AnimState::Idle if stationary => {
+                    if d <= m.aggro_range && d <= m.attack_range && m.attack_cd <= 0. {
+                        if d > 0.05 {
+                            m.yaw = dy.atan2(dx);
+                        }
+                        m.state = AnimState::Attack1;
+                        m.state_time = 0.;
+                        m.attack_hit_done = false;
+                        wake_points.push([m.pos[0], m.pos[1]]);
+                    }
+                }
                 AnimState::Idle => {
                     if d <= m.aggro_range {
                         m.state = AnimState::Run;
@@ -4443,7 +4486,8 @@ impl CombatWorld {
                     if !m.attack_hit_done && m.state_time >= MONSTER_ATTACK_HIT_TIME / basic.speed()
                     {
                         m.attack_hit_done = true;
-                        if d <= m.attack_range + 2.8 {
+                        // A fixed attacker cannot close a gap during the windup.
+                        if d <= m.attack_range + if stationary { 0. } else { 2.8 } {
                             let vamp = m.affixes.contains(&EliteAffix::Vampiric);
                             hero_hits.push((m.damage * basic.scale(1.), source.for_power(basic)));
                             if vamp {
@@ -4452,7 +4496,11 @@ impl CombatWorld {
                         }
                     }
                     if m.state_time >= MONSTER_ATTACK_DURATION / basic.speed() {
-                        m.state = AnimState::Run;
+                        m.state = if stationary {
+                            AnimState::Idle
+                        } else {
+                            AnimState::Run
+                        };
                         m.state_time = 0.0;
                         m.attack_cd = MONSTER_ATTACK_COOLDOWN / basic.speed();
                     }
@@ -4500,6 +4548,7 @@ impl CombatWorld {
         if !wake_points.is_empty() {
             for m in &mut self.monsters {
                 if m.state == AnimState::Idle
+                    && !m.behavior.is_fixed()
                     && wake_points
                         .iter()
                         .any(|wp| dist2_xy([m.pos[0], m.pos[1]], *wp) <= 16.0 * 16.0)
@@ -4536,7 +4585,7 @@ impl CombatWorld {
             let mut revived_pos = None;
             for m in &mut self.monsters {
                 if !m.is_boss
-                    && m.behavior != MonsterBehavior::Destructible
+                    && !m.behavior.is_fixed()
                     && m.state == AnimState::Death
                     && m.death_timer > 0.5
                     && dist2_xy([m.pos[0], m.pos[1]], [origin[0], origin[1]]) <= 30.0 * 30.0
@@ -5005,9 +5054,14 @@ impl CombatWorld {
             .inventory
             .buy_item(offer)
             .map_err(|e| format!("vendor buy failed: {e}"))?;
-        let (salvaged, _) = self.hero.inventory.salvage_all_common_magic();
+        let (salvaged, _) = self
+            .hero
+            .inventory
+            .salvage_bulk_with_policy(&self.drop_policy);
         if !self.hero.inventory.bag.is_empty() {
-            self.hero.inventory.salvage_from_bag(0);
+            self.hero
+                .inventory
+                .salvage_with_policy(0, &self.drop_policy);
         }
         // Craft the first data recipe of the hero's level, granting its exact cost.
         let recipe = self
@@ -5677,6 +5731,71 @@ mod damage_tests {
         let hp = w.monsters[0].hp;
         w.step_bleeds(5.);
         assert!((hp - w.monsters[0].hp - total).abs() < 0.001);
+    }
+
+    #[test]
+    fn stationary_attacker_requires_an_explicit_encounter() {
+        let mut w = encounter();
+        w.monsters.clear();
+        let table = [MonsterStats {
+            behavior: MonsterBehavior::StationaryMelee,
+            max_hp: 10.,
+            ..Default::default()
+        }];
+        w.set_minion_pool(&table, &[]);
+        w.spawn_wave(&table, 1);
+        assert!(w.monsters.is_empty());
+        w.add_encounter(&table, &[0], 1);
+        assert_eq!(w.monsters.len(), 1);
+        assert!(w.minion.is_none());
+        assert_eq!(w.monsters[0].behavior, MonsterBehavior::StationaryMelee);
+    }
+
+    #[test]
+    fn stationary_melee_uses_only_its_reach_and_never_leaves_its_anchor() {
+        let mut w = encounter();
+        // Packed rosters have a loadout entry even for actors without special powers.
+        w.monster_loadouts = vec![Vec::new()];
+        let m = &mut w.monsters[0];
+        m.behavior = MonsterBehavior::from_u8(10);
+        assert_eq!(m.behavior, MonsterBehavior::StationaryMelee);
+        m.state = AnimState::Idle;
+        m.attack_range = 6.;
+        m.move_speed = 10.;
+        m.attack_cd = 0.;
+        let anchor = m.pos;
+        let hp = w.hero.hp;
+        w.hero.pos[0] = 48.;
+        w.step_monsters(0.2);
+        assert_eq!(w.monsters[0].state, AnimState::Idle);
+        w.hero.pos[0] = 50.;
+        w.step_monsters(0.01);
+        assert_eq!(w.monsters[0].state, AnimState::Attack1);
+        w.hero.pos[0] = 48.;
+        w.step_monsters(MONSTER_ATTACK_DURATION);
+        assert_eq!(w.hero.hp, hp);
+        assert_eq!(w.monsters[0].state, AnimState::Idle);
+        w.hero.pos[0] = 54.;
+        w.resolve_separation();
+        w.damage_monster(0, 1., [1., 0.], 10., true);
+        w.monsters[0].fear_timer = 0.5;
+        w.step_monsters(0.1);
+        assert_eq!(w.monsters[0].state, AnimState::Idle);
+        assert_eq!(w.monsters[0].pos, anchor);
+        w.step_monsters(MONSTER_ATTACK_COOLDOWN + 0.5);
+        assert_eq!(w.monsters[0].state, AnimState::Attack1);
+        w.step_monsters(MONSTER_ATTACK_HIT_TIME);
+        assert!(w.hero.hp < hp);
+        let after_hit = w.hero.hp;
+        w.step_monsters(MONSTER_ATTACK_DURATION);
+        assert_eq!(w.hero.hp, after_hit);
+        assert_eq!(w.monsters[0].state, AnimState::Idle);
+        assert!(w.enemy_projectiles.is_empty());
+        w.damage_monster(0, 100_000., [1., 0.], 10., true);
+        assert_eq!(w.monsters[0].pos, anchor);
+        assert_eq!(w.monsters[0].state, AnimState::Death);
+        assert_eq!(w.defeated_kinds, [0]);
+        assert_eq!(w.hero.kills, 1);
     }
 
     #[test]
@@ -6494,6 +6613,7 @@ mod tests {
             aps: 1.1,
             armor: 3.,
             armor_delta: 0.625,
+            intrinsic: vec![],
             type_hashes: vec![],
             usable: true,
         }
