@@ -20,6 +20,7 @@ pub mod model;
 pub mod packer;
 pub mod preset;
 pub mod story_io;
+pub mod trigger;
 pub mod ui_atlas;
 pub mod video;
 pub mod world_build;

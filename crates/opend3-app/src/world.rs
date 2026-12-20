@@ -106,6 +106,7 @@ pub(crate) struct AreaMeta {
     props: Vec<PropInstance>,
     portals: Vec<PackedPortal>,
     pub(crate) nav: NavWorld,
+    pub(crate) tiles: Vec<(i32, [f32; 2])>,
 }
 
 fn canonical_area(name: &str) -> String {
@@ -199,6 +200,7 @@ pub(crate) fn prepare_area_with_seed(
                 props,
                 portals,
                 nav,
+                tiles: Vec::new(),
             })
         }
     }
@@ -334,6 +336,11 @@ fn prepare_drlg_area(
         props,
         portals,
         nav,
+        tiles: layout
+            .placements
+            .iter()
+            .map(|p| (p.scene_sno, [p.origin_x, p.origin_y]))
+            .collect(),
     })
 }
 
@@ -520,7 +527,7 @@ fn load_area_from_meta(
     let mut world = CombatWorld::new(meta.nav, meta.area_id.clone(), spawn, existing_hero);
     // Resolve actors once for both interaction hit tests and graphics. A fixed
     // marker may project to a different island in the packed navigation.
-    place_unanchored(npcs, gizmos, &world.area_id, &world.nav, spawn);
+    place_unanchored(npcs, gizmos, &world.area_id, &world.nav, spawn, &meta.tiles);
     {
         for (ni, npc) in npcs.iter().enumerate() {
             if npc.area_id == world.area_id && npc.app_sno > 0 && !npc.placed_at_runtime() {
@@ -935,6 +942,8 @@ pub(crate) fn run_session(
         }
         let mut total_portals = 0usize;
         let mut total_actors = 0usize;
+        let mut available_zones = 0usize;
+        let mut active_zones = 0usize;
         let mut waves = 0usize;
         let mut spawns = 0usize;
         let mut borrowed = 0usize;
@@ -947,7 +956,14 @@ pub(crate) fn run_session(
                 .map_err(|e| format!("{}: {e}", n.id))?;
             let mut npcs = town_npcs_base.clone();
             let mut gizmos = gizmos_base.clone();
-            place_unanchored(&mut npcs, &mut gizmos, &n.id, &meta.nav, sp);
+            let zone_count = |rows: &[PackedGizmo]| {
+                rows.iter()
+                    .filter(|g| g.area_id == n.id && !g.volumes.is_empty())
+                    .count()
+            };
+            available_zones += zone_count(&gizmos);
+            place_unanchored(&mut npcs, &mut gizmos, &n.id, &meta.nav, sp, &meta.tiles);
+            active_zones += zone_count(&gizmos);
             let component = meta
                 .nav
                 .component(sp)
@@ -1013,7 +1029,7 @@ pub(crate) fn run_session(
             }
         }
         println!(
-            "PASS --test-world-graph | walked={} portals={total_portals} actors={total_actors} ambient_waves={waves} borrowed={borrowed} spawned={spawns} kinds={}",
+            "PASS --test-world-graph | walked={} portals={total_portals} actors={total_actors} triggers={active_zones}/{available_zones} ambient_waves={waves} borrowed={borrowed} spawned={spawns} kinds={}",
             nodes.len(), kinds.len()
         );
         return Ok(());
@@ -3011,6 +3027,15 @@ pub(crate) fn run_session(
         );
         world.boss_defeated_ids.clear();
         world.defeated_kinds.clear();
+        // An event can change the step. A second event from that same combat
+        // tick must not also complete the next objective.
+        let ev = ev.or_else(|| {
+            if rk != 0 || ui.is_open() {
+                return None;
+            }
+            let trigger = active_volume(&gizmos, &world, &qlog)?;
+            qlog.on_trigger(&trigger.id)
+        });
         if let Some(ev) = ev {
             if handle_quest_event(&mut world, ev) {
                 if let Some(ref sp) = save_path {
@@ -5517,6 +5542,7 @@ fn convert_item_templates(packed: &[PackedItemTemplate]) -> Vec<ItemTemplate> {
             armor: p.armor,
             armor_delta: p.armor_delta,
             type_hashes: p.type_hashes.clone(),
+            intrinsic: p.intrinsic.clone(),
             usable: p.usable,
         })
         .collect()
@@ -6042,6 +6068,23 @@ fn emit_combat_particles(
     }
 }
 
+/// Only a live, typed trigger in the current area may react to movement.
+/// The input driver calls this same selector after simulation ticks.
+pub(crate) fn active_volume<'a>(
+    gizmos: &'a [PackedGizmo],
+    world: &CombatWorld,
+    log: &QuestLog,
+) -> Option<&'a PackedGizmo> {
+    if !world.hero.is_alive() || log.current_dialogue_line().is_some() {
+        return None;
+    }
+    gizmos.iter().find(|g| {
+        g.area_id == world.area_id
+            && g.volumes.iter().any(|v| v.contains(world.hero.pos))
+            && log.wants_trigger(&g.id)
+    })
+}
+
 fn find_nearby_gizmo<'a>(
     gizmos: &'a [PackedGizmo],
     area_id: &str,
@@ -6052,7 +6095,10 @@ fn find_nearby_gizmo<'a>(
     let mut best = None;
     let mut best_d2 = max_dist * max_dist;
     for g in gizmos {
-        if g.area_id != area_id || !log.wants_gizmo(&g.id) {
+        if g.area_id != area_id
+            || !log.wants_gizmo(&g.id)
+            || (!g.volumes.is_empty() && log.wants_trigger(&g.id))
+        {
             continue;
         }
         let d2 = (g.pos[0] - pos[0]).powi(2) + (g.pos[1] - pos[1]).powi(2);
@@ -6209,6 +6255,7 @@ pub(crate) fn place_unanchored(
     area_id: &str,
     nav: &NavWorld,
     spawn: [f32; 3],
+    tiles: &[(i32, [f32; 2])],
 ) {
     let mut actors = npcs
         .iter_mut()
@@ -6239,6 +6286,28 @@ pub(crate) fn place_unanchored(
             };
             if let Some(point) = component.nearest(hint) {
                 *pos = point;
+            }
+        }
+    }
+    // The objective must actually have a reachable point in its original
+    // bounds. Keep the manual fallback on layouts where no such tile exists.
+    for gizmo in gizmos
+        .iter_mut()
+        .filter(|g| g.area_id == area_id && !g.volumes.is_empty())
+    {
+        for zone in std::mem::take(&mut gizmo.volumes) {
+            let local = tiles
+                .iter()
+                .filter(|(scene, _)| *scene == zone.scene)
+                .map(|(_, offset)| zone.translated(*offset));
+            for volume in (zone.scene == -1).then_some(zone).into_iter().chain(local) {
+                let [x, y, _] = volume.center;
+                if let Some(point) = component.nearest_where([x, y], |p| volume.contains(p)) {
+                    if gizmo.volumes.is_empty() {
+                        gizmo.pos = point;
+                    }
+                    gizmo.volumes.push(volume);
+                }
             }
         }
     }

@@ -6,6 +6,23 @@ use opend3_sim::items::{
 };
 use std::collections::HashMap;
 
+fn verify_intrinsic(item: &ItemInstance, template: &ItemTemplate) -> Result<(), String> {
+    let count = template.intrinsic.len();
+    let ok = item.affixes.len() >= count
+        && template.intrinsic.iter().zip(&item.affixes).all(|(m, a)| {
+            m.kind == a.kind
+                && (m.min..=m.max).contains(&a.value)
+                && a.power_sno == if m.kind.targets_power() { m.param } else { -1 }
+        });
+    if !ok {
+        return Err(format!(
+            "{}: missing or out-of-range intrinsic attribute",
+            template.id
+        ));
+    }
+    Ok(())
+}
+
 fn verify_roll(
     item: &ItemInstance,
     level: u32,
@@ -27,7 +44,8 @@ fn verify_roll(
             t.id
         ));
     }
-    for af in &item.affixes {
+    verify_intrinsic(item, t)?;
+    for af in &item.affixes[t.intrinsic.len()..] {
         let valid = affixes.iter().any(|d| {
             (d.ilvl_min..=d.ilvl_max).contains(&item.item_level)
                 && (!d.legendary_only || item.rarity >= ItemRarity::Set)
@@ -70,6 +88,63 @@ pub fn verify(
     let table: HashMap<_, _> = items.iter().map(|t| (t.id.as_str(), t)).collect();
     if table.len() != items.len() {
         return Err("duplicate item ids".into());
+    }
+    let mut intrinsic_rows = 0;
+    let mut intrinsic_rng = 1619;
+    for t in items.iter().filter(|t| !t.intrinsic.is_empty()) {
+        let level = u32::from(t.item_level.max(t.req_level));
+        let instance = try_roll_item_for_slot(
+            &mut intrinsic_rng,
+            1,
+            level,
+            t.slot,
+            t.rarity_hint,
+            std::slice::from_ref(t),
+            affixes,
+        )
+        .ok_or_else(|| format!("{}: intrinsic template did not roll", t.id))?;
+        verify_roll(&instance, level, &table, affixes)?;
+        intrinsic_rows += 1;
+    }
+    let mut salvage_tiers = 0;
+    for rarity in [
+        ItemRarity::Common,
+        ItemRarity::Magic,
+        ItemRarity::Rare,
+        ItemRarity::Set,
+        ItemRarity::Legendary,
+    ] {
+        let Some(t) = items
+            .iter()
+            .find(|t| t.usable && (t.rarity_hint == rarity || t.rarity_hint < ItemRarity::Set))
+        else {
+            return Err("no salvage input".into());
+        };
+        let level = u32::from(t.item_level.max(t.req_level));
+        let Some(input) = try_roll_item_for_slot(
+            &mut intrinsic_rng,
+            1,
+            level,
+            t.slot,
+            rarity,
+            std::slice::from_ref(t),
+            affixes,
+        ) else {
+            return Err("salvage input unavailable".into());
+        };
+        let mut inv = Inventory::new();
+        inv.materials = CraftingMaterials::default();
+        if !inv.add_to_bag(input) {
+            return Err("salvage input rejected".into());
+        }
+        let (_, received) = inv.salvage_with_policy(0, policy).ok_or("salvage failed")?;
+        if !inv.bag.is_empty()
+            || received != policy.salvage_yield(rarity)
+            || inv.materials != received
+        {
+            return Err("salvage payout mismatch".into());
+        }
+        salvage_tiers += 1;
     }
     let mut rolled = 0;
     let mut offered = 0;
@@ -144,6 +219,10 @@ pub fn verify(
                     && inv.gold == 0
                     && inv.gems.is_empty() =>
             {
+                let template = table
+                    .get(it.template_id.as_str())
+                    .ok_or("missing crafted template")?;
+                verify_intrinsic(&it, template)?;
                 upgrades += usize::from(!r.equipment_cost.is_empty());
             }
             Ok(_) => bad.push(format!("{}: output or payment mismatch", r.id)),
@@ -189,6 +268,6 @@ pub fn verify(
             bad.iter().take(12).cloned().collect::<Vec<_>>().join(", ")
         ));
     }
-    println!("PASS --test-economy | catalog_items={} affixes={} rolls={rolled} offers={offered} crafted={} upgrades={upgrades} combines={} socket_checks={effects}",items.len(),affixes.len(),recipes.len(),combines.len());
+    println!("PASS --test-economy | catalog_items={} affixes={} rolls={rolled} offers={offered} crafted={} upgrades={upgrades} combines={} socket_checks={effects} intrinsic_rows={intrinsic_rows} salvage_tiers={salvage_tiers}",items.len(),affixes.len(),recipes.len(),combines.len());
     Ok(())
 }

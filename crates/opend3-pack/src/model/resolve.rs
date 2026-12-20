@@ -162,6 +162,55 @@ fn similarity(sig: &BTreeSet<String>, fam: &BTreeSet<String>, idf: &HashMap<Stri
     hit / (nf * ns).max(1e-6)
 }
 
+// A fixed room can share its tileset with a procedural dungeon. Require every
+// distinct arrival in one original room and a return to an incoming marker.
+fn fixed_arrival_room<'a>(
+    scenes: &'a [SceneEntry],
+    family: &str,
+    world: i32,
+    la: i32,
+    expected: &[i32],
+) -> Option<&'a SceneEntry> {
+    if expected.len() < 2 {
+        return None;
+    }
+    let mut rooms = scenes.iter().filter(|s| {
+        !s.variant
+            && s.grid.is_none()
+            && s.buildable()
+            && (s.family == family
+                || s.family
+                    .strip_prefix(family)
+                    .is_some_and(|tail| tail.starts_with('_')))
+            && expected
+                .iter()
+                .all(|id| s.starts.iter().any(|st| st.id == *id))
+    });
+    let room = rooms.next()?;
+    if rooms.next().is_some() {
+        return None;
+    }
+    let paired = scenes.iter().any(|source| {
+        !source.variant
+            && source.sno != room.sno
+            && (source.buildable()
+                || (source.grid.is_some() && source.appearance_sno > 0 && source.nav_exits != 0))
+            && source.portals.iter().any(|p| {
+                p.dest_world == world
+                    && p.dest_level_area == la
+                    && expected.contains(&p.dest_start_id)
+            })
+            && room.portals.iter().any(|back| {
+                back.dest_world > 0
+                    && back.dest_world != world
+                    && back.dest_level_area > 0
+                    && back.dest_start_id >= 0
+                    && source.starts.iter().any(|st| st.id == back.dest_start_id)
+            })
+    });
+    paired.then_some(room)
+}
+
 impl DataModel {
     /// Rank tileset families for a `(World, LevelArea)` by how well their names match the
     /// area's signals. Copies (`p76_`, `ls_`, ...) only count when no original exists.
@@ -377,7 +426,11 @@ impl DataModel {
         }
         for mut theme in ranked.into_iter().take(6) {
             if let Some((mut kind, mut tiles)) = self.layout_theme_for(&theme.family, &expected) {
-                if !expected.is_empty()
+                let arrival = if matches!(kind, AreaLayoutKind::Stitched { .. })
+                    && self.worlds.get(&world).is_some_and(|w| !w.is_generated)
+                {
+                    fixed_arrival_room(&self.scenes.scenes, &theme.family, world, la, &expected)
+                } else if !expected.is_empty()
                     && !matches!(kind, AreaLayoutKind::Stitched { .. })
                     && !tiles.iter().any(|tile| {
                         self.scenes
@@ -385,19 +438,22 @@ impl DataModel {
                             .is_some_and(|s| s.starts.iter().any(|st| expected.contains(&st.id)))
                     })
                 {
-                    if let Some(scene) = self.reciprocal_arrival(world, la) {
-                        theme = ThemeMatch {
-                            family: scene.family.clone(),
-                            score: 0.0,
-                        };
-                        kind = AreaLayoutKind::Single;
-                        tiles = vec![PlanTile {
-                            scene_sno: scene.sno,
-                            origin: [0.0, 0.0],
-                            exits: scene.nav_exits,
-                            role: scene.role,
-                        }];
-                    }
+                    self.reciprocal_arrival(world, la)
+                } else {
+                    None
+                };
+                if let Some(scene) = arrival {
+                    theme = ThemeMatch {
+                        family: scene.family.clone(),
+                        score: 0.0,
+                    };
+                    kind = AreaLayoutKind::Single;
+                    tiles = vec![PlanTile {
+                        scene_sno: scene.sno,
+                        origin: [0.0, 0.0],
+                        exits: scene.nav_exits,
+                        role: scene.role,
+                    }];
                 }
                 let id = self
                     .name(la)
@@ -530,6 +586,62 @@ fn prefer_originals(v: Vec<&SceneEntry>) -> Vec<&SceneEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_room_requires_unique_complete_arrivals_and_a_return() {
+        use super::super::{PortalMarker, StartMarker};
+        let scene = |sno, family: &str, ids: &[i32], world, area, start| SceneEntry {
+            sno,
+            name: family.into(),
+            family: family.into(),
+            variant: false,
+            squares: (16, 16),
+            appearance_sno: 1,
+            walkable: 256,
+            name_exits: 0,
+            nav_exits: 0,
+            role: SceneRole::Normal,
+            grid: None,
+            marker_sets: vec![],
+            placements: vec![],
+            starts: ids
+                .iter()
+                .map(|&id| StartMarker {
+                    actor_sno: 1,
+                    id,
+                    pos: [1.; 3],
+                })
+                .collect(),
+            portals: vec![PortalMarker {
+                actor_sno: 2,
+                pos: [1.; 3],
+                dest_world: world,
+                dest_level_area: area,
+                dest_start_id: start,
+                quest_range: -1,
+            }],
+        };
+        let mut scenes = vec![
+            scene(1, "bridge", &[8], 10, 20, 7),
+            scene(2, "cave_exit", &[7], 10, 20, 5),
+            scene(3, "cave_room", &[5, 7], 11, 21, 8),
+        ];
+        let pick = |scenes: &[SceneEntry], ids: &[i32]| {
+            fixed_arrival_room(scenes, "cave", 10, 20, ids).map(|s| s.sno)
+        };
+        assert_eq!(pick(&scenes, &[5, 7]), Some(3));
+        assert_eq!(pick(&scenes, &[7]), None);
+        assert_eq!(pick(&scenes, &[5, 7, 9]), None);
+        scenes[0].portals[0].dest_world = 12;
+        assert_eq!(pick(&scenes, &[5, 7]), None);
+        scenes[0].portals[0].dest_world = 10;
+        scenes.push(scene(4, "cave_other", &[5, 7], 11, 21, 8));
+        assert_eq!(pick(&scenes, &[5, 7]), None);
+        scenes[3].variant = true;
+        assert_eq!(pick(&scenes, &[5, 7]), Some(3));
+        scenes[2].grid = Some((1, 1));
+        assert_eq!(pick(&scenes, &[5, 7]), None);
+    }
 
     #[test]
     fn family_prefix_needs_the_full_world_identity() {

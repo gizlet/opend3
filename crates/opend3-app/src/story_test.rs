@@ -80,8 +80,15 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 /// No jumps or position edits. Each segment goes through the same movement and
 /// collision logic as gameplay. A blocked segment is a failure, not a teleport.
-fn walk_to(world: &mut CombatWorld, dest: [f32; 3]) -> Result<usize, String> {
+fn walk_to(
+    world: &mut CombatWorld,
+    dest: [f32; 3],
+    stop: impl Fn(&CombatWorld) -> bool,
+) -> Result<usize, String> {
     let mut ticks = 0;
+    if stop(world) {
+        return Ok(0);
+    }
     let path = world.nav.walk_route(world.hero.pos, dest)?;
     for waypoint in path {
         for _ in 0..120 {
@@ -102,6 +109,9 @@ fn walk_to(world: &mut CombatWorld, dest: [f32; 3]) -> Result<usize, String> {
                 ..Default::default()
             });
             ticks += 1;
+            if stop(world) {
+                return Ok(ticks);
+            }
         }
         if distance(world.hero.pos, waypoint) >= 0.05
             || !world.nav.is_walkable(world.hero.pos[0], world.hero.pos[1])
@@ -220,11 +230,15 @@ pub(crate) fn test_roster(
     let mut graphics = 0;
     let mut with_skills = 0;
     let mut destructibles = 0;
+    let mut stationary = 0;
     for (idx, actor) in roster.iter().enumerate() {
         let fixed = stats[idx].behavior == opend3_sim::combat::MonsterBehavior::Destructible;
         let required: &[usize] = if fixed {
             destructibles += 1;
             &[ANIM_IDLE, ANIM_DEATH]
+        } else if stats[idx].behavior == opend3_sim::combat::MonsterBehavior::StationaryMelee {
+            stationary += 1;
+            &[ANIM_IDLE, ANIM_ATTACK1, ANIM_DEATH]
         } else {
             &[ANIM_IDLE, ANIM_RUN, ANIM_ATTACK1, ANIM_DEATH]
         };
@@ -255,7 +269,7 @@ pub(crate) fn test_roster(
         with_skills += usize::from(!loadouts[idx].is_empty());
     }
     let total = roster.len();
-    let report = format!("--test-roster | actors={total} matching_deaths={victories} visual_cycles={graphics} with_skills={with_skills} destructibles={destructibles}");
+    let report = format!("--test-roster | actors={total} matching_deaths={victories} visual_cycles={graphics} with_skills={with_skills} destructibles={destructibles} stationary={stationary}");
     if victories != total || graphics != total {
         return Err(report);
     }
@@ -301,7 +315,14 @@ impl Driver<'_> {
                 Some(spawn) if meta.nav.is_walkable(spawn[0], spawn[1]) => {
                     self.npcs = self.npcs_base.to_vec();
                     self.gizmos = self.gizmos_base.to_vec();
-                    place_unanchored(&mut self.npcs, &mut self.gizmos, area, &meta.nav, spawn);
+                    place_unanchored(
+                        &mut self.npcs,
+                        &mut self.gizmos,
+                        area,
+                        &meta.nav,
+                        spawn,
+                        &meta.tiles,
+                    );
                     if let Err(e) = meta
                         .nav
                         .component(spawn)
@@ -404,7 +425,7 @@ impl Driver<'_> {
                 })
                 .ok_or_else(|| format!("{id} is shadowed by another target in {area}"))?
         };
-        let ticks = walk_to(&mut self.world, target)?;
+        let ticks = walk_to(&mut self.world, target, |_| false)?;
         if !crate::world::can_interact(&self.world) {
             return Err(format!("{id} in {area}: interaction blocked by combat"));
         }
@@ -570,6 +591,33 @@ impl Driver<'_> {
         }
         if self.area != area || !self.t.problems.is_empty() {
             return None;
+        }
+        if o.kind == ObjectiveKind::Trigger {
+            if let Some(gizmo) = self
+                .gizmos
+                .iter()
+                .find(|g| g.id == gid && g.area_id == area && !g.volumes.is_empty())
+            {
+                let inside =
+                    |w: &CombatWorld| crate::world::active_volume(&self.gizmos, w, qlog).is_some();
+                let ticks = match walk_to(&mut self.world, gizmo.pos, inside) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.t.problems.push(e);
+                        return None;
+                    }
+                };
+                let Some(hit) = crate::world::active_volume(&self.gizmos, &self.world, qlog) else {
+                    self.t
+                        .problems
+                        .push(format!("no volume entered at {gid} in {area}"));
+                    return None;
+                };
+                *self.t.actions.entry("walk_ticks").or_default() += ticks;
+                *self.t.actions.entry("entered_trigger").or_default() += 1;
+                println!("  volume {} @ {} ticks={ticks}", hit.id, area);
+                return qlog.on_trigger(&hit.id);
+            }
         }
         if matches!(
             o.kind,
@@ -973,11 +1021,12 @@ mod tests {
             name: String::new(),
             pos,
             app_sno: 0,
+            volumes: vec![],
         };
         let authored = [1.1, 0.6, 4.];
         let mut gizmos = [gizmo(authored), gizmo([f32::NAN; 3]), gizmo([90., 1., 4.])];
         assert!(validate_actors(&component, "a", &npcs, &[]).is_err());
-        place_unanchored(&mut npcs, &mut gizmos, "a", &nav, spawn);
+        place_unanchored(&mut npcs, &mut gizmos, "a", &nav, spawn, &[]);
         assert_eq!(validate_actors(&component, "a", &npcs, &gizmos).unwrap(), 4);
         assert_eq!(gizmos[0].pos, authored);
         assert_eq!(npcs[0].pos, [3.75, 1.25, 4.]);
@@ -1043,6 +1092,100 @@ mod tests {
         world.monster_loadouts = vec![vec![], vec![]];
         world.add_encounter(&table, &[1], count);
         world
+    }
+
+    #[test]
+    fn movement_enters_only_the_active_reachable_instance_of_a_trigger() {
+        use crate::world::active_volume;
+        use opend3_pack::trigger::{TriggerShape, TriggerVolume};
+        use opend3_sim::story::{Objective, ObjectiveSet, Quest, Step};
+        let mut world = encounter(0, 1.);
+        let start = world.hero.pos;
+        let mut log = QuestLog::new(Story {
+            quests: vec![Quest {
+                id: "q".into(),
+                sno: 1,
+                act: 1,
+                title: "q".into(),
+                description: String::new(),
+                first_step: 1,
+                steps: vec![Step {
+                    id: 1,
+                    title: "step".into(),
+                    area: "test".into(),
+                    sets: vec![ObjectiveSet {
+                        next_step: -1,
+                        objectives: vec![Objective {
+                            id: 1,
+                            kind: ObjectiveKind::Trigger,
+                            target: "arch".into(),
+                            area: "test".into(),
+                            needed: 1,
+                            optional: false,
+                            approximation: String::new(),
+                            conversation: -1,
+                            text: String::new(),
+                        }],
+                    }],
+                }],
+            }],
+            conversations: vec![],
+        });
+        log.on_enter_area("test");
+        let zone = TriggerVolume {
+            scene: 8,
+            center: [5., 5., 0.],
+            shape: TriggerShape::Circle(4.),
+        };
+        let gz = PackedGizmo {
+            id: "arch".into(),
+            area_id: "test".into(),
+            name: "arch".into(),
+            app_sno: -1,
+            pos: [f32::NAN; 3],
+            volumes: vec![zone],
+        };
+        let mut missing = [gz.clone()];
+        place_unanchored(
+            &mut [],
+            &mut missing,
+            "test",
+            &world.nav,
+            start,
+            &[(7, [10., 10.])],
+        );
+        assert!(missing[0].volumes.is_empty());
+        let mut placed = [gz];
+        place_unanchored(
+            &mut [],
+            &mut placed,
+            "test",
+            &world.nav,
+            start,
+            &[(8, [10., 10.]), (8, [500., 1.])],
+        );
+        assert_eq!(placed[0].volumes.len(), 1);
+        assert_eq!(placed[0].volumes[0].center, [15., 15., 0.]);
+        assert!(active_volume(&placed, &world, &log).is_none());
+        let ticks = walk_to(&mut world, placed[0].pos, |w| {
+            active_volume(&placed, w, &log).is_some()
+        })
+        .unwrap();
+        assert!(ticks > 0);
+        assert!(interaction_at(&[], &placed, "test", world.hero.pos, &log).is_none());
+        assert!(active_volume(&placed, &world, &log).is_some());
+        world.hero.hp = 0.;
+        assert!(active_volume(&placed, &world, &log).is_none());
+        world.hero.hp = 1.;
+        log.on_enter_area("other");
+        assert!(active_volume(&placed, &world, &log).is_none());
+        log.on_enter_area("test");
+        assert!(matches!(
+            log.on_trigger("arch"),
+            Some(QuestEvent::QuestCompleted { .. })
+        ));
+        assert!(active_volume(&placed, &world, &log).is_none());
+        assert!(log.on_trigger("arch").is_none());
     }
 
     #[test]

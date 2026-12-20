@@ -17,6 +17,7 @@ use super::quests::{
     StepPlan,
 };
 use super::{AreaLayoutKind, DataModel};
+use crate::trigger::TriggerVolume;
 
 /// Monsters per "kill the group" objective.
 pub const WAVE_SIZE: u32 = 5;
@@ -60,6 +61,8 @@ pub struct StoryBuild {
     pub npcs: Vec<StoryActor>,
     pub gizmos: Vec<StoryActor>,
     pub voices: Vec<VoiceRef>,
+    /// (area, exact trigger key) to one or more fixed or tile-relative bounds.
+    pub volumes: BTreeMap<(String, String), Vec<TriggerVolume>>,
     pub stats: StoryStats,
 }
 
@@ -70,13 +73,15 @@ pub fn actor_id(model: &DataModel, actor_sno: i32) -> String {
 
 /// Where an actor stands: area id and, for fixed layouts, its position.
 type Placement = (String, Option<[f32; 3]>);
-type TriggerPlacement = (String, Option<[f32; 3]>, i32);
+type TriggerPlacement = (String, Option<[f32; 3]>, i32, Option<TriggerVolume>);
 
 struct Places {
     /// actor sno → (area id, position when the area has a fixed layout).
     by_actor: HashMap<i32, Vec<Placement>>,
     /// Fixed actor placements starting at an explicit (quest, step, actor).
     by_step: HashMap<(i32, i32, i32), Vec<Placement>>,
+    /// Fixed markers whose quest range ends at this exact step.
+    ending: HashMap<(i32, i32), Vec<(i32, String)>>,
     /// scene sno → area id.
     by_scene: HashMap<i32, Vec<String>>,
     /// area id → neighbour ids.
@@ -126,6 +131,7 @@ impl Places {
         let mut by_actor: HashMap<i32, Vec<Placement>> = HashMap::new();
         let mut by_scene: HashMap<i32, Vec<String>> = HashMap::new();
         let mut by_step: HashMap<_, Vec<Placement>> = HashMap::new();
+        let mut ending: HashMap<_, Vec<_>> = HashMap::new();
         let mut ranges = HashMap::new();
         let mut links = HashMap::new();
         for n in &graph.nodes {
@@ -173,6 +179,14 @@ impl Places {
                                 n.plan.id.clone(),
                                 (!stitched).then_some(pos),
                                 marker.sno_id,
+                                model.name(marker.sno_id).and_then(|name| {
+                                    TriggerVolume::from_marker(
+                                        name,
+                                        marker,
+                                        pos,
+                                        if stitched { scene } else { -1 },
+                                    )
+                                }),
                             ));
                         }
                         if stitched {
@@ -192,7 +206,13 @@ impl Places {
                                     .map(|raw| quests::encounter_ranges(&raw))
                                     .unwrap_or_default()
                             });
-                            for &[q, step, _, _] in rows.iter() {
+                            for &[q, step, end_q, end_step] in rows.iter() {
+                                if q > 0 && q == end_q && end_step >= 0 {
+                                    ending
+                                        .entry((q, end_step))
+                                        .or_default()
+                                        .push((marker.sno_id, n.plan.id.clone()));
+                                }
                                 if q > 0 && step >= 0 {
                                     by_step
                                         .entry((q, step, marker.sno_id))
@@ -239,6 +259,7 @@ impl Places {
             groups,
             by_actor,
             by_step,
+            ending,
             by_scene,
             links,
         }
@@ -343,6 +364,15 @@ fn death_condition(o: &ObjectivePlan) -> bool {
         && !name
             .split('_')
             .any(|part| condition_subject(part).is_some())
+}
+
+// A death flag is an inference even with an exact named actor. Only accept
+// a single complete terminal token from an authored quest-range endpoint.
+fn death_subject(key: &str) -> Option<&str> {
+    key.strip_suffix("isdead")
+        .or_else(|| key.strip_suffix("killed"))
+        .or_else(|| key.strip_suffix("dead"))
+        .filter(|name| !name.is_empty() && !name.contains('_') && !name.starts_with("all"))
 }
 
 fn condition_subject(key: &str) -> Option<&str> {
@@ -799,24 +829,51 @@ impl Builder<'_> {
             }
             return obj;
         }
+        if death && o.count == 1 {
+            if let Some(subject) = death_subject(&trigger) {
+                let mut targets = self
+                    .places
+                    .ending
+                    .get(&(q, sp.id))
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(id, area)| {
+                        let m = self
+                            .content
+                            .monsters
+                            .iter()
+                            .find(|m| m.info.actor_sno == *id)?;
+                        (m.id.rsplit('_').next() == Some(subject)
+                            && self.graph.get(area).is_some_and(|n| n.act == act)
+                            && self.places.distance(context, area) != u32::MAX
+                            && super::content::is_enemy(self.arc, &m.info))
+                        .then_some((m, area))
+                    });
+                if let Some((m, area)) = targets.next().filter(|_| targets.next().is_none()) {
+                    obj.kind = ObjectiveKind::KillActor;
+                    obj.target = m.id.clone();
+                    obj.area = area.clone();
+                    obj.approximation =
+                        format!("unique actor at end of quest range for {}", o.trigger);
+                    return obj;
+                }
+            }
+        }
         // The marker name or group hash belongs to the data. Do not infer a
         // location from the text shown to a specific locale or hero class.
         if o.kind == ot::TRIGGER && !trigger.is_empty() {
-            let best = self
-                .places
-                .triggers
-                .get(&trigger)
-                .into_iter()
-                .flatten()
-                .filter(|(a, pos, _)| {
+            let markers = self.places.triggers.get(&trigger).into_iter().flatten();
+            let best = markers
+                .clone()
+                .filter(|(a, pos, _, _)| {
                     (pos.is_some() || a == context)
                         && self.graph.get(a).is_some_and(|n| n.act == act)
                         && self.places.distance(context, a) != u32::MAX
                 })
                 // A current theme pool is weaker evidence than any reachable
                 // fixed marker bearing this exact name.
-                .min_by_key(|(a, pos, _)| (pos.is_none(), self.places.distance(context, a)));
-            if let Some((area, pos, actor)) = best.filter(|_| obj.needed == 1) {
+                .min_by_key(|(a, pos, _, _)| (pos.is_none(), self.places.distance(context, a)));
+            if let Some((area, pos, actor, _)) = best.filter(|_| obj.needed == 1) {
                 obj.kind = ObjectiveKind::Trigger;
                 obj.target = o.trigger.clone();
                 obj.area = area.clone();
@@ -829,6 +886,15 @@ impl Builder<'_> {
                     .iter()
                     .any(|g| g.area_id == *area && g.id == obj.target)
                 {
+                    let volumes: Vec<_> = markers
+                        .filter(|(a, _, _, _)| a == area)
+                        .filter_map(|m| m.3)
+                        .collect();
+                    if !volumes.is_empty() {
+                        self.out
+                            .volumes
+                            .insert((area.clone(), obj.target.clone()), volumes);
+                    }
                     self.out.gizmos.push(StoryActor {
                         id: obj.target.clone(),
                         area_id: area.clone(),
@@ -1449,6 +1515,22 @@ mod tests {
         assert_eq!(log.step_id, 1);
         assert!(log.on_interact_gizmo("FollowGuide").is_some());
         assert_eq!(log.step_id, 5);
+    }
+
+    #[test]
+    fn death_keys_distinguish_a_single_actor_from_group_or_script_events() {
+        assert_eq!(death_subject("guardisdead"), Some("guard"));
+        assert_eq!(death_subject("guardkilled"), Some("guard"));
+        assert_eq!(death_subject("guarddead"), Some("guard"));
+        for name in [
+            "dead",
+            "guardfound",
+            "allguardsdead",
+            "arch_guardkilled",
+            "gate_open",
+        ] {
+            assert!(death_subject(name).is_none());
+        }
     }
 
     #[test]

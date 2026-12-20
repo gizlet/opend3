@@ -676,7 +676,9 @@ pub fn build_pack<P: AsRef<Path>>(
             .round() as u32;
         let aggro = s.map_or(48.0, |s| s.aggro_radius).clamp(42.0, 75.0);
         let reach = m.powers.first().map_or(6.0, |p| p.range);
-        let atk = if ranged {
+        let atk = if m.behavior == opend3_sim::combat::MonsterBehavior::StationaryMelee as u8 {
+            s.map_or(reach, |s| s.attack_range)
+        } else if ranged {
             reach.clamp(24.0, 38.0)
         } else {
             reach.clamp(6.8, 12.0)
@@ -713,7 +715,12 @@ pub fn build_pack<P: AsRef<Path>>(
             anims: m.info.anims,
             max_hp,
             damage,
-            move_speed: 12.0,
+            move_speed: if m.behavior == opend3_sim::combat::MonsterBehavior::StationaryMelee as u8
+            {
+                0.
+            } else {
+                12.
+            },
             radius: 2.3,
             aggro_range,
             attack_range,

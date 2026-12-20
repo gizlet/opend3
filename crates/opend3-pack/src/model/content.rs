@@ -140,6 +140,31 @@ fn destructible_target(m: &MonsterInfo) -> bool {
             .all(|&i| m.anims[i] <= 0)
 }
 
+/// A stationary role is explicit in the asset metadata. Require its own
+/// Monster record and three distinct clips. Missing movement alone is not
+/// evidence of an attacker, nor is a weapon slot on a scripted prop.
+fn stationary_melee(m: &MonsterInfo) -> bool {
+    use crate::anim::{ANIM_ATTACK1, ANIM_DEATH, ANIM_IDLE, ANIM_RUN};
+    let [idle, attack, death] = [ANIM_IDLE, ANIM_ATTACK1, ANIM_DEATH].map(|i| m.anims[i]);
+    m.anims[ANIM_RUN] <= 0
+        && m.primary_power <= 0
+        && m.name
+            .split('_')
+            .any(|t| t.eq_ignore_ascii_case("stationary"))
+        && m.stats.as_ref().is_some_and(|s| {
+            s.sno_id == m.monster_sno
+                && s.actor_sno == m.actor_sno
+                && s.attack_range.is_finite()
+                && s.attack_range > 0.
+        })
+        && idle > 0
+        && attack > 0
+        && death > 0
+        && idle != attack
+        && idle != death
+        && attack != death
+}
+
 /// Classify a monster's powers and derive its behaviour.
 pub fn monster_data(arc: &CascArchive, model: &DataModel, info: MonsterInfo) -> MonsterData {
     let mut powers = Vec::new();
@@ -151,7 +176,9 @@ pub fn monster_data(arc: &CascArchive, model: &DataModel, info: MonsterInfo) -> 
     let power_names: Vec<&str> = powers.iter().filter_map(|p| model.name(p.sno)).collect();
     let primary = powers.first().map(|p| p.archetype);
     let has = |a: PowerArchetype| powers.iter().any(|p| p.archetype == a);
-    let behavior = if info
+    let behavior = if stationary_melee(&info) {
+        opend3_sim::combat::MonsterBehavior::StationaryMelee as u8
+    } else if info
         .stats
         .as_ref()
         .is_some_and(|m| m.race == MONSTER_RACE_FLEER)
@@ -262,14 +289,15 @@ pub(super) fn combat_candidate(arc: &CascArchive, m: &MonsterInfo) -> bool {
             .is_some_and(|n| n.to_ascii_lowercase().starts_with("critter"))
 }
 
-/// A monster without a weapon slot can still perform the simulation's basic
-/// attack when its own set supplies the full idle, move, strike and death cycle.
+/// Basic attacks require the actor's own visual cycle. Only a verified
+/// stationary attacker can fight without locomotion.
 pub(super) fn combat_ready(m: &MonsterInfo) -> bool {
     use crate::anim::{ANIM_ATTACK1, ANIM_DEATH, ANIM_RUN};
     m.playable()
-        && [ANIM_RUN, ANIM_ATTACK1, ANIM_DEATH]
-            .iter()
-            .all(|&slot| m.anims[slot] > 0)
+        && (stationary_melee(m)
+            || [ANIM_RUN, ANIM_ATTACK1, ANIM_DEATH]
+                .iter()
+                .all(|&slot| m.anims[slot] > 0))
 }
 
 pub fn is_enemy(arc: &CascArchive, m: &MonsterInfo) -> bool {
@@ -506,7 +534,10 @@ pub fn build_content(
             .filter(|(a, _)| {
                 infos
                     .get(a)
-                    .is_some_and(|m| is_enemy(arc, m) && is_story_monster(&m.name))
+                    // A fixed event placement cannot be sampled at arbitrary wave positions.
+                    .is_some_and(|m| {
+                        !stationary_melee(m) && is_enemy(arc, m) && is_story_monster(&m.name)
+                    })
             })
             .collect();
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -606,6 +637,43 @@ mod tests {
         assert_eq!(quest_actor(&world, &named, &infos).actor_sno, 9);
         actor.stats = None;
         assert!(!combat_ready(&actor));
+    }
+
+    #[test]
+    fn stationary_strike_requires_an_explicit_role_and_own_distinct_cycle() {
+        use crate::anim::{ANIM_ATTACK1, ANIM_DEATH, ANIM_IDLE, ANIM_RUN, ANIM_SLOT_COUNT};
+        let mut raw = [0u8; 0xb8];
+        raw[..4].copy_from_slice(&opend3_formats::SNO_MAGIC.to_le_bytes());
+        raw[0x10..0x14].copy_from_slice(&2i32.to_le_bytes());
+        raw[0x20..0x24].copy_from_slice(&1i32.to_le_bytes());
+        raw[0x3c..0x40].copy_from_slice(&12f32.to_le_bytes());
+        let mut m = MonsterInfo {
+            actor_sno: 1,
+            monster_sno: 2,
+            name: "Guard_Stationary_A".into(),
+            appearance_sno: 3,
+            anim_set_sno: 4,
+            anims: [-1; ANIM_SLOT_COUNT],
+            stats: Some(opend3_formats::monster::Monster::parse(&raw).unwrap()),
+            primary_power: -1,
+            linked_powers: Vec::new(),
+        };
+        m.anims[ANIM_IDLE] = 5;
+        m.anims[ANIM_ATTACK1] = 6;
+        m.anims[ANIM_DEATH] = 7;
+        assert!(combat_ready(&m));
+        assert!(!destructible_target(&m));
+        assert_eq!(m.anims[ANIM_RUN], -1);
+        for bad in [-1, 5, 7] {
+            m.anims[ANIM_ATTACK1] = bad;
+            assert!(!combat_ready(&m));
+        }
+        m.anims[ANIM_ATTACK1] = 6;
+        m.actor_sno = 8;
+        assert!(!combat_ready(&m));
+        m.actor_sno = 1;
+        m.name = "Guard_Nonstationary_A".into();
+        assert!(!combat_ready(&m));
     }
 
     #[test]

@@ -15,6 +15,13 @@ vendor 5 0 78 22 0 0
 vendor 8 0 78 22 0 0
 vendor 7 0 78 22 0 0
 vendor 9 0 78 22 0 0
+# Offline salvage yields. Rarity code, then parts, dust, crystals, souls and breath.
+# ItemSalvageLevels stores references only. These amounts are local defaults.
+salvage 0 2 0 0 0 0
+salvage 1 1 1 0 0 0
+salvage 2 1 1 1 0 0
+salvage 3 0 0 1 1 0
+salvage 4 0 0 1 1 0
 # XP and gold per step, then quest and act completion rarity codes.
 quest 60 40 2 4
 # Ordinary equipment chance (percent), guaranteed elite rolls.
