@@ -6,12 +6,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use opend3_formats::casc::CascArchive;
 use opend3_formats::gamebalance::{
     gbid_hash, AffixRow, GameBalance, GameBalanceTable, ItemRow, ItemTypeRow, RecipeRecord,
-    RecipeRow, SocketedEffectRow,
+    RecipeRow, SetBonusRow, SocketedEffectRow,
 };
 use opend3_formats::skillkit::SkillKit;
 use opend3_formats::stringlist::StringList;
 use opend3_formats::SnoGroup;
-use opend3_sim::items::{AffixKind, AffixModifier, EquipSlot, ItemRarity};
+use opend3_sim::items::{AffixKind, AffixModifier, EquipSlot, ItemRarity, SetCatalog, SetTier};
 use opend3_sim::skills::{synthesize_skill_spec, HeroClass, SkillEffect, SkillSpec};
 
 use super::coverage::Category;
@@ -112,6 +112,7 @@ pub struct GemRecipeData {
 #[derive(Clone, Debug, Default)]
 pub struct Economy {
     pub items: Vec<ItemData>,
+    pub sets: SetCatalog,
     pub affixes: Vec<AffixData>,
     pub recipes: Vec<RecipeData>,
     pub gems: Vec<GemData>,
@@ -334,6 +335,105 @@ fn supports_modifier(m: &AffixModifier, skills: &HashMap<i32, SkillSpec>) -> boo
     }
 }
 
+/// Distinct members can occupy both ring slots, but there is only one
+/// main hand. Duplicate weapon templates cannot make a dual-wield tier live.
+pub(crate) fn piece_capacity(sets: &SetCatalog, id: i32) -> usize {
+    let mut mask = 0u16;
+    let mut rings = 0;
+    for &(group, slot) in sets.members.values() {
+        if group == id {
+            if matches!(slot, EquipSlot::Ring1 | EquipSlot::Ring2) {
+                rings += 1;
+            } else {
+                mask |= 1 << (slot as u8);
+            }
+        }
+    }
+    mask.count_ones() as usize + rings.min(2)
+}
+
+/// Resolve signed parent references after the complete item roster is known.
+/// A set can have working lower tiers and a scripted higher tier.
+fn compile_sets(
+    rows: &[SetBonusRow],
+    items: &mut [ItemData],
+    set_for: impl Fn(&str) -> Option<i32>,
+    skills: &HashMap<i32, SkillSpec>,
+) -> (SetCatalog, [Category; 4]) {
+    let mut sets = SetCatalog::default();
+    let mut headers = HashSet::new();
+    let mut header_cov = Category::new("set_headers");
+    let mut member_cov = Category::new("set_item_links");
+    let mut bonus_cov = Category::new("set_bonus_tiers");
+    let mut inactive = Category::new("excluded_set_slots");
+    let duplicates = duplicate_ids(rows.iter().map(|r| r.hash));
+    let mut thresholds = HashMap::new();
+    for r in rows {
+        if r.parent == -1 {
+            let valid = r.hash != -1
+                && !r.name.is_empty()
+                && !duplicates.contains(&r.hash)
+                && r.pieces == 0
+                && r.specs.is_empty();
+            header_cov.add(valid, || format!("{} (invalid set header)", r.name));
+            if valid {
+                headers.insert(r.hash);
+            }
+        } else if r.pieces == 0 {
+            inactive.add(false, || format!("{} (inactive threshold)", r.name));
+        } else {
+            *thresholds.entry((r.parent, r.pieces)).or_insert(0usize) += 1;
+        }
+    }
+    for item in items {
+        let Some(set_id) = set_for(&item.id).filter(|&id| id != -1) else {
+            continue;
+        };
+        let slot = EquipSlot::from_u8(item.slot).filter(|_| headers.contains(&set_id));
+        member_cov.add(slot.is_some(), || {
+            format!("{} (unresolved set {set_id})", item.id)
+        });
+        if let Some(slot) = slot {
+            sets.members.insert(item.id.clone(), (set_id, slot));
+            item.rarity_hint = ItemRarity::Set as u8;
+        }
+    }
+    for r in rows.iter().filter(|r| r.parent != -1 && r.pieces != 0) {
+        let reason = if !headers.contains(&r.parent)
+            || r.name.is_empty()
+            || duplicates.contains(&r.hash)
+        {
+            "unresolved set reference"
+        } else if thresholds[&(r.parent, r.pieces)] != 1 {
+            "duplicate threshold"
+        } else if !(2..=piece_capacity(&sets, r.parent) as i32).contains(&r.pieces) {
+            "unavailable equipment slots"
+        } else {
+            let tier = r
+                .specs
+                .iter()
+                .map(effect)
+                .collect::<Option<Vec<_>>>()
+                .map(|modifiers| SetTier {
+                    pieces: r.pieces as u8,
+                    modifiers,
+                })
+                .filter(|t| t.valid() && t.modifiers.iter().all(|m| supports_modifier(m, skills)));
+            if let Some(tier) = tier {
+                sets.tiers.entry(r.parent).or_default().push(tier);
+                bonus_cov.add(true, String::new);
+                continue;
+            }
+            "incomplete set effects"
+        };
+        bonus_cov.add(false, || format!("{} ({reason})", r.name));
+    }
+    for tiers in sets.tiers.values_mut() {
+        tiers.sort_by_key(|t| t.pieces);
+    }
+    (sets, [header_cov, member_cov, bonus_cov, inactive])
+}
+
 /// Read the whole economy from data.
 pub fn build_economy(arc: &CascArchive) -> Economy {
     build_economy_with_recipe_rules(arc, |_, _, _| {})
@@ -362,6 +462,7 @@ pub fn build_economy_with_recipe_rules(
     let mut excluded_affixes = Category::new("excluded_affixes");
     let mut tables = Category::new("balance_table_reads");
     let mut formula_tables = Vec::new();
+    let mut set_rows = Vec::new();
     let mut entries = arc.all_in_group(SnoGroup::GameBalance as i32);
     entries.sort_by_key(|e| e.sno_id);
     for e in entries {
@@ -436,6 +537,7 @@ pub fn build_economy_with_recipe_rules(
                 }
             }
             GameBalanceTable::PowerFormulaTables(rows) => formula_tables.push(rows),
+            GameBalanceTable::SetItemBonuses(rows) => set_rows.extend(rows),
             GameBalanceTable::Affixes(rows) => affix_rows.extend(rows),
             GameBalanceTable::SocketedEffects(rows) => socket_rows.extend(rows),
             GameBalanceTable::Recipes(rows) => {
@@ -609,11 +711,8 @@ pub fn build_economy_with_recipe_rules(
         if !stats_ok {
             continue;
         }
-        let rarity_hint = if row.name.starts_with("Set_") || row.name.contains("_Set_") {
-            3
-        } else {
-            *hint
-        };
+        // The set header link, resolved below, determines set membership.
+        let rarity_hint = *hint;
         for spec in &row.inline_specs {
             bounds_cov.add(spec.range.is_some(), || {
                 format!("{} (attribute {})", row.name, spec.attribute)
@@ -688,6 +787,13 @@ pub fn build_economy_with_recipe_rules(
             usable: true,
         });
     }
+
+    let (sets, [set_headers, set_links, set_tiers, excluded_sets]) = compile_sets(
+        &set_rows,
+        &mut items,
+        |id| base_rows.get(&gbid_hash(id)).map(|r| r.set_id),
+        &active_skills,
+    );
 
     // Affixes.
     let legendary_hash = gbid_hash("LegendaryOnly");
@@ -939,6 +1045,7 @@ pub fn build_economy_with_recipe_rules(
     }
     Economy {
         items,
+        sets,
         affixes,
         recipes,
         gems,
@@ -946,6 +1053,9 @@ pub fn build_economy_with_recipe_rules(
         coverage: vec![
             items_cov,
             intrinsic_cov,
+            set_headers,
+            set_links,
+            set_tiers,
             bounds_cov,
             literal_cov,
             inferred_cov,
@@ -959,6 +1069,7 @@ pub fn build_economy_with_recipe_rules(
             roll_cov,
             gate_cov,
             tables,
+            excluded_sets,
             excluded_items,
             excluded_affixes,
             excluded,
@@ -1049,6 +1160,101 @@ pub fn merge_services(npcs: &mut Vec<StoryActor>, services: Vec<StoryActor>) {
 mod tests {
     use super::*;
     use opend3_formats::gamebalance::AffixSpec;
+
+    #[test]
+    fn only_unique_reachable_tiers_apply_independently_of_item_names() {
+        let item = |id: &str, slot: EquipSlot| ItemData {
+            id: id.into(),
+            name: "same".into(),
+            actor_sno: -1,
+            slot: slot as u8,
+            rarity_hint: 4,
+            item_level: 1,
+            req_level: 1,
+            base_gold: 1,
+            dmg_min: 0.,
+            dmg_max: 0.,
+            aps: 0.,
+            armor: 0.,
+            armor_delta: 0.,
+            type_hashes: vec![],
+            intrinsic: vec![],
+            weapon_visual: false,
+            usable: true,
+        };
+        let mut items = [
+            item("a", EquipSlot::Weapon),
+            item("b", EquipSlot::Weapon),
+            item("c", EquipSlot::Ring1),
+            item("d", EquipSlot::Ring1),
+            item("Set_Unlinked", EquipSlot::Helm),
+            item("orphan", EquipSlot::Gloves),
+        ];
+        let r = |hash, parent, pieces| SetBonusRow {
+            name: format!("t{hash}"),
+            hash,
+            parent,
+            pieces,
+            specs: if parent == -1 {
+                vec![]
+            } else {
+                vec![AffixSpec {
+                    attribute: 203,
+                    param: -1,
+                    range: Some((0.1, 0.1)),
+                }]
+            },
+        };
+        let mut rows = vec![
+            r(10, -9, 2),
+            r(11, -9, 3),
+            r(12, -9, 4),
+            r(13, -9, 0),
+            r(-9, -1, 0),
+        ];
+        let run = |rows: &[SetBonusRow], items: &mut [ItemData]| {
+            compile_sets(
+                rows,
+                items,
+                |id| match id {
+                    "Set_Unlinked" => None,
+                    "orphan" => Some(7),
+                    _ => Some(-9),
+                },
+                &HashMap::new(),
+            )
+        };
+        let (sets, [headers, links, tiers, inactive]) = run(&rows, &mut items);
+        assert_eq!(
+            (
+                headers.supported,
+                links.supported,
+                links.total,
+                tiers.supported,
+                tiers.total,
+                inactive.total
+            ),
+            (1, 4, 5, 2, 3, 1)
+        );
+        assert_eq!(piece_capacity(&sets, -9), 3);
+        assert_eq!(sets.tiers[&-9][0].modifiers[0].min, 10.);
+        assert_eq!(items.map(|x| x.rarity_hint), [3, 3, 3, 3, 4, 4]);
+        let mut copies = [
+            item("a", EquipSlot::Helm),
+            item("b", EquipSlot::Chest),
+            item("c", EquipSlot::Belt),
+        ];
+        rows[1].specs.push(AffixSpec {
+            attribute: 1293,
+            param: 39,
+            range: Some((1., 1.)),
+        });
+        assert_eq!(run(&rows, &mut copies).0.tiers[&-9].len(), 1);
+        rows.push(r(15, -9, 2));
+        assert!(run(&rows, &mut copies).0.tiers.is_empty());
+        rows.push(r(-9, -1, 0));
+        assert!(run(&rows, &mut copies).0.members.is_empty());
+    }
 
     #[test]
     fn test_equipment_needs_both_label_and_actor_evidence() {

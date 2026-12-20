@@ -869,6 +869,7 @@ pub(crate) fn run_session(
     let mut town_npcs = town_npcs;
     let mut gizmos = gizmos;
     let drop_policy = pack.catalog.drop_policy()?;
+    let set_catalog = std::sync::Arc::new(pack.catalog.equipment_sets(&item_templates)?);
     let mut boss_def = crate::areas::dir()
         .boss(&all_bosses, &canonical_area(&start_area))
         .cloned();
@@ -1118,6 +1119,7 @@ pub(crate) fn run_session(
         world.drop_policy = drop_policy.clone();
         world.monster_loadouts = directory.loadouts(pack);
         world.item_templates = item_templates;
+        world.hero.set_catalog = set_catalog.clone();
         world.affix_defs = affix_defs.clone();
         world.craft_recipes = craft_recipes.clone();
         world.gem_defs = gem_defs.clone();
@@ -1140,6 +1142,7 @@ pub(crate) fn run_session(
             .ok_or("no walkable campaign start")?;
         let mut campaign = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
         campaign.item_templates = item_templates;
+        campaign.hero.set_catalog = set_catalog.clone();
         campaign.affix_defs = affix_defs;
         campaign.gem_defs = gem_defs;
         campaign.drop_policy = drop_policy;
@@ -1214,6 +1217,7 @@ pub(crate) fn run_session(
             &craft_recipes,
             &gem_defs,
             &gem_recipes,
+            &set_catalog,
         );
     }
     if opts.test_loot {
@@ -1230,6 +1234,7 @@ pub(crate) fn run_session(
         world.drop_policy = drop_policy.clone();
         world.monster_loadouts = directory.loadouts(pack);
         world.item_templates = item_templates;
+        world.hero.set_catalog = set_catalog.clone();
         world.affix_defs = affix_defs.clone();
         world.craft_recipes = craft_recipes.clone();
         world.gem_defs = gem_defs.clone();
@@ -1544,6 +1549,7 @@ pub(crate) fn run_session(
         &prop_templates,
     )?;
     world.item_templates = item_templates.clone();
+    world.hero.set_catalog = set_catalog.clone();
     world.affix_defs = affix_defs.clone();
     world.craft_recipes = craft_recipes.clone();
     world.gem_defs = gem_defs.clone();
@@ -2889,6 +2895,7 @@ pub(crate) fn run_session(
                             Ok((new_world, new_gpu)) => {
                                 world = new_world;
                                 world.item_templates = item_templates.clone();
+                                world.hero.set_catalog = set_catalog.clone();
                                 world.affix_defs = affix_defs.clone();
                                 world.craft_recipes = craft_recipes.clone();
                                 world.gem_defs = gem_defs.clone();

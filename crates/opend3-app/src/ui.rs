@@ -4203,13 +4203,32 @@ fn item_affix_lines<'a>(
     item: &'a ItemInstance,
     world: &'a CombatWorld,
 ) -> impl Iterator<Item = String> + 'a {
-    let block = item.shield_block();
-    let lines = block.into_iter().flat_map(|b| {
-        [
-            format!("{:.1}% 格挡几率", b.chance_pct),
-            format!("{:.0}–{:.0} 格挡值", b.min, b.min + b.delta),
-        ]
+    let hero = &world.hero;
+    let catalog = &hero.set_catalog;
+    let membership = catalog.members.get(&item.template_id).map(|&(id, _)| {
+        let count = catalog.count(&hero.inventory, hero.level, id);
+        let Some(tiers) = catalog.tiers.get(&id) else {
+            return format!("套装已穿 {count} 件 · 奖励未解析");
+        };
+        let active = tiers
+            .iter()
+            .filter(|t| usize::from(t.pieces) <= count)
+            .count();
+        if let Some(next) = tiers.get(active) {
+            format!("套装已穿 {count} 件 · {} 件激活", next.pieces)
+        } else {
+            format!("套装已穿 {count} 件 · 已激活 {active} 档")
+        }
     });
+    let block = item.shield_block();
+    let lines = membership
+        .into_iter()
+        .chain(block.into_iter().flat_map(|b| {
+            [
+                format!("{:.1}% 格挡几率", b.chance_pct),
+                format!("{:.0}–{:.0} 格挡值", b.min, b.min + b.delta),
+            ]
+        }));
     lines.chain(
         item.affixes
             .iter()

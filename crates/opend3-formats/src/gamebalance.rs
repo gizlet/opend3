@@ -32,6 +32,7 @@ pub mod gb_type {
 const ITEM_TYPE_STRIDE: usize = 336;
 const ITEM_STRIDE: usize = 1408;
 const ITEM_LEVEL_STRIDE: usize = 16;
+const SET_BONUS_STRIDE: usize = 464;
 const BALANCE_HEADER_SIZE: usize = 0x238;
 const EXP_STRIDE: usize = 496;
 const MONSTER_LEVEL_STRIDE: usize = 240;
@@ -102,6 +103,19 @@ pub struct ItemRow {
     pub power_sno: i32,
     /// Base item GBID a legendary / set item inherits its base stats from (`-1` none).
     pub base_item: i32,
+    /// Signed GBID of the set header in type 33, or -1 for no membership.
+    pub set_id: i32,
+}
+
+/// Type 33 uses header rows followed by zero or more independently keyed
+/// tiers. Only a positive piece requirement declares an active tier.
+#[derive(Clone, Debug)]
+pub struct SetBonusRow {
+    pub name: String,
+    pub hash: i32,
+    pub parent: i32,
+    pub pieces: i32,
+    pub specs: Vec<AffixSpec>,
 }
 
 const CURVE_NAME_BYTES: usize = 1024;
@@ -481,6 +495,7 @@ pub enum GameBalanceTable {
     HandicapLevels(Vec<HandicapRow>),
     ItemLevels(Vec<ItemLevelRow>),
     PowerFormulaTables(PowerFormulaTables),
+    SetItemBonuses(Vec<SetBonusRow>),
     Recipes(Vec<RecipeRow>),
     SocketedEffects(Vec<SocketedEffectRow>),
     Other { gb_type: i32, table_bytes: usize },
@@ -503,7 +518,10 @@ impl GameBalance {
         let kind = read_i32(buf, 0x10 + 0x0C)?;
         if matches!(
             kind,
-            gb_type::ITEMS | gb_type::ITEM_LEVELS | gb_type::POWER_FORMULA_TABLES
+            gb_type::ITEMS
+                | gb_type::ITEM_LEVELS
+                | gb_type::POWER_FORMULA_TABLES
+                | gb_type::SET_ITEM_BONUSES
         ) && version != EXPECTED_GAMEBALANCE_VERSION
         {
             return Err(FormatError::Unsupported(format!(
@@ -600,6 +618,7 @@ impl GameBalance {
                         armor_delta: finite_pos(read_f32(chunk, 0x1D4)?),
                         power_sno: read_i32(chunk, 0x1D8)?,
                         base_item: read_i32(chunk, 0x170)?,
+                        set_id: read_i32(chunk, 0x174)?,
                     });
                 }
                 GameBalanceTable::Items(rows)
@@ -664,6 +683,40 @@ impl GameBalance {
                     });
                 }
                 GameBalanceTable::Heroes(rows)
+            }
+            gb_type::SET_ITEM_BONUSES => {
+                let slot = SerData::read(buf, 0x10 + 0x168)?;
+                let data = slot.slice(buf)?;
+                let (chunks, tail) = data.as_chunks::<SET_BONUS_STRIDE>();
+                if slot.offset as usize != BALANCE_HEADER_SIZE
+                    || chunks.is_empty()
+                    || !tail.is_empty()
+                {
+                    return Err(FormatError::Invalid(
+                        "invalid set bonus table bounds".into(),
+                    ));
+                }
+                let start = BALANCE_HEADER_SIZE + data.len();
+                let mut rows = Vec::with_capacity(chunks.len());
+                for chunk in chunks {
+                    let name = read_fixed_str(chunk, 0, 256)?;
+                    let mut specs = Vec::new();
+                    for base in (0x110..SET_BONUS_STRIDE).step_by(24) {
+                        // Preserve a missing formula or an orphaned payload as an
+                        // invalid slot. The consumer must reject a partial tier.
+                        if read_i32(chunk, base)? != -1 || read_i32(chunk, base + 20)? != 0 {
+                            specs.push(read_spec_after(buf, chunk, base, start)?.0);
+                        }
+                    }
+                    rows.push(SetBonusRow {
+                        hash: gbid_hash(&name),
+                        name,
+                        parent: read_i32(chunk, 0x108)?,
+                        pieces: read_i32(chunk, 0x10c)?,
+                        specs,
+                    });
+                }
+                GameBalanceTable::SetItemBonuses(rows)
             }
             gb_type::AFFIXES => {
                 let data = read_slot(buf, 0x78)?;
@@ -1054,6 +1107,59 @@ mod tests {
     }
 
     #[test]
+    fn set_rows_keep_signed_links_and_reject_formula_offsets_inside_table() {
+        let mut buf = balance(33, 0x178, 2 * SET_BONUS_STRIDE);
+        let end = (buf.len() - 16) as i32;
+        for (idx, row) in buf[0x248..]
+            .as_chunks_mut::<SET_BONUS_STRIDE>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            row[0] = b'A' + idx as u8;
+            put(row, 0x108, if idx == 0 { -1 } else { -23 });
+            put(row, 0x10c, if idx == 0 { 0 } else { 3 });
+            for p in (0x110..SET_BONUS_STRIDE).step_by(24) {
+                put(row, p, -1);
+            }
+        }
+        let row = &mut buf[0x248 + SET_BONUS_STRIDE..];
+        for (p, attr, offset, len) in [
+            (0x110, 96, end, 12),
+            (0x128, 126, end - 12, 12),
+            (0x140, 203, end, 0),
+            (0x1b8, -1, end, 12),
+        ] {
+            put(row, p, attr);
+            put(row, p + 4, -1);
+            put(row, p + 16, offset);
+            put(row, p + 20, len);
+        }
+        buf.extend_from_slice(
+            [6, 15f32.to_bits() as i32, 0]
+                .map(i32::to_le_bytes)
+                .as_flattened(),
+        );
+        let GameBalanceTable::SetItemBonuses(rows) = GameBalance::parse(&buf).unwrap().table else {
+            panic!()
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].hash, gbid_hash("A"));
+        assert!(rows[0].specs.is_empty());
+        assert_eq!((rows[1].parent, rows[1].pieces), (-23, 3));
+        assert_eq!(rows[1].specs.len(), 4);
+        assert_eq!(rows[1].specs[0].range, Some((15., 15.)));
+        assert_eq!(rows[1].specs[1].range, None);
+        assert_eq!(rows[1].specs[2].range, None);
+        assert_eq!(rows[1].specs[3].attribute, -1);
+        for (p, v) in [(4, 1), (0x178, 0x220), (0x17c, 927)] {
+            let mut malformed = buf.clone();
+            put(&mut malformed, p, v);
+            assert!(GameBalance::parse(&malformed).is_err());
+        }
+    }
+
+    #[test]
     fn item_levels_keep_empty_rows_and_ordered_references() {
         let mut buf = balance(29, 0x158, 32);
         for (i, value) in [-1, -1, -1, -1, 13, -1, 17, 13].into_iter().enumerate() {
@@ -1113,6 +1219,7 @@ mod tests {
             (0x144, 99),
             (0x150, 31),
             (0x154, 32),
+            (0x174, -345),
             (0x470, 2),
             (0x474, -7),
             (0x478, 3),
@@ -1151,6 +1258,7 @@ mod tests {
             row.material_lists,
             [Some(vec![(-7, 3), (8, 1)]), Some(vec![(9, 5)])]
         );
+        assert_eq!(row.set_id, -345);
         assert_eq!(row.inline_specs.len(), 3);
         assert_eq!(
             row.inline_specs[0],
