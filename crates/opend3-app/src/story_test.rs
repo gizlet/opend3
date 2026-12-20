@@ -128,7 +128,7 @@ fn walk_to(
 /// Only count the requested original enemies. Each must die and emit its own
 /// event on the same tick. The runtime chooses positions, damage and healing.
 fn fight_monsters(world: &mut CombatWorld, first: usize) -> Result<Vec<usize>, String> {
-    let mut remaining: BTreeSet<_> = world.monsters[first..]
+    let remaining: BTreeSet<_> = world.monsters[first..]
         .iter()
         .filter(|m| m.is_alive())
         .map(|m| m.id)
@@ -136,6 +136,13 @@ fn fight_monsters(world: &mut CombatWorld, first: usize) -> Result<Vec<usize>, S
     if remaining.is_empty() || remaining.len() != world.monsters.len() - first {
         return Err("expected distinct live encounter targets".into());
     }
+    fight_targets(world, remaining)
+}
+
+fn fight_targets(
+    world: &mut CombatWorld,
+    mut remaining: BTreeSet<u32>,
+) -> Result<Vec<usize>, String> {
     let mut deaths = Vec::with_capacity(remaining.len());
     let mut path = Vec::new();
     let mut chasing = None;
@@ -275,6 +282,36 @@ pub(crate) fn test_roster(
     }
     println!("PASS {report}");
     Ok(())
+}
+
+/// Keep post-encounter minions out of the original objective's death count.
+/// Only attack living threats that actually prevent a normal interaction.
+fn approach_target(world: &mut CombatWorld, dest: [f32; 3]) -> Result<(usize, usize), String> {
+    let mut ticks = 0;
+    for cleared in 0..=32 {
+        ticks += walk_to(world, dest, |w| !crate::world::can_interact(w))?;
+        if !world.hero.is_alive() {
+            return Err("hero died before interaction".into());
+        }
+        if crate::world::can_interact(world) {
+            return Ok((ticks, cleared));
+        }
+        let Some(i) = world.nearest_alive_monster(world.hero.pos, HERO_CLEAVE_RANGE + 2.) else {
+            return Err("blocked without an attackable target".into());
+        };
+        if cleared == 32 {
+            break;
+        }
+        let id = world.monsters[i].id;
+        if world.monsters[i].is_boss {
+            return Err("active boss blocks interaction".into());
+        }
+        let defeated = fight_targets(world, BTreeSet::from([id]))?;
+        if defeated.len() != 1 {
+            return Err("missing blocking monster death".into());
+        }
+    }
+    Err("interaction route still blocked after clearing enemies".into())
 }
 
 /// Equip only actual, level-eligible upgrades from loot or quest rewards.
@@ -494,7 +531,10 @@ impl Driver<'_> {
                 })
                 .ok_or_else(|| format!("{id} is shadowed by another target in {area}"))?
         };
-        let ticks = walk_to(&mut self.world, target, |_| false)?;
+        let (ticks, cleared) = approach_target(&mut self.world, target)?;
+        if cleared > 0 {
+            *self.t.actions.entry("cleared_blockers").or_default() += cleared;
+        }
         if !crate::world::can_interact(&self.world) {
             return Err(format!("{id} in {area}: interaction blocked by combat"));
         }
@@ -1257,6 +1297,22 @@ mod tests {
         ));
         assert!(active_volume(&placed, &world, &log).is_none());
         assert!(log.on_trigger("arch").is_none());
+    }
+
+    #[test]
+    fn interaction_requires_beating_blockers_and_returning_to_the_target() {
+        let mut world = encounter(1, 1.);
+        let start = world.hero.pos;
+        let offset = if start[0] < 55. { 1. } else { -1. };
+        world.monsters[0].pos = [start[0] + offset * 2., start[1], start[2]];
+        let goal = [start[0] + offset * 15., start[1], start[2]];
+        assert!(!crate::world::can_interact(&world));
+        let (ticks, cleared) = approach_target(&mut world, goal).unwrap();
+        assert_eq!((cleared, world.hero.kills), (1, 1));
+        assert!(ticks > 0 && distance(world.hero.pos, goal) < 0.05);
+        assert!(crate::world::can_interact(&world));
+        world.hero.hp = 0.;
+        assert!(approach_target(&mut world, goal).is_err());
     }
 
     #[test]
