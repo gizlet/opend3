@@ -1552,7 +1552,19 @@ pub fn draw_modal_panel(
                 right_x + 8.0 * scale,
                 iy,
                 sc * 0.76,
-                &format!("Lv.{} · Power #{}", p.unlock_level, p.power_sno),
+                &format!(
+                    "Lv.{} · Power #{}{}",
+                    p.unlock_level,
+                    p.power_sno,
+                    if p.rule
+                        .and_then(|r| r.grant)
+                        .is_some_and(|g| world.hero.inventory.grants_passive(world.hero.level, g))
+                    {
+                        " · 装备已赋予"
+                    } else {
+                        ""
+                    }
+                ),
                 [180, 174, 158, 255],
             );
             iy += 15.0 * scale;
@@ -1562,7 +1574,7 @@ pub fn draw_modal_panel(
                 iy,
                 right_w - 16.0 * scale,
                 sc * 0.80,
-                p.desc_zh(),
+                &p.desc_zh(),
                 [226, 222, 208, 255],
             );
             iy += 36.0 * scale;
@@ -4265,6 +4277,17 @@ fn item_affix_lines<'a>(
 }
 
 fn affix_text(af: &opend3_sim::items::ItemAffix, world: &CombatWorld) -> String {
+    if af.kind == opend3_sim::items::AffixKind::PassiveGrant {
+        return world
+            .hero
+            .passive_pool
+            .iter()
+            .find(|p| p.rule.and_then(|r| r.grant) == Some(af.power_sno))
+            .map_or_else(
+                || format!("其他职业被动 #{}", af.power_sno),
+                |p| format!("装备被动 · {}", p.name),
+            );
+    }
     let effect = af.kind.format_zh(af.value);
     if !af.kind.targets_power() {
         return effect;

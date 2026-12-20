@@ -1331,6 +1331,7 @@ impl SkillSpec {
 #[derive(Clone, Debug)]
 pub struct PassiveSpec {
     pub power_sno: i32,
+    pub rule: Option<crate::passives::Rule>,
     pub name: String,
     pub unlock_level: u8,
     /// `0 = +8% dmg`, `1 = +10% armor`, `2 = +4% crit`, `3 = +6% move/regen`.
@@ -1394,17 +1395,22 @@ impl PassiveSpec {
             power_sno,
             name,
             unlock_level: unlock_level.max(1),
+            rule: None,
             kind,
         }
     }
 
-    pub const fn desc_zh(&self) -> &'static str {
-        match self.kind {
-            1 => "护甲与全抗提升 +10%",
-            2 => "暴击几率提升 +4%，暴击伤害 +10%",
-            3 => "移动速度 +6%，资源回复速度提升",
-            _ => "所有技能伤害提升 +8%",
+    pub fn desc_zh(&self) -> String {
+        if let Some(rule) = self.rule {
+            return format!("公式 · {}", rule.description());
         }
+        match self.kind {
+            1 => "估算 · 护甲 +10%",
+            2 => "估算 · 暴击几率 +4%，暴击伤害 +10%",
+            3 => "估算 · 移动速度 +6%",
+            _ => "估算 · 基础伤害 +8%",
+        }
+        .into()
     }
 }
 

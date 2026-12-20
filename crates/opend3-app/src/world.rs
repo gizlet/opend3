@@ -861,6 +861,7 @@ pub(crate) fn run_session(
     let (cast_inputs, discipline) = pack.catalog.cast_data()?;
     let elements = pack.catalog.skill_elements()?;
     let hits = pack.catalog.weapon_hits()?;
+    let passive_rules = pack.catalog.passive_rules()?;
     let mut resource_limits = [0.; 7];
     if !cast_inputs.is_empty() {
         for h in pack.catalog.heroes() {
@@ -892,7 +893,21 @@ pub(crate) fn run_session(
                 .into_iter()
                 .map(|p| (p.sno_id, p.display_name))
                 .collect();
-            let pools = build_hero_skill_pools(pack, &pnames, &cast_inputs, &elements, &hits);
+            let mut pools = build_hero_skill_pools(pack, &pnames, &cast_inputs, &elements, &hits);
+            let mut installed = HashSet::new();
+            for (&class, (_, passives)) in &mut pools {
+                for p in passives {
+                    if let Some(&rule) = passive_rules.get(&p.power_sno) {
+                        if class != rule.class || !installed.insert(p.power_sno) {
+                            return Err("PSKL inconsistent passive owner".into());
+                        }
+                        p.rule = Some(rule);
+                    }
+                }
+            }
+            if installed.len() != passive_rules.len() {
+                return Err("PSKL references an unknown passive skill".into());
+            }
             let mut installed_hits = HashSet::new();
             for skill in pools.values().flat_map(|(active, _)| active) {
                 if skill.hits.iter().any(Option::is_some) && !installed_hits.insert(skill.power_sno)
@@ -1020,6 +1035,21 @@ pub(crate) fn run_session(
     let mut gizmos = gizmos;
     pack.catalog
         .install_affix_groups(&mut item_templates, &mut affix_defs)?;
+    let grants: HashSet<_> = passive_rules.values().filter_map(|r| r.grant).collect();
+    let mut grant_rows = 0;
+    for a in &affix_defs {
+        if a.kind != opend3_sim::items::AffixKind::PassiveGrant {
+            continue;
+        }
+        if a.modifiers.len() != 1
+            || !grants.contains(&a.modifiers[0].param)
+            || a.item_types.is_empty()
+            || matches!(a.group, 0 | -1)
+        {
+            return Err("unlinked equipment passive grant".into());
+        }
+        grant_rows += 1;
+    }
     let drop_policy = pack.catalog.drop_policy()?;
     let set_catalog = std::sync::Arc::new(pack.catalog.equipment_sets(&item_templates)?);
     let mut boss_def = crate::areas::dir()
@@ -1302,7 +1332,7 @@ pub(crate) fn run_session(
             .filter(|s| !s.dmg_formula.is_empty())
             .count();
         println!(
-            "PASS --test-skills-all | classes=7 active_skills={skills_tested} passives={passives_seen} rune_swaps={rune_swaps} formulas={formulas_present} max_dmg={max_dmg:.0} cast_inputs={} costs={} first_hits={} cooldowns={} secondary_skills={} element_rows={} direct_hit_variants={}",
+            "PASS --test-skills-all | classes=7 active_skills={skills_tested} passives={passives_seen} rune_swaps={rune_swaps} formulas={formulas_present} max_dmg={max_dmg:.0} cast_inputs={} costs={} first_hits={} cooldowns={} secondary_skills={} element_rows={} direct_hit_variants={} passive_rules={} grant_rows={grant_rows}",
             cast_inputs.len(),
             cast_inputs.values().filter(|v| v[0].cost.is_some()).count(),
             cast_inputs.values().filter(|v| v[0].first_hit.is_some()).count(),
@@ -1310,6 +1340,7 @@ pub(crate) fn run_session(
             discipline.as_ref().map_or(0, |d| d.powers.len()),
             elements.len(),
             hits.values().flatten().flatten().count(),
+            passive_rules.len(),
         );
         return Ok(());
     }
@@ -6804,6 +6835,7 @@ pub(crate) fn hero_snapshot(world: &CombatWorld, qlog: &QuestLog, muted: bool) -
             .map(|s| s.power_sno.max(0) as u32)
             .collect(),
         skill_runes: world.hero.skill_runes.to_vec(),
+        passive_snos: Some(world.hero.equipped_passives.clone()),
     }
 }
 
@@ -6910,6 +6942,9 @@ fn restore_hero(
         if opts.hero_class.is_none()
             || HeroClass::from_str_loose(&sv.hero_class) == Some(desired_class)
         {
+            if let Some(passives) = &sv.passive_snos {
+                world.hero.restore_passives(passives);
+            }
             for (slot, &sno) in sv.skill_snos.iter().take(ACTIVE_SKILL_SLOTS).enumerate() {
                 let _ = world.hero.equip_skill_by_sno(slot, sno as i32);
             }

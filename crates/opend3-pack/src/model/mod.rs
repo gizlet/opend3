@@ -18,6 +18,7 @@ pub mod coverage;
 pub mod graph;
 pub mod hits;
 pub mod items;
+pub mod passives;
 pub mod powers;
 mod quest_grid;
 pub mod quests;

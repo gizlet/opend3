@@ -120,6 +120,7 @@ pub struct Economy {
     pub runes: super::runes::RuneData,
     pub hits: super::hits::HitTable,
     pub groups: super::affix_groups::GroupData,
+    pub passives: super::passives::Rules,
     pub discipline: Option<opend3_sim::combat::Discipline>,
     pub affixes: Vec<AffixData>,
     pub recipes: Vec<RecipeData>,
@@ -306,6 +307,14 @@ fn intrinsic_row(
 
 fn affix_data(row: &AffixRow, legendary_hash: i32) -> Option<AffixData> {
     let modifiers = row.specs.iter().map(effect).collect::<Option<Vec<_>>>()?;
+    with_modifiers(row, legendary_hash, modifiers)
+}
+
+fn with_modifiers(
+    row: &AffixRow,
+    legendary_hash: i32,
+    modifiers: Vec<AffixModifier>,
+) -> Option<AffixData> {
     if !AffixModifier::is_valid_row(&modifiers) || modifiers[0].kind.is_shield() {
         return None;
     }
@@ -524,6 +533,7 @@ pub fn build_economy_with_recipe_rules(
     let mut discipline: Option<opend3_sim::combat::Discipline> = None;
     let mut seen_hunter = false;
     let mut active_refs = BTreeSet::new();
+    let mut passive_refs = BTreeMap::new();
     let mut runes = super::runes::RuneData::default();
     let rune_text = super::runes::attributes(arc);
     let power_strings = super::runes::texts(arc, crate::catalog::POWERS_STRINGLIST_SNO);
@@ -596,6 +606,16 @@ pub fn build_economy_with_recipe_rules(
                                     });
                         }
                         seen_hunter = true;
+                    }
+                    for passive in &kit.passives {
+                        let owner = (kit.version
+                            == opend3_formats::skillkit::EXPECTED_SKILLKIT_VERSION
+                            && kit.sno_id == hero.skillkit_sno)
+                            .then_some(cls);
+                        passive_refs
+                            .entry(passive.power_sno)
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(owner);
                     }
                     let starters = cls.build_skills(&HashMap::new());
                     for a in kit.actives {
@@ -944,17 +964,31 @@ pub fn build_economy_with_recipe_rules(
     let mut affixes = Vec::new();
     let mut affix_by_hash: HashMap<i32, usize> = HashMap::new();
     let ambiguous_affixes = duplicate_ids(affix_rows.iter().map(|r| r.hash));
+    let (passives, [passive_inputs, grant_links]) =
+        super::passives::compile(arc, &passive_refs, &power_strings, &affix_rows);
     for row in &affix_rows {
         if is_junk(&row.name) {
             excluded_affixes.add(false, || row.name.clone());
             continue;
         }
-        let a = affix_data(row, legendary_hash).filter(|a| {
-            !ambiguous_affixes.contains(&row.hash)
-                && a.modifiers
+        let a = if ambiguous_affixes.contains(&row.hash) {
+            None
+        } else if let Some(&grant) = passives.affixes.get(&row.hash) {
+            let m = AffixModifier {
+                attribute: 1293,
+                param: grant,
+                kind: AffixKind::PassiveGrant,
+                min: 1.,
+                max: 1.,
+            };
+            with_modifiers(row, legendary_hash, vec![m]).filter(|a| !a.item_types.is_empty())
+        } else {
+            affix_data(row, legendary_hash).filter(|a| {
+                a.modifiers
                     .iter()
                     .all(|m| supports_modifier(m, &active_skills))
-        });
+            })
+        };
         affix_cov.add(a.is_some(), || {
             format!(
                 "{} (attr {})",
@@ -1218,6 +1252,7 @@ pub fn build_economy_with_recipe_rules(
         runes,
         hits,
         groups,
+        passives: passives.rules,
         discipline,
         affixes,
         recipes,
@@ -1255,6 +1290,8 @@ pub fn build_economy_with_recipe_rules(
             elements,
             names,
             hit_coverage,
+            passive_inputs,
+            grant_links,
             excluded_sets,
             excluded_items,
             excluded_affixes,

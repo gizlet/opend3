@@ -46,7 +46,7 @@ fn unique_texts(list: StringList, powers: bool) -> HashMap<String, String> {
     for e in list.entries {
         let key = e.key.to_ascii_lowercase();
         let wanted = if powers {
-            key.ends_with("_desc")
+            key.ends_with("_desc") || key.ends_with("_name") || key.ends_with("_var_stats")
         } else {
             key.starts_with("namerune_") || key.starts_with("combined_rune_")
         };

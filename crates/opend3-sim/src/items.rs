@@ -312,10 +312,12 @@ pub enum AffixKind {
     FireThorns = 134,
     HolyThorns = 135,
     DisciplineMax = 136,
+    /// A validated, group-only ItemPassive Power reference.
+    PassiveGrant = 137,
 }
 
 impl AffixKind {
-    pub const ALL: [Self; 137] = [
+    pub const ALL: [Self; 138] = [
         Self::Strength,
         Self::Dexterity,
         Self::Intelligence,
@@ -453,6 +455,7 @@ impl AffixKind {
         Self::FireThorns,
         Self::HolyThorns,
         Self::DisciplineMax,
+        Self::PassiveGrant,
     ];
 
     pub const fn from_u8(v: u8) -> Option<Self> {
@@ -515,6 +518,7 @@ impl AffixKind {
             Self::LevelReqReduce => format!("等级需求 -{:.0}", value),
             Self::Indestructible => "无法破坏".to_string(),
             Self::ProcPower => format!("传奇特效编号 {:.0}", value),
+            Self::PassiveGrant => "装备被动".into(),
             Self::WeaponDamagePct => format!("{value:+.1}% 武器伤害"),
             Self::ArmorPct => format!("{value:+.1}% 物品护甲"),
             Self::EliteDamagePct => format!("{value:+.1}% 对精英伤害"),
@@ -608,7 +612,8 @@ impl AffixKind {
     pub fn targets_power(self) -> bool {
         matches!(
             self,
-            Self::PowerDamagePct
+            Self::PassiveGrant
+                | Self::PowerDamagePct
                 | Self::PowerResourceReduction
                 | Self::PowerCooldownReduction
                 | Self::PowerDurationIncrease
@@ -976,6 +981,9 @@ impl AffixModifier {
     }
 
     pub fn is_valid(&self) -> bool {
+        if self.kind == AffixKind::PassiveGrant {
+            return self.attribute == 1293 && self.param > 0 && self.min == 1. && self.max == 1.;
+        }
         Self::kind_for(self.attribute, self.param) == Some(self.kind)
             && self.kind.valid_values(self.min, self.max)
     }
@@ -985,6 +993,9 @@ impl AffixModifier {
     pub fn is_valid_row(row: &[Self]) -> bool {
         if row.is_empty() || !row.iter().all(Self::is_valid) {
             return false;
+        }
+        if row.iter().any(|m| m.kind == AffixKind::PassiveGrant) {
+            return row.len() == 1;
         }
         if row.iter().any(|m| m.kind.is_shield()) {
             let [chance, min, delta, rest @ ..] = row else {
@@ -1203,7 +1214,9 @@ impl AffixSlot {
     ) -> bool {
         self.matches(a)
             && (self.group == a.group || !slots.iter().any(|s| s.group == a.group))
-            && a.eligible(rarity, self.level_for(ilvl), types)
+            && (a.kind != AffixKind::PassiveGrant
+                || (self.group == a.group && rarity == ItemRarity::Legendary))
+            && a.in_band(rarity, self.level_for(ilvl), types)
             && !a.overlaps(intrinsic)
     }
 
@@ -1316,9 +1329,10 @@ impl ItemInstance {
             .affixes
             .iter()
             .map(|a| match a.kind {
-                AffixKind::ProcPower | AffixKind::ShieldBlockMin | AffixKind::ShieldBlockDelta => {
-                    0.0
-                }
+                AffixKind::PassiveGrant
+                | AffixKind::ProcPower
+                | AffixKind::ShieldBlockMin
+                | AffixKind::ShieldBlockDelta => 0.0,
                 AffixKind::BonusDamage => a.value * 2.4,
                 AffixKind::Strength | AffixKind::Dexterity | AffixKind::Intelligence => {
                     a.value * 1.2
@@ -1506,6 +1520,16 @@ pub(crate) struct BleedSource {
 }
 
 impl Inventory {
+    pub fn grants_passive(&self, level: u32, source: i32) -> bool {
+        source > 0
+            && self.active_items(level).any(|it| {
+                it.rarity == ItemRarity::Legendary
+                    && it.affixes.iter().any(|a| {
+                        a.kind == AffixKind::PassiveGrant && a.value == 1. && a.power_sno == source
+                    })
+            })
+    }
+
     fn active_items(&self, level: u32) -> impl Iterator<Item = &ItemInstance> {
         self.equipped
             .iter()
@@ -2012,6 +2036,7 @@ pub struct ResourceStats {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DerivedStats {
+    pub passives: crate::passives::Bonuses,
     pub strength: f32,
     pub dexterity: f32,
     pub intelligence: f32,
@@ -2372,6 +2397,7 @@ impl DerivedStats {
                     | AffixKind::ElementalDamagePct
                     | AffixKind::LevelReqReduce
                     | AffixKind::Indestructible
+                    | AffixKind::PassiveGrant
                     | AffixKind::ProcPower => {}
                 }
             }
@@ -2966,7 +2992,11 @@ impl AffixDef {
         !self.id.is_empty()
             && !self.kind.is_shield()
             && match self.modifiers.first() {
-                None => !self.kind.is_bleed() && self.kind.valid_values(self.min, self.max),
+                None => {
+                    self.kind != AffixKind::PassiveGrant
+                        && !self.kind.is_bleed()
+                        && self.kind.valid_values(self.min, self.max)
+                }
                 Some(m) => {
                     (m.kind, m.min, m.max) == (self.kind, self.min, self.max)
                         && AffixModifier::is_valid_row(&self.modifiers)
@@ -2979,6 +3009,10 @@ impl AffixDef {
     }
 
     pub fn eligible(&self, rarity: ItemRarity, ilvl: u16, types: &[i32]) -> bool {
+        self.kind != AffixKind::PassiveGrant && self.in_band(rarity, ilvl, types)
+    }
+
+    fn in_band(&self, rarity: ItemRarity, ilvl: u16, types: &[i32]) -> bool {
         (self.ilvl_min..=self.ilvl_max).contains(&ilvl)
             && (!self.legendary_only || rarity >= ItemRarity::Set)
             && (self.item_types.is_empty() || self.item_types.iter().any(|t| types.contains(t)))
@@ -3886,6 +3920,61 @@ mod tests {
         assert_eq!(effects[0].power_sno, 4200);
         assert_eq!(AffixModifier::kind_for(1196, -1), None);
         assert_eq!(AffixModifier::kind_for(1293, 4200), None);
+    }
+
+    #[test]
+    fn granted_passive_is_an_authored_group_only_and_cannot_be_a_general_proc() {
+        let m = AffixModifier {
+            kind: AffixKind::PassiveGrant,
+            attribute: 1293,
+            param: 207,
+            min: 1.,
+            max: 1.,
+        };
+        assert_eq!(AffixModifier::kind_for(1293, 207), None);
+        assert!(m.is_valid());
+        assert!(!AffixModifier::is_valid_row(&[m, m]));
+        assert!(!AffixModifier { max: 2., ..m }.is_valid());
+        let a = AffixDef {
+            kind: m.kind,
+            min: 1.,
+            max: 1.,
+            modifiers: vec![m],
+            family: 8,
+            ..affix()
+        };
+        let mut t = template();
+        t.rarity_hint = ItemRarity::Legendary;
+        let draw = |t: &ItemTemplate| {
+            try_roll_item_for_slot(
+                &mut 9,
+                1,
+                10,
+                t.slot,
+                t.rarity_hint,
+                std::slice::from_ref(t),
+                std::slice::from_ref(&a),
+            )
+            .unwrap()
+        };
+        assert!(draw(&t).affixes.is_empty());
+        t.affix_slots.push(AffixSlot {
+            index: 0,
+            group: 8,
+            level: 0,
+        });
+        assert!(draw(&t).affixes.is_empty());
+        t.affix_slots[0].group = 5;
+        assert_eq!(
+            draw(&t).affixes,
+            [ItemAffix {
+                kind: m.kind,
+                power_sno: 207,
+                value: 1.
+            }]
+        );
+        t.rarity_hint = ItemRarity::Set;
+        assert!(draw(&t).affixes.is_empty());
     }
 
     #[test]
