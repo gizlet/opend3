@@ -1381,7 +1381,9 @@ pub fn synthesize_skill_spec(
         display_name.to_string()
     };
     let short_name: String = name.chars().take(3).collect();
-    let low = internal_name.to_ascii_lowercase();
+    // Power names can contain a possessive apostrophe where the identifier
+    // uses plain letters. Normalize both spellings before matching a role.
+    let low = internal_name.to_ascii_lowercase().replace(['\'', '’'], "");
     let ranged_cls = matches!(
         class,
         HeroClass::DemonHunter | HeroClass::Wizard | HeroClass::WitchDoctor
@@ -1809,6 +1811,27 @@ impl EliteAffix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn possessive_names_keep_the_identifier_role() {
+        let class = HeroClass::Crusader;
+        let starters = class.build_skills(&HashMap::new());
+        for name in ["Akarats", "Akarat's", "Akarat’s"] {
+            let spec = synthesize_skill_spec(
+                class,
+                &starters,
+                1,
+                30,
+                16,
+                name,
+                "",
+                Default::default(),
+                String::new(),
+                [0.; 8],
+            );
+            assert!(matches!(spec.effect, SkillEffect::Buff { .. }));
+        }
+    }
 
     #[test]
     fn all_seven_classes_have_distinct_power_snos_and_cover_primitives() {
