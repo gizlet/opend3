@@ -250,9 +250,18 @@ fn objective_sets(
 /// Decode a quest's steps and objectives.
 pub fn decode(arc: &CascArchive, quest_sno: i32) -> Option<QuestPlan> {
     let raw = arc.read_sno(quest_sno).ok()?;
-    let b = body(&raw);
+    decode_quest_data(arc, quest_sno, &raw, Quest::parse(&raw).ok()?)
+}
+
+pub(super) fn decode_quest_data(
+    arc: &CascArchive,
+    quest_sno: i32,
+    raw: &[u8],
+    quest: Quest,
+) -> Option<QuestPlan> {
+    let b = body(raw);
     let name = arc.sno_name(quest_sno)?.to_string();
-    if Quest::parse(&raw).ok()?.sno_id != quest_sno {
+    if quest.sno_id != quest_sno {
         return None;
     }
     let text = string_map(arc, &format!("Quest_{name}"));
@@ -395,7 +404,15 @@ pub fn decode_conversation(arc: &CascArchive, conv_sno: i32) -> Option<Conversat
         return None;
     }
     let raw = arc.read_sno(conv_sno).ok()?;
-    let b = body(&raw);
+    decode_conversation_data(arc, conv_sno, &raw)
+}
+
+pub(super) fn decode_conversation_data(
+    arc: &CascArchive,
+    conv_sno: i32,
+    raw: &[u8],
+) -> Option<ConversationPlan> {
+    let b = body(raw);
     let name = arc.sno_name(conv_sno)?.to_string();
     let mut npcs = [-1i32; 5];
     for (i, n) in npcs.iter_mut().enumerate() {

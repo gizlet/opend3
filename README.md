@@ -23,9 +23,12 @@ output="/path/to/opend3-data"
 "$engine" inspect --data "$install"
 "$engine" coverage --data "$install" --act 2 --verbose
 "$engine" coverage --data "$install" --json
+"$engine" coverage --data "$install" --json --verbose > coverage-details.json
 ```
 
 `coverage` scans the full client inventory even when `--act` restricts the campaign graph. Decode counts measure whether the engine can read each record. Separate columns measure linked playable monsters, executable monster power components, reachable quest chains, localized conversations and emitted items. `loot_sources` reports TreasureClass entries, empty Inventory tables, level-table rows, salvage references and GameBalance tables without a typed decoder. `item_material_links` counts identified references in the two material lists. Their presence does not tell us whether the materials are received or consumed. `item_intrinsic_rows` counts complete supported attribute blocks among emitted equipment templates that declare one.
+
+`--json` includes up to 12 gap examples per category. Add `--verbose` for every gap in the selected acts, campaign graph and economy, plus a `records` array for each client counter. Each array has `total` entries ordered by numeric `sno`. An entry carries `supported` and a `reason` on failure. Match item rows by the GameBalance source `sno` and zero-based physical `slot`. Decoded rows also carry a signed `gbid`, which can repeat. Unnamed slots, partial tails, duplicate IDs, exclusions and known slots in failed tables stay in the denominator. The records contain no asset payloads or localized text.
 
 The combat subset excludes civilians, navigation and presentation actions. `combat_monsters` checks the actor's stats, appearance and idle, move, attack and death references. A stationary melee actor needs its own monster record, a stationary role and distinct idle, strike and death clips. Its attack uses the source reach and cannot chase. It stays out of random waves. `combat_powers` covers generic components, including all linked combat slots. `rk3326_selected` covers the normal pools, explicit quest kill targets and bosses. `rk3326_catalog` adds placed variants available by explicit actor ID. Their event activation may still need a script. Per-act sums can count the same actor in several acts.
 

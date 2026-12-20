@@ -18,13 +18,27 @@ use opend3_sim::story::Story;
 
 use super::{graph::AreaGraph, AreaLayoutKind, DataModel, SceneEntry};
 
+const SAMPLE_LIMIT: usize = 12;
+
+/// Identification and outcome only. A GBID can be absent or duplicated, so an
+/// item is identified by its source SNO and physical slot, never by GBID alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Record {
+    sno: i32,
+    slot: Option<usize>,
+    gbid: Option<i32>,
+    reason: Option<&'static str>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Category {
     pub name: &'static str,
     pub total: usize,
     pub supported: usize,
-    /// Examples of unsupported records, for the report.
+    /// Client counters retain samples. The other counters retain every gap,
+    /// since the economy is also built outside the coverage command.
     pub gaps: Vec<String>,
+    records: Option<Vec<Record>>,
 }
 
 impl Category {
@@ -35,19 +49,44 @@ impl Category {
         }
     }
 
+    fn client(name: &'static str, detailed: bool) -> Self {
+        Self {
+            records: detailed.then(Vec::new),
+            ..Self::new(name)
+        }
+    }
+
     pub fn add(&mut self, ok: bool, label: impl FnOnce() -> String) {
         self.total += 1;
-        if ok {
-            self.supported += 1;
-        } else {
+        self.supported += usize::from(ok);
+        if !ok {
+            self.gaps.push(label());
+        }
+    }
+
+    fn add_sno(&mut self, sno: i32, reason: Option<&'static str>, label: impl FnOnce() -> String) {
+        self.total += 1;
+        self.supported += usize::from(reason.is_none());
+        if let Some(records) = &mut self.records {
+            records.push(Record {
+                sno,
+                slot: None,
+                gbid: None,
+                reason,
+            });
+        } else if reason.is_some() {
             self.sample_gap(label);
         }
     }
 
     fn sample_gap(&mut self, label: impl FnOnce() -> String) {
-        if self.gaps.len() < 12 {
+        if self.gaps.len() < SAMPLE_LIMIT {
             self.gaps.push(label());
         }
+    }
+
+    pub fn examples(&self) -> &[String] {
+        &self.gaps[..self.gaps.len().min(SAMPLE_LIMIT)]
     }
 
     pub fn percent(&self) -> f32 {
@@ -169,12 +208,19 @@ pub struct MapCoverage {
     pub loot_sources: LootSources,
     pub areas: usize,
     pub campaign: [Category; 4],
+    detailed: bool,
 }
 
 /// SceneIndex keeps every successful Scene parse. Worlds outside the act and
 /// portal index need a separate decode, which must not populate the packer's model.
-pub fn map_coverage(arc: &CascArchive, model: &DataModel, graph: &AreaGraph) -> MapCoverage {
+pub fn map_coverage(
+    arc: &CascArchive,
+    model: &DataModel,
+    graph: &AreaGraph,
+    detailed: bool,
+) -> MapCoverage {
     let client = client_categories(
+        detailed,
         arc.all_in_group(SnoGroup::Worlds as i32),
         arc.all_in_group(SnoGroup::Scene as i32),
         |id| model.worlds.contains_key(&id),
@@ -187,6 +233,7 @@ pub fn map_coverage(arc: &CascArchive, model: &DataModel, graph: &AreaGraph) -> 
         |id| model.scenes.get(id).is_some(),
     );
     MapCoverage {
+        detailed,
         client: client.into(),
         loot_sources: LootSources {
             toc_entries: arc.summary().toc_entries,
@@ -199,28 +246,42 @@ pub fn map_coverage(arc: &CascArchive, model: &DataModel, graph: &AreaGraph) -> 
 }
 
 fn client_categories(
-    worlds: Vec<&TocEntry>,
-    scenes: Vec<&TocEntry>,
+    detailed: bool,
+    mut worlds: Vec<&TocEntry>,
+    mut scenes: Vec<&TocEntry>,
     cached_world: impl Fn(i32) -> bool,
     read_world: impl Fn(i32) -> opend3_formats::Result<Vec<u8>>,
     scene_floor: impl Fn(i32) -> Option<bool>,
 ) -> [Category; 3] {
-    let mut world = Category::new("worlds_decoded");
-    let mut scene = Category::new("scenes_decoded");
-    let mut floor = Category::new("floor_candidates");
+    let mut world = Category::client("worlds_decoded", detailed);
+    let mut scene = Category::client("scenes_decoded", detailed);
+    let mut floor = Category::client("floor_candidates", detailed);
+    if detailed {
+        // The archive's name sort can leave equal names in hash map order.
+        worlds.sort_unstable_by_key(|e| e.sno_id);
+        scenes.sort_unstable_by_key(|e| e.sno_id);
+    }
     for e in worlds {
-        let decoded = cached_world(e.sno_id)
-            || read_world(e.sno_id)
-                .and_then(|bytes| WorldRecord::parse(&bytes))
-                .is_ok();
-        world.add(decoded, || format!("{} {}", e.sno_id, e.name));
+        let reason = if cached_world(e.sno_id) {
+            None
+        } else {
+            match read_world(e.sno_id) {
+                Err(_) => Some("read_failed"),
+                Ok(bytes) => WorldRecord::parse(&bytes).err().map(|_| "parse_failed"),
+            }
+        };
+        world.add_sno(e.sno_id, reason, || format!("{} {}", e.sno_id, e.name));
     }
     for e in scenes {
         let candidate = scene_floor(e.sno_id);
         let label = || format!("{} {}", e.sno_id, e.name);
-        scene.add(candidate.is_some(), label);
+        scene.add_sno(
+            e.sno_id,
+            candidate.is_none().then_some("decode_failed"),
+            label,
+        );
         if let Some(eligible) = candidate {
-            floor.add(eligible, label);
+            floor.add_sno(e.sno_id, (!eligible).then_some("ineligible"), label);
         }
     }
     [world, scene, floor]
@@ -229,25 +290,28 @@ fn client_categories(
 /// Drop each payload after parsing. Keep one small result per TOC entry,
 /// including failures, so capability uses the same denominator.
 fn decode_records<'a, T>(
+    detailed: bool,
     name: &'static str,
     mut entries: Vec<&'a TocEntry>,
     read: impl Fn(i32) -> opend3_formats::Result<Vec<u8>>,
     parse: impl Fn(&TocEntry, &[u8]) -> opend3_formats::Result<T>,
 ) -> (Category, Vec<(&'a TocEntry, Option<T>)>) {
     entries.sort_unstable_by_key(|e| e.sno_id);
-    let mut decoded = Category::new(name);
+    let mut decoded = Category::client(name, detailed);
     let mut records = Vec::with_capacity(entries.len());
     for e in entries {
         let result = read(e.sno_id)
-            .map_err(|err| format!("read: {err}"))
-            .and_then(|buf| parse(e, &buf).map_err(|err| format!("parse: {err}")));
+            .map_err(|err| ("read", "read_failed", err))
+            .and_then(|buf| parse(e, &buf).map_err(|err| ("parse", "parse_failed", err)));
         let value = match result {
             Ok(value) => {
-                decoded.add(true, String::new);
+                decoded.add_sno(e.sno_id, None, String::new);
                 Some(value)
             }
-            Err(err) => {
-                decoded.add(false, || format!("{} {} ({err})", e.sno_id, e.name));
+            Err((stage, reason, err)) => {
+                decoded.add_sno(e.sno_id, Some(reason), || {
+                    format!("{} {} ({stage}: {err})", e.sno_id, e.name)
+                });
                 None
             }
         };
@@ -257,15 +321,21 @@ fn decode_records<'a, T>(
 }
 
 fn capability<T>(
+    detailed: bool,
     name: &'static str,
     records: Vec<(&TocEntry, Option<T>)>,
-    gap: &'static str,
+    (reason, gap): (&'static str, &'static str),
     check: impl Fn(&TocEntry, T) -> bool,
 ) -> Category {
-    let mut c = Category::new(name);
+    let mut c = Category::client(name, detailed);
     for (e, parsed) in records {
         let result = parsed.map(|value| check(e, value));
-        c.add(result == Some(true), || {
+        let failure = match result {
+            None => Some("decode_failed"),
+            Some(false) => Some(reason),
+            Some(true) => None,
+        };
+        c.add_sno(e.sno_id, failure, || {
             let reason = if result.is_none() {
                 "decode failed"
             } else {
@@ -294,15 +364,17 @@ fn has_text(arc: &CascArchive, id: i32) -> bool {
 
 /// Full client scope even with --act. Keep placement, story and economy
 /// denominators independent of these record-level capability checks.
-pub fn client_record_categories(
+pub fn add_client_records(
+    map: &mut MapCoverage,
     arc: &CascArchive,
     model: &DataModel,
     eco: &super::items::Economy,
-    inventory: &mut LootSources,
-) -> Vec<Category> {
+) {
     use super::actors;
+    let detailed = map.detailed;
     let read = |id| arc.read_sno(id);
     let (monsters, links) = decode_records(
+        detailed,
         "monsters_decoded",
         arc.all_in_group(SnoGroup::Monster as i32),
         read,
@@ -321,51 +393,74 @@ pub fn client_record_categories(
         .map(|m| (m.actor_sno, m.monster_sno))
         .collect();
     let linked = capability(
+        detailed,
         "monsters_playable",
         links,
-        "no matching playable actor",
+        ("no_matching_playable_actor", "no matching playable actor"),
         |e, actor| playable.contains(&(actor, e.sno_id)),
     );
     let (powers, specs) = decode_records(
+        detailed,
         "powers_decoded",
         arc.all_in_group(SnoGroup::Power as i32),
         read,
         decode_power,
     );
     let components = capability(
+        detailed,
         "power_components",
         specs,
-        "no supported monster component",
+        (
+            "no_supported_monster_component",
+            "no supported monster component",
+        ),
         |_, supported| supported,
     );
     let (quests, plans) = decode_records(
+        detailed,
         "quests_decoded",
         arc.all_in_group(SnoGroup::Quest as i32),
         read,
-        |_, buf| Quest::parse(buf).map(|_| ()),
+        |e, buf| {
+            let quest = Quest::parse(buf)?;
+            Ok(super::quests::decode_quest_data(arc, e.sno_id, buf, quest)
+                .is_some_and(|p| !p.chain().is_empty()))
+        },
     );
-    let chains = capability("quest_chains", plans, "no reachable step", |e, ()| {
-        has_chain(arc, e.sno_id)
-    });
+    let chains = capability(
+        detailed,
+        "quest_chains",
+        plans,
+        ("no_reachable_step", "no reachable step"),
+        |_, reachable| reachable,
+    );
     let (ranges, _) = decode_records(
+        detailed,
         "quest_ranges_decoded",
         arc.all_in_group(SnoGroup::QuestRange as i32),
         read,
         |_, buf| opend3_formats::quest::QuestRange::parse(buf).map(|_| ()),
     );
     let (conversations, dialogue) = decode_records(
+        detailed,
         "conversations_decoded",
         arc.all_in_group(SnoGroup::Conversation as i32),
         read,
-        |_, buf| Conversation::parse(buf).map(|_| ()),
+        |e, buf| {
+            Conversation::parse(buf)?;
+            Ok(super::quests::decode_conversation_data(arc, e.sno_id, buf)
+                .is_some_and(|p| p.lines.iter().any(|line| !line.texts.is_empty())))
+        },
     );
     let localized = capability(
+        detailed,
         "conversations_text",
         dialogue,
-        "no localized line",
-        |e, ()| has_text(arc, e.sno_id),
+        ("no_localized_line", "no localized line"),
+        |_, localized| localized,
     );
-    let mut out = vec![monsters, powers, quests, conversations, ranges];
+    map.client
+        .extend([monsters, powers, quests, conversations, ranges]);
     let emitted = eco
         .items
         .iter()
@@ -374,14 +469,16 @@ pub fn client_record_categories(
         .chain(eco.gems.iter().map(|g| g.id.as_str()))
         .collect();
     let [sources, rows, used] = item_categories(
+        detailed,
         arc.all_in_group(SnoGroup::GameBalance as i32),
         |id| arc.read_sno_base(id),
         emitted,
-        inventory,
+        &mut map.loot_sources,
     );
-    inventory.finish_levels(|id| arc.toc_entry(id).is_some());
-    out.extend([sources, rows, linked, components, chains, localized, used]);
-    out
+    map.loot_sources
+        .finish_levels(|id| arc.toc_entry(id).is_some());
+    map.client
+        .extend([sources, rows, linked, components, chains, localized, used]);
 }
 
 // GameBalance::parse omits unnamed slots and incomplete tails. Use the v2469
@@ -389,55 +486,118 @@ pub fn client_record_categories(
 const ITEM_STRIDE: usize = 1408;
 
 fn item_categories(
+    detailed: bool,
     mut entries: Vec<&TocEntry>,
     read: impl Fn(i32) -> opend3_formats::Result<Vec<u8>>,
     mut emitted: BTreeSet<&str>,
     inventory: &mut LootSources,
 ) -> [Category; 3] {
-    let mut sources = Category::new("gamebalance_sources");
-    let mut rows = Category::new("item_rows_decoded");
-    let mut used = Category::new("item_rows_emitted");
+    let mut sources = Category::client("gamebalance_sources", detailed);
+    let mut rows = Category::client("item_rows_decoded", detailed);
+    let mut used = Category::client("item_rows_emitted", detailed);
+    let mut seen = BTreeSet::new();
     entries.sort_unstable_by_key(|e| e.sno_id);
     for e in entries {
+        let label = |reason: &str| format!("{} {} ({reason})", e.sno_id, e.name);
         let mut declared = 0;
+        let mut failure = "read_failed";
         let result = read(e.sno_id).and_then(|buf| {
+            failure = "parse_failed";
             let (version, _) = read_sno_header(&buf)?;
+            let mut data = &[][..];
             if read_i32(&buf, 0x1c)? == gb_type::ITEMS {
                 if version != EXPECTED_GAMEBALANCE_VERSION {
+                    failure = "unsupported_version";
                     return Err(FormatError::Unsupported(format!("Items version {version}")));
                 }
                 let slot = SerData::read(&buf, 0x38)?;
                 declared = (slot.size as usize).div_ceil(ITEM_STRIDE);
+                data = slot.slice(&buf)?;
             }
             let table = GameBalance::parse(&buf)?;
             inventory.observe(&table, &buf);
             inventory.level_data(&e.name, &table.table);
-            Ok(table)
-        });
-        let label = |reason: &str| format!("{} {} ({reason})", e.sno_id, e.name);
-        let decoded = match result {
-            Ok(gb) => {
-                sources.add(true, String::new);
-                let GameBalanceTable::Items(items) = gb.table else {
-                    continue;
+            let GameBalanceTable::Items(items) = table.table else {
+                return Ok(0);
+            };
+            let excluded_table = detailed && super::items::is_junk(&e.name);
+            let mut parsed = items.iter();
+            for (slot, chunk) in data.chunks(ITEM_STRIDE).enumerate() {
+                // The parser skips exactly the empty fixed strings and partial
+                // tails. Keep their physical positions in both record lists.
+                let mut record = Record {
+                    sno: e.sno_id,
+                    slot: Some(slot),
+                    gbid: None,
+                    reason: None,
                 };
-                for item in &items {
-                    used.add(emitted.remove(item.name.as_str()), || {
-                        label(&format!("{} not emitted or duplicate", item.name))
-                    });
+                let mut emission = None;
+                if chunk.len() != ITEM_STRIDE {
+                    record.reason = Some("partial_slot");
+                } else if chunk[0] == 0 {
+                    record.reason = Some("unnamed_slot");
+                } else {
+                    let item = parsed
+                        .next()
+                        .expect("one parsed item per complete named slot");
+                    record.gbid = Some(item.hash);
+                    // A test table can contain a copy of an emitted production
+                    // row. Attribute the one success to the production slot.
+                    let duplicate = detailed && !excluded_table && !seen.insert(item.hash);
+                    if !excluded_table && emitted.remove(item.name.as_str()) {
+                        used.supported += 1;
+                    } else if !detailed {
+                        used.sample_gap(|| {
+                            label(&format!("{} not emitted or duplicate", item.name))
+                        });
+                    } else {
+                        emission = Some(if excluded_table {
+                            "excluded_table"
+                        } else if super::items::is_junk(&item.name) {
+                            "excluded_item"
+                        } else if duplicate {
+                            "duplicate_gbid"
+                        } else {
+                            "not_emitted"
+                        });
+                    }
                 }
-                items.len()
+                if let (Some(decoded), Some(emitted)) = (&mut rows.records, &mut used.records) {
+                    decoded.push(record);
+                    record.reason = record.reason.or(emission);
+                    emitted.push(record);
+                }
+            }
+            debug_assert!(parsed.next().is_none());
+            Ok(items.len())
+        });
+        let decoded = match result {
+            Ok(n) => {
+                sources.add_sno(e.sno_id, None, String::new);
+                n
             }
             Err(err) => {
-                sources.add(false, || label(&err.to_string()));
+                sources.add_sno(e.sno_id, Some(failure), || label(&err.to_string()));
+                // A bad table can still have a known declaration. Never infer
+                // a row count for an unreadable or unsupported declaration.
+                for category in [&mut rows, &mut used] {
+                    if let Some(records) = &mut category.records {
+                        records.extend((0..declared).map(|slot| Record {
+                            sno: e.sno_id,
+                            slot: Some(slot),
+                            gbid: None,
+                            reason: Some("source_failed"),
+                        }));
+                    }
+                }
                 0
             }
         };
         rows.total += declared;
         rows.supported += decoded;
-        if decoded < declared {
+        used.total += declared;
+        if !detailed && decoded < declared {
             let missing = declared - decoded;
-            used.total += missing;
             let gap = || label(&format!("{missing} undecoded slots of {declared}"));
             for category in [&mut rows, &mut used] {
                 category.sample_gap(gap);
@@ -828,7 +988,7 @@ pub fn render_text(rows: &[ActCoverage], verbose: bool) -> String {
             }
             for c in &r.categories {
                 if !c.gaps.is_empty() {
-                    let _ = writeln!(s, "  gaps[{}]: {}", c.name, c.gaps.join(", "));
+                    let _ = writeln!(s, "  gaps[{}]: {}", c.name, c.examples().join(", "));
                 }
             }
         }
@@ -854,7 +1014,11 @@ pub fn render_map_text(map: &MapCoverage, verbose: bool) -> String {
         for c in categories {
             let _ = writeln!(s, "  {:<20} {}", c.name, c.ratio());
             if verbose && !c.gaps.is_empty() {
-                let _ = writeln!(s, "      examples outside count: {}", c.gaps.join(", "));
+                let _ = writeln!(
+                    s,
+                    "      examples outside count: {}",
+                    c.examples().join(", ")
+                );
             }
         }
     }
@@ -882,7 +1046,45 @@ fn json_string(s: &mut String, value: &str) {
     s.push('"');
 }
 
-fn category_fields(s: &mut String, categories: &[Category]) {
+/// The full gap list and the records come from the same outcomes. Neither
+/// includes client labels, parser error text, localized strings or payloads.
+fn client_records_json(s: &mut String, records: &[Record]) {
+    for (i, (r, reason)) in records
+        .iter()
+        .filter_map(|r| Some((r, r.reason?)))
+        .enumerate()
+    {
+        if i > 0 {
+            s.push(',');
+        }
+        let _ = write!(s, "\"{}", r.sno);
+        if let Some(slot) = r.slot {
+            let _ = write!(s, " slot {slot}");
+        }
+        let _ = write!(s, " ({reason})\"");
+    }
+    s.push_str(r#"],"records":["#);
+    for (i, r) in records.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        let _ = write!(s, r#"{{"sno":{}"#, r.sno);
+        if let Some(slot) = r.slot {
+            let _ = write!(s, r#","slot":{slot}"#);
+        }
+        if let Some(gbid) = r.gbid {
+            let _ = write!(s, r#","gbid":{gbid}"#);
+        }
+        let _ = write!(s, r#","supported":{}"#, r.reason.is_none());
+        if let Some(reason) = r.reason {
+            s.push_str(r#","reason":"#);
+            json_string(s, reason);
+        }
+        s.push('}');
+    }
+}
+
+fn category_fields(s: &mut String, categories: &[Category], detailed: bool) {
     for (i, c) in categories.iter().enumerate() {
         if i > 0 {
             s.push(',');
@@ -893,24 +1095,34 @@ fn category_fields(s: &mut String, categories: &[Category]) {
             r#":{{"supported":{},"total":{},"gaps":["#,
             c.supported, c.total
         );
-        for (j, gap) in c.gaps.iter().enumerate() {
-            if j > 0 {
-                s.push(',');
+        if let Some(records) = &c.records {
+            debug_assert_eq!(records.len(), c.total);
+            debug_assert_eq!(
+                records.iter().filter(|r| r.reason.is_none()).count(),
+                c.supported
+            );
+            client_records_json(s, records);
+        } else {
+            let gaps = if detailed { &c.gaps } else { c.examples() };
+            for (j, gap) in gaps.iter().enumerate() {
+                if j > 0 {
+                    s.push(',');
+                }
+                json_string(s, gap);
             }
-            json_string(s, gap);
         }
         s.push_str("]}");
     }
 }
 
-fn acts_json(rows: &[ActCoverage]) -> String {
+fn acts_json(rows: &[ActCoverage], detailed: bool) -> String {
     let mut s = String::from(r#"{"acts":["#);
     for (i, r) in rows.iter().enumerate() {
         if i > 0 {
             s.push(',');
         }
         let _ = write!(s, "{{\"act\":{},\"categories\":{{", r.act);
-        category_fields(&mut s, &r.categories);
+        category_fields(&mut s, &r.categories, detailed);
         s.push_str("}}");
     }
     s.push(']');
@@ -918,19 +1130,19 @@ fn acts_json(rows: &[ActCoverage]) -> String {
 }
 
 pub fn render_json(rows: &[ActCoverage]) -> String {
-    acts_json(rows) + "}"
+    acts_json(rows, false) + "}"
 }
 
 pub fn render_report_json(rows: &[ActCoverage], map: &MapCoverage, economy: &[Category]) -> String {
-    let mut s = acts_json(rows);
+    let mut s = acts_json(rows, map.detailed);
     s.push_str(r#","client":{"note":"#);
     json_string(&mut s, CLIENT_NOTE);
     s.push(',');
-    category_fields(&mut s, &map.client);
+    category_fields(&mut s, &map.client, map.detailed);
     let _ = write!(s, r#"}},"campaign":{{"areas":{},"note":"#, map.areas);
     json_string(&mut s, GRAPH_NOTE);
     s.push(',');
-    category_fields(&mut s, &map.campaign);
+    category_fields(&mut s, &map.campaign, map.detailed);
     let src = &map.loot_sources;
     let _ = write!(
         s,
@@ -947,7 +1159,7 @@ pub fn render_report_json(rows: &[ActCoverage], map: &MapCoverage, economy: &[Ca
         src.salvage_toc_matches,
         src.salvage_item_matches
     );
-    category_fields(&mut s, economy);
+    category_fields(&mut s, economy, map.detailed);
     s.push_str(r#"},"loot_weights":"offline_policy"}"#);
     s
 }
@@ -964,6 +1176,7 @@ mod tests {
     #[test]
     fn missing_toc_records_and_decorative_scenes_stay_separate() {
         let [worlds, scenes, floors] = client_categories(
+            false,
             vec![
                 &entry(SnoGroup::Worlds, 1),
                 &entry(SnoGroup::Worlds, 2),
@@ -1026,6 +1239,7 @@ mod tests {
             .collect();
         entries[0].name = "Synthetic_Projectile".into();
         let (decoded, records) = decode_records(
+            false,
             "powers_decoded",
             entries.iter().collect(),
             |id| match id {
@@ -1043,7 +1257,13 @@ mod tests {
             },
             decode_power,
         );
-        let components = capability("power_components", records, "no component", |_, ok| ok);
+        let components = capability(
+            false,
+            "power_components",
+            records,
+            ("no_component", "no component"),
+            |_, ok| ok,
+        );
         assert_eq!(counts(&decoded), (2, 16));
         assert_eq!(counts(&components), (1, 16));
         assert_eq!(decoded.gaps.len(), 12);
@@ -1051,6 +1271,7 @@ mod tests {
         assert!(decoded.gaps[1].starts_with("2 entry2 (parse: invalid format: Power SNO too short"));
         assert!(decoded.gaps[11].starts_with("12 entry12 "));
         let map = MapCoverage {
+            detailed: false,
             client: vec![decoded, components],
             areas: 0,
             campaign: graph_categories(&AreaGraph::default(), |_| false, |_| false),
@@ -1061,6 +1282,109 @@ mod tests {
         assert!(json.contains(r#""power_components":{"supported":1,"total":16"#));
         assert!(render_map_text(&map, true).contains("read: not found: absent"));
         assert!(!render_map_text(&map, false).contains("read: not found: absent"));
+    }
+
+    #[test]
+    fn verbose_json_orders_all_outcomes_and_removes_the_gap_limit_only_on_request() {
+        let report = |detailed, reverse| {
+            let mut entries: Vec<_> = (1..=16).map(|id| entry(SnoGroup::Power, id)).collect();
+            if reverse {
+                entries.reverse();
+            }
+            let reads = std::cell::Cell::new(0);
+            let (decoded, records) = decode_records(
+                detailed,
+                "powers_decoded",
+                entries.iter().collect(),
+                |id| {
+                    reads.set(reads.get() + 1);
+                    if id == 1 {
+                        Err(FormatError::NotFound("private path".into()))
+                    } else {
+                        Ok(vec![])
+                    }
+                },
+                |e, _| {
+                    if e.sno_id < 15 {
+                        Err(FormatError::Invalid("private contents".into()))
+                    } else {
+                        Ok(e.sno_id == 16)
+                    }
+                },
+            );
+            let components = capability(
+                detailed,
+                "power_components",
+                records,
+                ("no_component", "no component"),
+                |_, supported| supported,
+            );
+            assert_eq!(reads.get(), 16);
+            assert_eq!(counts(&decoded), (2, 16));
+            assert_eq!(counts(&components), (1, 16));
+            let mut client = client_categories(
+                detailed,
+                entries.iter().collect(),
+                entries.iter().collect(),
+                |_| true,
+                |_| unreachable!(),
+                |id| match id {
+                    1 => None,
+                    2 => Some(false),
+                    _ => Some(true),
+                },
+            )
+            .to_vec();
+            client.extend([
+                decoded,
+                components,
+                Category::client("quest_ranges_decoded", detailed),
+            ]);
+            let gaps = |name| {
+                let mut c = Category::new(name);
+                for id in 1..=16 {
+                    c.add(false, || format!("{name} #{id}"));
+                }
+                c
+            };
+            let mut campaign = graph_categories(&AreaGraph::default(), |_| false, |_| false);
+            campaign[0] = gaps("world_refs");
+            let map = MapCoverage {
+                detailed,
+                client,
+                areas: 0,
+                campaign,
+                loot_sources: LootSources::default(),
+            };
+            let rows = [ActCoverage {
+                act: 2,
+                categories: vec![gaps("combat_powers")],
+                ..Default::default()
+            }];
+            assert!(!render_text(&rows, true).contains("combat_powers #13"));
+            render_report_json(&rows, &map, &[gaps("excluded_items")])
+        };
+        let concise = report(false, true);
+        let verbose = report(true, true);
+        assert_eq!(verbose, report(true, false));
+        assert!(!concise.contains(r#""records""#));
+        for name in ["excluded_items", "combat_powers", "world_refs"] {
+            assert!(concise.contains(&format!("{name} #12")));
+            assert!(!concise.contains(&format!("{name} #13")));
+            assert!(verbose.contains(&format!("{name} #16")));
+        }
+        assert!(!verbose.contains("private"));
+        assert!(!verbose.contains("entry16"));
+        assert!(verbose.contains(r#""records":[{"sno":1,"supported":false,"reason":"read_failed"},{"sno":2,"supported":false,"reason":"parse_failed"}"#));
+        assert!(verbose.contains(r#""15 (no_component)""#));
+        assert!(verbose.contains(
+            r#"{"sno":15,"supported":false,"reason":"no_component"},{"sno":16,"supported":true}"#
+        ));
+        assert!(verbose.contains(r#""floor_candidates":{"supported":14,"total":15,"gaps":["2 (ineligible)"],"records":[{"sno":2,"#));
+        assert!(verbose.contains(
+            r#""quest_ranges_decoded":{"supported":0,"total":0,"gaps":[],"records":[]}"#
+        ));
+        println!("{verbose}");
     }
 
     #[test]
@@ -1117,6 +1441,7 @@ mod tests {
             .map(|id| entry(SnoGroup::GameBalance, id))
             .collect();
         let [sources, rows, used] = item_categories(
+            false,
             entries.iter().collect(),
             |id| {
                 if id == 2 {
@@ -1151,6 +1476,90 @@ mod tests {
         assert!(sources.gaps[1].contains("out of bounds"));
         assert!(rows.gaps[0].contains("2 undecoded slots of 5"));
         assert!(rows.gaps[1].contains("6 undecoded slots of 6"));
+    }
+
+    #[test]
+    fn verbose_items_keep_source_slot_identity_including_gaps_and_exclusions() {
+        let mut entries: Vec<_> = (1..=4)
+            .rev()
+            .map(|id| entry(SnoGroup::GameBalance, id))
+            .collect();
+        entries[3].name = "test_table".into();
+        let scan = |detailed| {
+            item_categories(
+                detailed,
+                entries.iter().collect(),
+                |id| {
+                    let names: &[&str] = match id {
+                        1 => &["gear"],
+                        2 => &["", "gear", "gear", "debug_sample", "missing"],
+                        3 => &[],
+                        _ => return Err(FormatError::NotFound("missing".into())),
+                    };
+                    let size = names.len() * ITEM_STRIDE + usize::from(id == 2);
+                    let mut bytes = record(id, EXPECTED_GAMEBALANCE_VERSION, 0x40 + size);
+                    bytes[0x1c..0x20].copy_from_slice(&gb_type::ITEMS.to_le_bytes());
+                    bytes[0x38..0x3c].copy_from_slice(&0x30u32.to_le_bytes());
+                    let declared = if id == 3 { 2 * ITEM_STRIDE } else { size };
+                    bytes[0x3c..0x40].copy_from_slice(&(declared as u32).to_le_bytes());
+                    for (slot, name) in names.iter().enumerate() {
+                        let start = 0x40 + slot * ITEM_STRIDE;
+                        bytes[start..start + name.len()].copy_from_slice(name.as_bytes());
+                    }
+                    Ok(bytes)
+                },
+                BTreeSet::from(["gear"]),
+                &mut LootSources::default(),
+            )
+        };
+        let brief = scan(false);
+        let detailed = scan(true);
+        for (a, b) in brief.iter().zip(&detailed) {
+            assert_eq!(counts(a), counts(b));
+            assert!(a.records.is_none());
+            let records = b.records.as_ref().unwrap();
+            assert_eq!(records.len(), a.total);
+            assert_eq!(
+                records.iter().filter(|r| r.reason.is_none()).count(),
+                a.supported
+            );
+        }
+        let [sources, rows, used] = &detailed;
+        assert_eq!(counts(sources), (2, 4));
+        assert_eq!(counts(rows), (5, 9));
+        assert_eq!(counts(used), (1, 9));
+        let records = used.records.as_ref().unwrap();
+        assert_eq!(
+            records.iter().map(|r| r.reason).collect::<Vec<_>>(),
+            [
+                Some("excluded_table"),
+                Some("unnamed_slot"),
+                None,
+                Some("duplicate_gbid"),
+                Some("excluded_item"),
+                Some("not_emitted"),
+                Some("partial_slot"),
+                Some("source_failed"),
+                Some("source_failed"),
+            ]
+        );
+        for (decoded, emitted) in rows.records.as_ref().unwrap().iter().zip(records) {
+            assert_eq!(
+                (decoded.sno, decoded.slot, decoded.gbid),
+                (emitted.sno, emitted.slot, emitted.gbid)
+            );
+        }
+        assert_eq!(records[2].gbid, records[3].gbid);
+        assert_eq!(
+            records[2].gbid,
+            Some(opend3_formats::gamebalance::gbid_hash("gear"))
+        );
+        let mut json = String::new();
+        category_fields(&mut json, &detailed, true);
+        assert!(json.contains(r#"{"sno":2,"slot":1,"gbid":"#));
+        assert!(json.contains(r#"{"sno":3,"slot":1,"supported":false,"reason":"source_failed"}"#));
+        assert!(!json.contains("debug_sample"));
+        println!("{{{json}}}");
     }
 
     #[test]
@@ -1304,9 +1713,17 @@ mod tests {
             ..Default::default()
         }];
         let map = MapCoverage {
+            detailed: false,
             areas: 0,
-            client: client_categories(vec![], vec![], |_| false, |_| unreachable!(), |_| None)
-                .into(),
+            client: client_categories(
+                false,
+                vec![],
+                vec![],
+                |_| false,
+                |_| unreachable!(),
+                |_| None,
+            )
+            .into(),
             campaign: graph_categories(&AreaGraph::default(), |_| false, |_| false),
             loot_sources: LootSources::default(),
         };

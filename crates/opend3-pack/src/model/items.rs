@@ -124,7 +124,7 @@ pub struct Economy {
 /// adventure-mode reagents, secret levels); reported, not counted.
 pub const EXCLUDED_PREFIX: &str = "excluded_";
 
-fn is_junk(name: &str) -> bool {
+pub(super) fn is_junk(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     [
         "test",
