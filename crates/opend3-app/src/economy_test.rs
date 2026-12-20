@@ -36,9 +36,11 @@ fn verify_roll(
                 && if d.modifiers.is_empty() {
                     d.kind == af.kind && (d.min..=d.max).contains(&af.value)
                 } else {
-                    d.modifiers
-                        .iter()
-                        .any(|m| m.kind == af.kind && (m.min..=m.max).contains(&af.value))
+                    d.modifiers.iter().any(|m| {
+                        m.kind == af.kind
+                            && (!m.kind.targets_power() || m.param == af.power_sno)
+                            && (m.min..=m.max).contains(&af.value)
+                    })
                 }
         });
         if !valid {

@@ -1289,7 +1289,7 @@ pub fn draw_modal_panel(
                 right_x + 8.0 * scale,
                 iy,
                 sc * 0.82,
-                &af.kind.format_zh(af.value),
+                &affix_text(af, world),
                 [122, 168, 255, 255],
             );
             iy += 13.5 * scale;
@@ -4073,7 +4073,7 @@ fn draw_switch_radial_inventory(
                 .affixes
                 .iter()
                 .take(2)
-                .map(|a| a.kind.format_zh(a.value))
+                .map(|a| affix_text(a, world))
                 .collect::<Vec<_>>()
                 .join("  ·  ");
             hud.text(
@@ -4180,6 +4180,20 @@ pub(crate) fn available_recipes(
         .collect();
     unlocked.sort_by_key(|r| (std::cmp::Reverse(r.level), r.slot as u8, r.rarity as u8));
     unlocked
+}
+
+fn affix_text(af: &opend3_sim::items::ItemAffix, world: &CombatWorld) -> String {
+    let effect = af.kind.format_zh(af.value);
+    if !af.kind.targets_power() {
+        return effect;
+    }
+    let label = world
+        .hero
+        .skill_pool
+        .iter()
+        .find(|s| s.power_sno == af.power_sno)
+        .map_or_else(|| format!("技能 #{}", af.power_sno), |s| s.name.clone());
+    format!("{label} {effect}")
 }
 
 fn recipe_cost(r: &CraftRecipe, world: &CombatWorld) -> String {

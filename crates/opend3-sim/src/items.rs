@@ -279,10 +279,24 @@ pub enum AffixKind {
     PoisonDamagePct = 103,
     ArcaneDamagePct = 104,
     HolyDamagePct = 105,
+    FearOnHitPct = 106,
+    BlindOnHitPct = 107,
+    ChillOnHitPct = 108,
+    ImmobilizeOnHitPct = 109,
+    KnockbackOnHitPct = 110,
+    PowerDamagePct = 111,
+    PowerResourceReduction = 112,
+    PowerCooldownReduction = 113,
+    PowerDurationIncrease = 114,
+    PowerCritPct = 115,
+    DamageUndeadPct = 116,
+    DamageDemonPct = 117,
+    DamageBeastPct = 118,
+    DamageHumanPct = 119,
 }
 
 impl AffixKind {
-    pub const ALL: [Self; 106] = [
+    pub const ALL: [Self; 120] = [
         Self::Strength,
         Self::Dexterity,
         Self::Intelligence,
@@ -389,6 +403,20 @@ impl AffixKind {
         Self::PoisonDamagePct,
         Self::ArcaneDamagePct,
         Self::HolyDamagePct,
+        Self::FearOnHitPct,
+        Self::BlindOnHitPct,
+        Self::ChillOnHitPct,
+        Self::ImmobilizeOnHitPct,
+        Self::KnockbackOnHitPct,
+        Self::PowerDamagePct,
+        Self::PowerResourceReduction,
+        Self::PowerCooldownReduction,
+        Self::PowerDurationIncrease,
+        Self::PowerCritPct,
+        Self::DamageUndeadPct,
+        Self::DamageDemonPct,
+        Self::DamageBeastPct,
+        Self::DamageHumanPct,
     ];
 
     pub const fn from_u8(v: u8) -> Option<Self> {
@@ -507,7 +535,32 @@ impl AffixKind {
             Self::PoisonDamagePct => format!("{value:+.1}% 毒素技能伤害"),
             Self::ArcaneDamagePct => format!("{value:+.1}% 奥术技能伤害"),
             Self::HolyDamagePct => format!("{value:+.1}% 神圣技能伤害"),
+            Self::FearOnHitPct => format!("{value:+.1}% 恐惧几率"),
+            Self::BlindOnHitPct => format!("{value:+.1}% 致盲几率"),
+            Self::ChillOnHitPct => format!("{value:+.1}% 冰冷几率"),
+            Self::ImmobilizeOnHitPct => format!("{value:+.1}% 定身几率"),
+            Self::PowerDamagePct => format!("伤害 {value:+.1}%"),
+            Self::PowerResourceReduction => format!("消耗降低 {value:.1}"),
+            Self::PowerCooldownReduction => format!("冷却缩短 {value:.1} 秒"),
+            Self::PowerDurationIncrease => format!("持续时间 {value:+.1} 秒"),
+            Self::DamageUndeadPct => format!("对亡灵伤害 {value:+.1}%"),
+            Self::DamageDemonPct => format!("对恶魔伤害 {value:+.1}%"),
+            Self::DamageBeastPct => format!("对野兽伤害 {value:+.1}%"),
+            Self::DamageHumanPct => format!("对人类伤害 {value:+.1}%"),
+            Self::PowerCritPct => format!("暴击几率 {value:+.1}%"),
+            Self::KnockbackOnHitPct => format!("{value:+.1}% 击退几率"),
         }
+    }
+
+    pub fn targets_power(self) -> bool {
+        matches!(
+            self,
+            Self::PowerDamagePct
+                | Self::PowerResourceReduction
+                | Self::PowerCooldownReduction
+                | Self::PowerDurationIncrease
+                | Self::PowerCritPct
+        )
     }
 
     /// Percentage kinds: data stores them as fractions (`0.05` = 5%).
@@ -535,6 +588,10 @@ impl AffixKind {
                 | Self::HitEffectPct
                 | Self::WeaponDamagePct
                 | Self::ArmorPct
+                | Self::DamageUndeadPct
+                | Self::DamageDemonPct
+                | Self::DamageBeastPct
+                | Self::DamageHumanPct
                 | Self::EliteDamagePct
                 | Self::EliteReductionPct
                 | Self::MissileReductionPct
@@ -557,6 +614,13 @@ impl AffixKind {
                 | Self::PoisonDamagePct
                 | Self::ArcaneDamagePct
                 | Self::HolyDamagePct
+                | Self::FearOnHitPct
+                | Self::BlindOnHitPct
+                | Self::ChillOnHitPct
+                | Self::ImmobilizeOnHitPct
+                | Self::PowerDamagePct
+                | Self::PowerCritPct
+                | Self::KnockbackOnHitPct
         )
     }
 }
@@ -609,13 +673,27 @@ impl AffixModifier {
             (707, -1) => K::CcReductionPct,
             (740, -1) => K::ResourceCostReductionPct,
             (1076, -1) => K::PickupRadius,
+            (1117 | 1140, -1) => K::FearOnHitPct,
             (1118 | 1141, -1) => K::StunOnHitPct,
+            (1119 | 1142, -1) => K::BlindOnHitPct,
             (1120 | 1143, -1) => K::FreezeOnHitPct,
+            (1121 | 1144, -1) => K::ChillOnHitPct,
             (1122 | 1145, -1) => K::SlowOnHitPct,
+            (1123 | 1146, -1) => K::ImmobilizeOnHitPct,
+            (1124 | 1147, -1) => K::KnockbackOnHitPct,
             (1128, -1) => K::MissileReductionPct,
             (1129, -1) => K::MeleeReductionPct,
             (1131, -1) => K::EliteReductionPct,
+            (1133, 0) => K::DamageUndeadPct,
+            (1133, 1) => K::DamageDemonPct,
+            (1133, 2) => K::DamageBeastPct,
+            (1133, 3) => K::DamageHumanPct,
             (1134, -1) => K::EliteDamagePct,
+            (1196, 1..) => K::PowerDamagePct,
+            (1198, 1..) => K::PowerResourceReduction,
+            (1200, 1..) => K::PowerCooldownReduction,
+            (1202, 1..) => K::PowerDurationIncrease,
+            (1203, 1..) => K::PowerCritPct,
             (1208, -1) => K::Strength,
             (1209, -1) => K::Dexterity,
             (1210, -1) => K::Intelligence,
@@ -703,6 +781,8 @@ pub struct AffixDef {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ItemAffix {
+    /// Positive only for modifiers tied to one active skill. Older saves omit it.
+    pub power_sno: i32,
     pub kind: AffixKind,
     pub value: f32,
 }
@@ -879,7 +959,13 @@ impl GemDef {
         self.effects
             .iter()
             .filter(|e| e.0 == selected)
-            .map(|&(_, kind, value)| value.is_finite().then_some(ItemAffix { kind, value }))
+            .map(|&(_, kind, value)| {
+                value.is_finite().then_some(ItemAffix {
+                    power_sno: -1,
+                    kind,
+                    value,
+                })
+            })
             .collect()
     }
 }
@@ -919,7 +1005,46 @@ pub struct Inventory {
     pub gems: Vec<(String, u32)>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SkillBonuses {
+    pub damage_pct: f32,
+    pub cost: f32,
+    pub cooldown: f32,
+    pub duration: f32,
+    pub crit_pct: f32,
+}
+
 impl Inventory {
+    pub fn skill_bonuses(&self, hero_level: u32, power: i32) -> SkillBonuses {
+        let mut b = SkillBonuses::default();
+        if power <= 0 {
+            return b;
+        }
+        for (idx, item) in self.equipped.iter().enumerate().take(EQUIP_SLOT_COUNT) {
+            let Some(it) = item else {
+                continue;
+            };
+            if !it.slot.matches(EquipSlot::ALL[idx]) || u32::from(it.req_level) > hero_level {
+                continue;
+            }
+            for a in it
+                .affixes
+                .iter()
+                .filter(|a| a.power_sno == power && a.value.is_finite())
+            {
+                match a.kind {
+                    AffixKind::PowerDamagePct => b.damage_pct += a.value,
+                    AffixKind::PowerResourceReduction => b.cost += a.value,
+                    AffixKind::PowerCooldownReduction => b.cooldown += a.value,
+                    AffixKind::PowerDurationIncrease => b.duration += a.value,
+                    AffixKind::PowerCritPct => b.crit_pct += a.value,
+                    _ => {}
+                }
+            }
+        }
+        b
+    }
+
     pub fn new() -> Self {
         Self {
             equipped: vec![None; EQUIP_SLOT_COUNT],
@@ -1403,6 +1528,7 @@ pub struct DerivedStats {
     pub resource_bonus: f32,
     pub resource_cost_reduction: f32,
     pub elite_damage: f32,
+    pub damage_vs_type: [f32; 4],
     pub elite_reduction: f32,
     pub melee_reduction: f32,
     pub missile_reduction: f32,
@@ -1415,6 +1541,11 @@ pub struct DerivedStats {
     pub stun_on_hit: f32,
     pub freeze_on_hit: f32,
     pub slow_on_hit: f32,
+    pub fear_on_hit: f32,
+    pub blind_on_hit: f32,
+    pub chill_on_hit: f32,
+    pub immobilize_on_hit: f32,
+    pub knockback_on_hit: f32,
     /// Indexed by GameBalance element (physical, fire, lightning, cold, poison, arcane, holy).
     pub resist: [f32; 7],
     pub element_reduction: [f32; 7],
@@ -1538,6 +1669,10 @@ impl DerivedStats {
             }
             for af in &item.affixes {
                 match af.kind {
+                    AffixKind::DamageUndeadPct => s.damage_vs_type[0] += af.value,
+                    AffixKind::DamageDemonPct => s.damage_vs_type[1] += af.value,
+                    AffixKind::DamageBeastPct => s.damage_vs_type[2] += af.value,
+                    AffixKind::DamageHumanPct => s.damage_vs_type[3] += af.value,
                     AffixKind::Strength => s.strength += af.value,
                     AffixKind::Dexterity => s.dexterity += af.value,
                     AffixKind::Intelligence => s.intelligence += af.value,
@@ -1588,6 +1723,11 @@ impl DerivedStats {
                     AffixKind::StunOnHitPct => s.stun_on_hit += af.value,
                     AffixKind::FreezeOnHitPct => s.freeze_on_hit += af.value,
                     AffixKind::SlowOnHitPct => s.slow_on_hit += af.value,
+                    AffixKind::FearOnHitPct => s.fear_on_hit += af.value,
+                    AffixKind::BlindOnHitPct => s.blind_on_hit += af.value,
+                    AffixKind::ChillOnHitPct => s.chill_on_hit += af.value,
+                    AffixKind::ImmobilizeOnHitPct => s.immobilize_on_hit += af.value,
+                    AffixKind::KnockbackOnHitPct => s.knockback_on_hit += af.value,
                     AffixKind::ResourceCostReductionPct => {
                         s.resource_cost_reduction +=
                             (100.0 - s.resource_cost_reduction) * af.value * 0.01;
@@ -1642,6 +1782,13 @@ impl DerivedStats {
                     AffixKind::PoisonDamagePct => s.element_damage[4] += af.value,
                     AffixKind::ArcaneDamagePct => s.element_damage[5] += af.value,
                     AffixKind::HolyDamagePct => s.element_damage[6] += af.value,
+                    // Read the target at cast time, so changing one skill cannot
+                    // grant the same modifier to another skill in its slot.
+                    AffixKind::PowerDamagePct
+                    | AffixKind::PowerResourceReduction
+                    | AffixKind::PowerCooldownReduction
+                    | AffixKind::PowerDurationIncrease
+                    | AffixKind::PowerCritPct => {}
                     // Legacy unparameterized kinds cannot identify a target.
                     AffixKind::SingleResist
                     | AffixKind::ResourceRegen
@@ -2097,7 +2244,7 @@ impl AffixDef {
     }
 
     fn roll_into(&self, rng: &mut u64, out: &mut Vec<ItemAffix>) {
-        let mut roll = |kind: AffixKind, min: f32, max: f32| {
+        let mut roll = |kind: AffixKind, min: f32, max: f32, power_sno: i32| {
             let u = next_rand_f32(rng);
             let value = if !kind.is_percent() && min.fract() == 0.0 && max.fract() == 0.0 {
                 min + ((max - min + 1.0) * u).floor()
@@ -2105,15 +2252,21 @@ impl AffixDef {
                 min + (max - min) * u
             };
             out.push(ItemAffix {
+                power_sno,
                 kind,
                 value: value.clamp(min, max),
             });
         };
         if self.modifiers.is_empty() {
-            roll(self.kind, self.min, self.max);
+            roll(self.kind, self.min, self.max, -1);
         }
         for m in &self.modifiers {
-            roll(m.kind, m.min, m.max);
+            roll(
+                m.kind,
+                m.min,
+                m.max,
+                if m.kind.targets_power() { m.param } else { -1 },
+            );
         }
     }
 }
@@ -2362,7 +2515,11 @@ fn instantiate_item(
             _ => 1.0,
         }
         .max(1.0);
-        affixes.push(ItemAffix { kind, value: val });
+        affixes.push(ItemAffix {
+            power_sno: -1,
+            kind,
+            value: val,
+        });
     }
 
     let reduction = affixes
@@ -2452,6 +2609,25 @@ mod tests {
     }
 
     #[test]
+    fn targeted_affix_roll_keeps_the_power_instead_of_a_global_bonus() {
+        let mut a = affix();
+        a.kind = AffixKind::PowerDamagePct;
+        a.modifiers = vec![AffixModifier {
+            attribute: 1196,
+            param: 4200,
+            kind: a.kind,
+            min: a.min,
+            max: a.max,
+        }];
+        assert!(a.valid_range());
+        let mut effects = Vec::new();
+        a.roll_into(&mut 33, &mut effects);
+        assert_eq!(effects[0].power_sno, 4200);
+        assert_eq!(AffixModifier::kind_for(1196, -1), None);
+        assert_eq!(AffixModifier::kind_for(1293, 4200), None);
+    }
+
+    #[test]
     fn grouped_rolls_are_atomic_and_count_choices_not_stats() {
         let mut inv = Inventory::new();
         inv.add_gems("a", 3);
@@ -2491,6 +2667,7 @@ mod tests {
             assert_eq!(
                 pair[0],
                 ItemAffix {
+                    power_sno: -1,
                     kind: AffixKind::Strength,
                     value: 5.
                 }
@@ -2544,6 +2721,7 @@ mod tests {
         )
         .unwrap();
         item.affixes.push(ItemAffix {
+            power_sno: -1,
             kind: AffixKind::Sockets,
             value: 1.,
         });
@@ -2574,18 +2752,22 @@ mod tests {
         assert!(item.affixes.is_empty());
         item.affixes = vec![
             ItemAffix {
+                power_sno: -1,
                 kind: AffixKind::WeaponDamagePct,
                 value: 50.,
             },
             ItemAffix {
+                power_sno: -1,
                 kind: AffixKind::BonusDamage,
                 value: 2.,
             },
             ItemAffix {
+                power_sno: -1,
                 kind: AffixKind::FireBase,
                 value: 2.,
             },
             ItemAffix {
+                power_sno: -1,
                 kind: AffixKind::FireDelta,
                 value: 4.,
             },
@@ -2595,6 +2777,7 @@ mod tests {
         ring.dmg_min = 0.;
         ring.dmg_max = 0.;
         ring.affixes = vec![ItemAffix {
+            power_sno: -1,
             kind: AffixKind::BonusDamage,
             value: 4.,
         }];
@@ -2603,6 +2786,53 @@ mod tests {
         let stats = DerivedStats::compute_for_class(8, &inv, -1, 0, [0.; 4], [0.; 4]);
         assert_eq!(stats.damage_min, 56. + 14. * 1.5 + 4.);
         assert_eq!(stats.damage_max, 75. + 20. * 1.5 + 4.);
+    }
+
+    #[test]
+    fn on_hit_control_pairs_require_untargeted_percentages() {
+        use AffixKind as K;
+        let mut inv = Inventory::new();
+        let mut item = try_roll_item_for_slot(
+            &mut 1,
+            1,
+            8,
+            EquipSlot::Boots,
+            ItemRarity::Common,
+            &[template()],
+            &[],
+        )
+        .unwrap();
+        for (a, weapon, kind, value) in [
+            (1117, 1140, K::FearOnHitPct, 1.),
+            (1119, 1142, K::BlindOnHitPct, 2.),
+            (1121, 1144, K::ChillOnHitPct, 3.),
+            (1123, 1146, K::ImmobilizeOnHitPct, 4.),
+            (1124, 1147, K::KnockbackOnHitPct, 5.),
+        ] {
+            assert!(kind.is_percent());
+            assert!(kind.format_zh(value).contains('%'));
+            for attr in [a, weapon] {
+                assert_eq!(AffixModifier::kind_for(attr, -1), Some(kind));
+                assert_eq!(AffixModifier::kind_for(attr, 0), None);
+                item.affixes.push(ItemAffix {
+                    power_sno: -1,
+                    kind,
+                    value,
+                });
+            }
+        }
+        inv.equipped[EquipSlot::Boots as usize] = Some(item);
+        let s = DerivedStats::compute(8, &inv, -1);
+        assert_eq!(
+            [
+                s.fear_on_hit,
+                s.blind_on_hit,
+                s.chill_on_hit,
+                s.immobilize_on_hit,
+                s.knockback_on_hit
+            ],
+            [2., 4., 6., 8., 10.]
+        );
     }
 
     #[test]
@@ -2632,6 +2862,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(a, p, value)| ItemAffix {
+            power_sno: -1,
             kind: AffixModifier::kind_for(a, p).unwrap(),
             value,
         })
@@ -2974,7 +3205,11 @@ mod tests {
             AffixKind::CcReductionPct,
         ]
         .into_iter()
-        .map(|kind| ItemAffix { kind, value: 100.0 })
+        .map(|kind| ItemAffix {
+            power_sno: -1,
+            kind,
+            value: 100.0,
+        })
         .collect();
         inv.add_to_bag(item);
         assert!(inv.equip_from_bag_at_level(0, 4).is_none());
@@ -3125,14 +3360,17 @@ mod tests {
             armor: 12.0,
             affixes: vec![
                 ItemAffix {
+                    power_sno: -1,
                     kind: AffixKind::Strength,
                     value: 22.0,
                 },
                 ItemAffix {
+                    power_sno: -1,
                     kind: AffixKind::Vitality,
                     value: 18.0,
                 },
                 ItemAffix {
+                    power_sno: -1,
                     kind: AffixKind::LifeOnHit,
                     value: 14.0,
                 },

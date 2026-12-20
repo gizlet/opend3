@@ -279,6 +279,15 @@ impl PackRuntime {
     }
 }
 
+fn monster_types(content: &crate::model::content::WorldContent) -> BTreeMap<String, i32> {
+    content
+        .monsters
+        .iter()
+        .chain(content.bosses.iter().map(|b| &b.monster))
+        .filter_map(|m| Some((m.id.clone(), m.info.stats.as_ref()?.monster_type)))
+        .collect()
+}
+
 /// Development shortcut: rebuild only the story (quests, conversations, story NPCs and
 /// gizmos) of an existing pack from the CASC data, leaving meshes, textures and audio as
 /// they are. New voice clips are not added; run a full pack for those.
@@ -369,6 +378,7 @@ pub fn refresh_story<P: AsRef<Path>>(
         return Err(format!("story refresh needs new assets (monster={missing_actor}, appearance={missing_model}, voice={missing_voice}), run a full pack without --story-only"));
     }
     let mut catalog = pack.catalog;
+    catalog.set_monster_types(&monster_types(&content));
     if let Some(text) = &opts.loot_policy {
         opend3_sim::items::DropPolicy::parse(text)?;
         catalog.set_section(crate::catalog::TAG_LOOT_POLICY, text.as_bytes().to_vec());
@@ -705,6 +715,9 @@ pub fn build_pack<P: AsRef<Path>>(
         t_content.elapsed().as_secs_f32()
     );
     cat_summary.catalog.set_monster_meta(&monster_meta);
+    cat_summary
+        .catalog
+        .set_monster_types(&monster_types(&content));
 
     let t_story = Instant::now();
     let mut story =

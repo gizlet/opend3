@@ -21,6 +21,7 @@ pub struct AreaFlags {
 #[derive(Default)]
 pub struct AreaDirectory {
     pub nodes: Vec<PackedWorldNode>,
+    pub monster_types: std::collections::BTreeMap<String, i32>,
     monsters: HashMap<String, Vec<String>>,
     bosses: HashMap<String, Vec<String>>,
     skills: HashMap<String, Vec<MonsterSkill>>,
@@ -45,6 +46,7 @@ impl AreaDirectory {
     pub fn from_pack(pack: &PackRuntime) -> Self {
         let mut dir = Self {
             nodes: pack.catalog.world_nodes(),
+            monster_types: pack.catalog.monster_types(),
             ..Self::default()
         };
         for a in pack.catalog.area_content() {

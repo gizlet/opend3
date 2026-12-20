@@ -8,9 +8,11 @@ use opend3_formats::gamebalance::{
     gbid_hash, AffixRow, GameBalance, GameBalanceTable, ItemRow, ItemTypeRow, RecipeRecord,
     RecipeRow, SocketedEffectRow,
 };
+use opend3_formats::skillkit::SkillKit;
 use opend3_formats::stringlist::StringList;
 use opend3_formats::SnoGroup;
 use opend3_sim::items::{AffixKind, AffixModifier, EquipSlot, ItemRarity};
+use opend3_sim::skills::{synthesize_skill_spec, HeroClass, SkillEffect, SkillSpec};
 
 use super::coverage::Category;
 use super::graph::AreaGraph;
@@ -302,6 +304,31 @@ fn duplicate_ids(ids: impl Iterator<Item = i32>) -> HashSet<i32> {
     ids.filter(|&id| !seen.insert(id)).collect()
 }
 
+// A target must be an active skill and its simulated component must consume
+// this particular modifier. Keep unsupported targets out of item rolls.
+fn supports_modifier(m: &AffixModifier, skills: &HashMap<i32, SkillSpec>) -> bool {
+    if !m.kind.targets_power() {
+        return true;
+    }
+    let Some(s) = skills.get(&m.param) else {
+        return false;
+    };
+    match m.kind {
+        AffixKind::PowerDamagePct | AffixKind::PowerCritPct => {
+            !matches!(s.effect, SkillEffect::Buff { .. })
+        }
+        AffixKind::PowerResourceReduction => s.resource_delta < 0. || s.resource_per_sec > 0.,
+        AffixKind::PowerCooldownReduction => {
+            s.cooldown > 0.28 && !matches!(s.effect, SkillEffect::ChannelAoe { .. })
+        }
+        AffixKind::PowerDurationIncrease => matches!(
+            s.effect,
+            SkillEffect::GroundDot { .. } | SkillEffect::Summon { .. } | SkillEffect::Buff { .. }
+        ),
+        _ => false,
+    }
+}
+
 /// Read the whole economy from data.
 pub fn build_economy(arc: &CascArchive) -> Economy {
     build_economy_with_recipe_rules(arc, |_, _, _| {})
@@ -322,6 +349,7 @@ pub fn build_economy_with_recipe_rules(
     let mut types: HashMap<i32, ItemTypeRow> = HashMap::new();
     let mut item_rows: Vec<(ItemRow, u8)> = Vec::new();
     let mut affix_rows: Vec<AffixRow> = Vec::new();
+    let mut active_skills = HashMap::new();
     let mut recipe_rows: Vec<(RecipeRow, u8)> = Vec::new();
     let mut socket_rows: Vec<SocketedEffectRow> = Vec::new();
     let mut excluded = Category::new("excluded_recipes");
@@ -354,6 +382,52 @@ pub fn build_economy_with_recipe_rules(
             GameBalanceTable::Items(rows) => {
                 let hint = if lower.contains("legendary") { 4 } else { 0 };
                 item_rows.extend(rows.into_iter().map(|r| (r, hint)));
+            }
+            GameBalanceTable::Heroes(rows) => {
+                for hero in rows {
+                    let Some(cls) = HeroClass::from_str_loose(&hero.name) else {
+                        continue;
+                    };
+                    let Ok(kit) = arc
+                        .read_sno_base(hero.skillkit_sno)
+                        .and_then(|raw| SkillKit::parse(&raw))
+                    else {
+                        continue;
+                    };
+                    let starters = cls.build_skills(&HashMap::new());
+                    for a in kit.actives {
+                        let Some(e) = arc
+                            .toc_entry(a.power_sno)
+                            .filter(|e| e.group == SnoGroup::Power as i32)
+                        else {
+                            continue;
+                        };
+                        let Ok(power) = arc
+                            .read_sno_base(a.power_sno)
+                            .and_then(|raw| opend3_formats::power::Power::parse(&raw))
+                        else {
+                            continue;
+                        };
+                        let name = if power.name.is_empty() {
+                            &e.name
+                        } else {
+                            &power.name
+                        };
+                        let spec = synthesize_skill_spec(
+                            cls,
+                            &starters,
+                            a.power_sno,
+                            a.category,
+                            a.unlock_level.clamp(1, 70) as u8,
+                            name,
+                            "",
+                            Default::default(),
+                            String::new(),
+                            Default::default(),
+                        );
+                        active_skills.insert(a.power_sno, spec);
+                    }
+                }
             }
             GameBalanceTable::Affixes(rows) => affix_rows.extend(rows),
             GameBalanceTable::SocketedEffects(rows) => socket_rows.extend(rows),
@@ -420,7 +494,8 @@ pub fn build_economy_with_recipe_rules(
             .filter(|e| e.gem == row.hash && e.spec.attribute >= 0)
         {
             let parsed = effect(&e.spec).filter(|m| {
-                m.min == m.max
+                !m.kind.targets_power()
+                    && m.min == m.max
                     && (e.item_type == all || types.contains_key(&e.item_type))
                     && seen.insert((e.item_type, m.kind))
             });
@@ -553,14 +628,19 @@ pub fn build_economy_with_recipe_rules(
             excluded_affixes.add(false, || row.name.clone());
             continue;
         }
-        let a = affix_data(row, legendary_hash).filter(|_| !ambiguous_affixes.contains(&row.hash));
+        let a = affix_data(row, legendary_hash).filter(|a| {
+            !ambiguous_affixes.contains(&row.hash)
+                && a.modifiers
+                    .iter()
+                    .all(|m| supports_modifier(m, &active_skills))
+        });
         affix_cov.add(a.is_some(), || {
             format!(
                 "{} (attr {})",
                 row.name,
                 row.specs
                     .iter()
-                    .find(|s| effect(s).is_none())
+                    .find(|s| effect(s).is_none_or(|m| !supports_modifier(&m, &active_skills)))
                     .or_else(|| row.specs.first())
                     .map_or(-1, |s| s.attribute)
             )

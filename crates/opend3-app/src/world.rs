@@ -533,7 +533,11 @@ fn load_area_from_meta(
                 .iter()
                 .position(|m| m.behavior == MonsterBehavior::Goblin)
             {
-                let _ = world.spawn_treasure_goblin(gidx, None);
+                if let Some(id) = world.spawn_treasure_goblin(gidx, None) {
+                    if let Some(goblin) = world.monsters.iter_mut().find(|m| m.id == id) {
+                        goblin.monster_type = monster_stats[gidx].monster_type;
+                    }
+                }
             }
         }
     }
@@ -5984,6 +5988,7 @@ fn announce_area(world: &mut CombatWorld, title: &str) {
 
 /// Shared with the headless campaign so that actions have the same stats.
 pub(crate) fn monster_table(pack: &PackRuntime) -> Vec<MonsterStats> {
+    let dir = crate::areas::dir();
     let meta: HashMap<_, _> = pack
         .catalog
         .monster_meta()
@@ -5996,6 +6001,7 @@ pub(crate) fn monster_table(pack: &PackRuntime) -> Vec<MonsterStats> {
         .map(|m| {
             let (bh, skel) = meta.get(&m.id).copied().unwrap_or_default();
             MonsterStats {
+                monster_type: dir.monster_types.get(&m.id).copied(),
                 max_hp: m.max_hp,
                 damage: m.damage,
                 move_speed: m.move_speed,
@@ -6015,7 +6021,15 @@ pub(crate) fn spawn_configured_boss(world: &mut CombatWorld, boss_def: Option<&P
         let id = world.spawn_boss(
             &bd.id, &bd.name, bd.max_hp, bd.damage, bd.radius, bd.scale, bd.xp, None,
         );
-        world.set_monster_skills(id, crate::areas::dir().skills(&bd.id));
+        let dir = crate::areas::dir();
+        if let Some(b) = world
+            .monsters
+            .iter_mut()
+            .find(|m| m.id == id && m.boss_id.as_deref() == Some(bd.id.as_str()))
+        {
+            b.monster_type = dir.monster_types.get(&bd.id).copied();
+            world.set_monster_skills(id, dir.skills(&bd.id));
+        }
     }
 }
 

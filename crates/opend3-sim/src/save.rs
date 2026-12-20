@@ -207,7 +207,13 @@ fn item_to_json(it: &ItemInstance) -> String {
     let aff: Vec<String> = it
         .affixes
         .iter()
-        .map(|a| format!("[{},{}]", a.kind as u8, a.value))
+        .map(|a| {
+            if a.kind.targets_power() {
+                format!("[{},{},{}]", a.kind as u8, a.value, a.power_sno)
+            } else {
+                format!("[{},{}]", a.kind as u8, a.value)
+            }
+        })
         .collect();
     format!(
         "{{\"uid\":{},\"tid\":\"{}\",\"n\":\"{}\",\"s\":{},\"r\":{},\"il\":{},\"rl\":{},\"app\":{},\"d0\":{},\"d1\":{},\"aps\":{},\"arm\":{},\"sv\":{},\"af\":[{}],\"gm\":[{}]}}",
@@ -399,13 +405,30 @@ fn parse_item_obj(obj: &str) -> Result<ItemInstance, String> {
             while s.starts_with('[') {
                 if let Some((pair, rest)) = extract_bracketed(s, '[', ']') {
                     let inner = &pair[1..pair.len() - 1];
-                    if let Some((k, v)) = inner.split_once(',') {
-                        if let (Ok(ku), Ok(vf)) = (k.trim().parse::<u8>(), v.trim().parse::<f32>())
-                        {
-                            if let Some(kind) = AffixKind::from_u8(ku) {
-                                affixes.push(ItemAffix { kind, value: vf });
-                            }
-                        }
+                    let mut values = inner.split(',').map(str::trim);
+                    let kind = values
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .and_then(AffixKind::from_u8);
+                    let value = values
+                        .next()
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .filter(|v| v.is_finite());
+                    if let (Some(kind), Some(value)) = (kind, value) {
+                        let power_sno = if kind.targets_power() {
+                            values
+                                .next()
+                                .and_then(|v| v.parse::<i32>().ok())
+                                .filter(|&id| id > 0)
+                                .ok_or("missing skill modifier target")?
+                        } else {
+                            -1
+                        };
+                        affixes.push(ItemAffix {
+                            kind,
+                            value,
+                            power_sno,
+                        });
                     }
                     s = rest.trim_start();
                     s = s.strip_prefix(',').unwrap_or(s).trim_start();
@@ -560,10 +583,17 @@ mod tests {
             armor: 0.0,
             affixes: vec![
                 ItemAffix {
+                    power_sno: 40404,
+                    kind: AffixKind::PowerDamagePct,
+                    value: 7.8125,
+                },
+                ItemAffix {
+                    power_sno: -1,
                     kind: AffixKind::Strength,
                     value: 14.0,
                 },
                 ItemAffix {
+                    power_sno: -1,
                     kind: AffixKind::CritChancePct,
                     value: 4.5,
                 },

@@ -49,7 +49,7 @@ Use separate destinations for combined and split sets. When both are present the
 
 Each v5 world archive stores a compressed index and independently compressed area data. Areas release their navigation and props on travel. Stitched dungeons read tile boundaries and load the selected tiles. Transitions discard inactive graphics resources. The reader accepts v3 and v4 world indexes, which keep the full map data in memory. Rebuild for current content and streaming.
 
-Use `--story-only` with the original source, locale, act selection and output to update the catalog. It cannot supply missing models, change the world graph or add voices. If the inputs are incompatible, rebuild without that flag. `--split-gzla` creates optional staging directories with `asset.json` and `CHECKSUMS` under each output's `gzla` directory. Repeat the flag when refreshing staged content. These directories are for local verification and are separate from the launcher's local data slot.
+Use `--story-only` with the original source, locale, act selection and output to update the story, monster types and economy in the catalog. It cannot supply missing models, change the world graph or add voices. If the inputs are incompatible, rebuild without that flag. `--split-gzla` creates optional staging directories with `asset.json` and `CHECKSUMS` under each output's `gzla` directory. Repeat the flag when refreshing staged content. These directories are for local verification and are separate from the launcher's local data slot.
 
 ## Run on a handheld
 
@@ -69,6 +69,10 @@ Move with the D-pad or WASD. Use A to attack or interact, X for the secondary sk
 The installation contains client data for worlds, scene markers, actors, powers, quests, conversations and GameBalance tables. Some world joins, generated layouts, server events and combat timings require local approximations. A manually activated trigger, a wave used in place of a named group or an inferred encounter location is reported as such. Unresolved alternatives stay unresolved. The public engine does not contain original server scripts or a verified official drop table.
 
 The packer preserves supported item and affix ranges, equipment levels, recipe ingredients, gem effects and random affix counts. Required equipment levels are inferred from the client table layout. Unsupported effects, including unimplemented power-specific procs, remain gaps. A usable base template alone does not establish complete legendary behavior. The editable [offline policy](crates/opend3-sim/rules/loot.policy) supplies equipment rates, relative rarity and slot weights, bonus drops, quest payouts and merchant stock. Use `pack --loot-policy <file>` to embed a custom policy. Magic find grants a chance to take the better of two rolls from the same weights. These tuning choices have no claim to official server probabilities.
+
+When the client identifies a playable target, a skill affix stores that skill's numeric ID in the rolled item and in the save. Damage, resource costs, critical chance, cooldowns and duration apply only to that skill. A projectile, ground effect, dash or summon keeps the critical chance bonus from its cast. Older unqualified save entries cannot supply a skill ID. Monster-type bonuses use the target record, with no type bonus when an older pack omits that record.
+
+On-hit control probabilities come from the equipment tables. The offline simulator chooses effect duration, boss resistance and displacement. It distinguishes fear, blinding, chilling, immobilization, knockback, slow, freeze and stun. Equipment upgrades require the exact input template and never consume equipped or socketed items. A recipe with more eligible copies than required is rejected to avoid silently choosing a favorite item.
 
 ```sh
 for check in walk world-graph drlg combat boss skills skills-all props loot economy story quest audio; do

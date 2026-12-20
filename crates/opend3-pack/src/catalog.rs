@@ -1892,6 +1892,29 @@ impl CatalogPack {
         out
     }
 
+    /// Monster type is independent of combat role. Missing data on older
+    /// catalogs never defaults to type zero (undead).
+    pub fn set_monster_types(&mut self, types: &BTreeMap<String, i32>) {
+        let mut w = BinWriter::new();
+        w.write_u32(types.len() as u32);
+        for (id, kind) in types {
+            w.write_str(id);
+            w.write_i32(*kind);
+        }
+        self.set_section(*b"MTYP", w.into_bytes());
+    }
+
+    pub fn monster_types(&self) -> BTreeMap<String, i32> {
+        let Some(buf) = self.section(*b"MTYP") else {
+            return BTreeMap::new();
+        };
+        let mut r = BinReader::new(buf);
+        let count = r.read_u32().unwrap_or_default();
+        (0..count)
+            .map_while(|_| Some((r.read_str().ok()?, r.read_i32().ok()?)))
+            .collect()
+    }
+
     pub fn set_monster_meta(&mut self, rows: &[PackedMonsterMeta]) {
         let mut w = BinWriter::with_capacity(rows.len() * 20 + 4);
         w.write_u32(rows.len() as u32);
@@ -3154,6 +3177,15 @@ pub(crate) fn snap_to_area_walkable(area: &PackedArea, hint: [f32; 2]) -> [f32; 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absent_monster_types_do_not_default_to_undead() {
+        let mut c = CatalogPack::default();
+        assert!(c.monster_types().is_empty());
+        let types = BTreeMap::from([("one".to_owned(), 0), ("two".to_owned(), 2)]);
+        c.set_monster_types(&types);
+        assert_eq!(c.monster_types(), types);
+    }
 
     #[test]
     fn tuned_monster_powers_keep_distinct_slots_and_read_legacy_rows() {
