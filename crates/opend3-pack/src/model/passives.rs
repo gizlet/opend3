@@ -153,6 +153,10 @@ fn rule(text: &str, class: HeroClass, lookup: impl Fn(u8) -> Option<f32>) -> Opt
         ("你在装备上每镶嵌一颗宝石，可获得~点力量。", &[v]) => {
             (Kind::GemStrength, v, 0.)
         }
+        ("你的主要技能生成额外@点憎恨值。", &[v]) => (Kind::PrimaryHatred, v, 0.),
+        ("你的主要技能可额外生成@点愤怒值。使愤怒值上限提高@点。", &[v, s]) => {
+            (Kind::PrimaryWrath, v, s)
+        }
         _ => return None,
     };
     let result = Rule {
@@ -205,6 +209,7 @@ pub(super) fn compile(
     heroes: &BTreeMap<i32, Option<HeroClass>>,
     text: &HashMap<String, String>,
     affixes: &[AffixRow],
+    generators: &HashSet<HeroClass>,
 ) -> (Compiled, [Category; 2]) {
     let mut numeric = Category::new("passive_rule_inputs");
     let mut links = Category::new("item_grant_links");
@@ -229,6 +234,10 @@ pub(super) fn compile(
             }
             rule(text.get(&format!("{key}_var_stats"))?, class, |index| {
                 passive_value(&power, index)
+            })
+            .filter(|r| {
+                !matches!(r.kind, Kind::PrimaryHatred | Kind::PrimaryWrath)
+                    || generators.contains(&class)
             })
         })();
         numeric.add(value.is_some(), || id.to_string());

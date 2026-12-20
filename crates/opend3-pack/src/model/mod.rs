@@ -20,6 +20,7 @@ pub mod hits;
 pub mod items;
 pub mod passives;
 pub mod powers;
+pub mod primary;
 mod quest_floor;
 mod quest_grid;
 pub mod quests;

@@ -865,6 +865,7 @@ pub(crate) fn run_session(
     let (cast_inputs, discipline) = pack.catalog.cast_data()?;
     let elements = pack.catalog.skill_elements()?;
     let hits = pack.catalog.weapon_hits()?;
+    let generators = pack.catalog.primary_gains()?;
     let passive_rules = pack.catalog.passive_rules()?;
     let mut resource_limits = [0.; 7];
     if !cast_inputs.is_empty() {
@@ -898,8 +899,41 @@ pub(crate) fn run_session(
                 .map(|p| (p.sno_id, p.display_name))
                 .collect();
             let mut pools = build_hero_skill_pools(pack, &pnames, &cast_inputs, &elements, &hits);
+            let mut known = HashSet::new();
             let mut installed = HashSet::new();
-            for (&class, (_, passives)) in &mut pools {
+            for (&class, (skills, passives)) in &mut pools {
+                let mut members = 0;
+                let mut starters = 0;
+                for skill in skills {
+                    if let Some(row) = generators.get(&skill.power_sno) {
+                        if !row.compatible(class, skill)
+                            || !known.insert(skill.power_sno)
+                            || discipline
+                                .as_ref()
+                                .is_some_and(|d| d.powers.contains(&skill.power_sno))
+                        {
+                            return Err(
+                                "PGEN references an incompatible or duplicated generator".into()
+                            );
+                        }
+                        members += 1;
+                        starters += usize::from(skill.unlock_level == 1);
+                        skill.primary_gains = row.gains.map(Some);
+                    }
+                }
+                if (members > 0 && starters != 1)
+                    || (members < 2
+                        && passive_rules.values().any(|r| {
+                            r.class == class
+                                && matches!(
+                                    r.kind,
+                                    opend3_sim::passives::Kind::PrimaryHatred
+                                        | opend3_sim::passives::Kind::PrimaryWrath
+                                )
+                        }))
+                {
+                    return Err("PGEN lacks a primary group for the equipped kit".into());
+                }
                 for p in passives {
                     if let Some(&rule) = passive_rules.get(&p.power_sno) {
                         if class != rule.class || !installed.insert(p.power_sno) {
@@ -908,6 +942,9 @@ pub(crate) fn run_session(
                         p.rule = Some(rule);
                     }
                 }
+            }
+            if known.len() != generators.len() {
+                return Err("PGEN references an unavailable active skill".into());
             }
             if installed.len() != passive_rules.len() {
                 return Err("PSKL references an unknown passive skill".into());
@@ -1378,7 +1415,7 @@ pub(crate) fn run_session(
             .filter(|s| !s.dmg_formula.is_empty())
             .count();
         println!(
-            "PASS --test-skills-all | classes=7 active_skills={skills_tested} passives={passives_seen} rune_swaps={rune_swaps} formulas={formulas_present} max_dmg={max_dmg:.0} cast_inputs={} costs={} first_hits={} cooldowns={} secondary_skills={} element_rows={} direct_hit_variants={} passive_rules={} grant_rows={grant_rows}",
+            "PASS --test-skills-all | classes=7 active_skills={skills_tested} passives={passives_seen} rune_swaps={rune_swaps} formulas={formulas_present} max_dmg={max_dmg:.0} cast_inputs={} costs={} first_hits={} cooldowns={} secondary_skills={} element_rows={} direct_hit_variants={} passive_rules={} grant_rows={grant_rows} primary_generators={} primary_inherited={}",
             cast_inputs.len(),
             cast_inputs.values().filter(|v| v[0].cost.is_some()).count(),
             cast_inputs.values().filter(|v| v[0].first_hit.is_some()).count(),
@@ -1387,6 +1424,7 @@ pub(crate) fn run_session(
             elements.len(),
             hits.values().flatten().flatten().count(),
             passive_rules.len(),
+            generators.len(),generators.values().map(|g|g.inherited.count_ones()).sum::<u32>(),
         );
         return Ok(());
     }
