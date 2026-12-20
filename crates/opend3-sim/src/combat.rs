@@ -7,9 +7,9 @@ use opend3_formats::NAV_CELL_SIZE;
 
 use crate::formula::{eval_power_damage_mult, FormulaEnv};
 use crate::items::{
-    compare_item_deltas, default_craft_recipes, roll_item_for_slot, roll_random_drop_slot,
-    roll_rarity, roll_vendor_stock, DerivedStats, DropKind, EquipSlot, GroundDrop, Inventory,
-    ItemCompareDelta, ItemInstance, ItemRarity, ItemTemplate,
+    compare_item_deltas, roll_item_for_slot, roll_random_drop_slot, roll_rarity, roll_vendor_stock,
+    DerivedStats, DropKind, EquipSlot, GroundDrop, Inventory, ItemCompareDelta, ItemInstance,
+    ItemRarity, ItemTemplate,
 };
 use crate::quest::{QuestEvent, QuestLog};
 use crate::save::{SaveData, SAVE_FORMAT_VERSION};
@@ -938,6 +938,18 @@ pub struct CombatWorld {
     pub shake_duration: f32,
     pub shake_amp: f32,
     pub item_templates: Vec<ItemTemplate>,
+    /// Affixes from data (`AffixList`).
+    pub affix_defs: Vec<crate::items::AffixDef>,
+    in_proc: bool,
+    /// Gems and jeweler combines from data.
+    pub gem_defs: Vec<crate::items::GemDef>,
+    pub gem_recipes: Vec<crate::items::GemRecipe>,
+    /// Legendary power bursts triggered (for smoke tests).
+    pub procs_fired: u32,
+    /// Gems picked up (for smoke tests).
+    pub gems_found: u32,
+    /// Artisan recipes from data.
+    pub craft_recipes: Vec<crate::items::CraftRecipe>,
     pub exp_table: Vec<u32>,
     pub target_monster_id: Option<u32>,
     pub recent_kills: u32,
@@ -1008,6 +1020,13 @@ impl CombatWorld {
             shake_duration: 0.0,
             shake_amp: 0.0,
             item_templates: Vec::new(),
+            affix_defs: Vec::new(),
+            in_proc: false,
+            gem_defs: Vec::new(),
+            gem_recipes: Vec::new(),
+            procs_fired: 0,
+            gems_found: 0,
+            craft_recipes: Vec::new(),
             exp_table: Vec::new(),
             target_monster_id: None,
             recent_kills: 0,
@@ -1143,6 +1162,37 @@ impl CombatWorld {
                 age: 0.0,
             });
         }
+        // Death's breath: elites of high level.
+        if is_elite && lv >= 61 && self.next_f32() < 0.5 {
+            self.hero.inventory.materials.deaths_breath += 1;
+        }
+        // Gem drop: a gem of the highest data level the hero has reached.
+        if !self.gem_defs.is_empty() && self.next_f32() < if is_elite { 0.35 } else { 0.05 } {
+            let best = self
+                .gem_defs
+                .iter()
+                .filter(|g| u32::from(g.item_level) <= lv)
+                .map(|g| g.item_level)
+                .max()
+                .unwrap_or_else(|| {
+                    self.gem_defs
+                        .iter()
+                        .map(|g| g.item_level)
+                        .min()
+                        .unwrap_or(1)
+                });
+            let pool: Vec<usize> = (0..self.gem_defs.len())
+                .filter(|&i| self.gem_defs[i].item_level == best)
+                .collect();
+            if !pool.is_empty() {
+                let pick = pool[(self.next_u32() as usize) % pool.len()];
+                let g = &self.gem_defs[pick];
+                let (id, name) = (g.id.clone(), g.name.clone());
+                self.hero.inventory.add_gems(&id, 1);
+                self.gems_found += 1;
+                self.push_toast(format!("获得宝石：{name}"), [0.55, 0.9, 1.0, 1.0]);
+            }
+        }
         // Equipment drop(s)
         let n_items = if is_elite {
             2
@@ -1156,7 +1206,15 @@ impl CombatWorld {
             let rarity = roll_rarity(&mut r, is_elite);
             let slot = roll_random_drop_slot(&mut r);
             let uid = self.hero.inventory.alloc_uid();
-            let item = roll_item_for_slot(&mut r, uid, lv, slot, rarity, &self.item_templates);
+            let item = roll_item_for_slot(
+                &mut r,
+                uid,
+                lv,
+                slot,
+                rarity,
+                &self.item_templates,
+                &self.affix_defs,
+            );
             self.rng = r;
             let ip = self.scatter_drop_pos(pos, 2.5, 6.5);
             let id = self.alloc_id();
@@ -1193,6 +1251,7 @@ impl CombatWorld {
             slot,
             rarity,
             &self.item_templates,
+            &self.affix_defs,
         );
         self.rng = r;
         let id = self.alloc_id();
@@ -1861,6 +1920,7 @@ impl CombatWorld {
             slot,
             rarity,
             &self.item_templates,
+            &self.affix_defs,
         );
         self.rng = r;
         if !self.hero.inventory.is_bag_full() {
@@ -2973,6 +3033,31 @@ impl CombatWorld {
         .max(1.0);
         if self.hero.life_on_hit > 0.0 && self.hero.is_alive() {
             self.hero.hp = (self.hero.hp + self.hero.life_on_hit).min(self.hero.max_hp);
+        }
+        // Legendary power affixes: a chance per hit to burst around the target.
+        let proc = self.hero.stats.proc_chance.min(0.25);
+        if proc > 0.0 && !self.in_proc && self.next_f32() < proc {
+            if let Some(center) = self.monsters.get(idx).map(|m| m.pos) {
+                self.in_proc = true;
+                self.spawn_ring(center, 1.0, 16.0, [1.0, 0.62, 0.2, 0.9], 0.45);
+                let near: Vec<usize> = self
+                    .monsters
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, m)| {
+                        *i != idx
+                            && m.is_alive()
+                            && (m.pos[0] - center[0]).powi(2) + (m.pos[1] - center[1]).powi(2)
+                                < 16.0 * 16.0
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                for i in near {
+                    self.damage_monster(i, raw_dmg * 0.8, kb_dir, 1.0, false);
+                }
+                self.procs_fired += 1;
+                self.in_proc = false;
+            }
         }
 
         let (
@@ -4179,7 +4264,12 @@ impl CombatWorld {
 
         // Test vendor buy + sell + salvage + craft.
         let mut rng = 0xCAFE_BABEu64;
-        let stock = roll_vendor_stock(&mut rng, self.hero.level, &self.item_templates);
+        let stock = roll_vendor_stock(
+            &mut rng,
+            self.hero.level,
+            &self.item_templates,
+            &self.affix_defs,
+        );
         let need_gold = stock[0].buy_value().saturating_add(300);
         self.hero.inventory.gold = self.hero.inventory.gold.saturating_add(need_gold);
         self.hero
@@ -4190,18 +4280,70 @@ impl CombatWorld {
         if !self.hero.inventory.bag.is_empty() {
             self.hero.inventory.salvage_from_bag(0);
         }
-        self.hero.inventory.materials.reusable_parts += 4;
-        self.hero.inventory.materials.arcane_dust += 2;
-        let recipes = default_craft_recipes();
+        // Craft the first data recipe of the hero's level, granting its exact cost.
+        let recipe = self
+            .craft_recipes
+            .iter()
+            .filter(|r| r.artisan == 0 && r.level as u32 <= self.hero.level.max(1))
+            .max_by_key(|r| r.level)
+            .or_else(|| self.craft_recipes.first())
+            .cloned()
+            .ok_or_else(|| "no artisan recipes from data".to_string())?;
+        let m = &mut self.hero.inventory.materials;
+        m.reusable_parts += recipe.parts_cost;
+        m.arcane_dust += recipe.dust_cost;
+        m.veiled_crystal += recipe.crystal_cost;
+        m.forgotten_soul += recipe.soul_cost;
+        self.hero.inventory.gold = self.hero.inventory.gold.saturating_add(recipe.gold_cost);
         let crafted = self
             .hero
             .inventory
-            .craft(&recipes[1], self.hero.level, &self.item_templates, &mut rng)
-            .map_err(|e| format!("blacksmith craft failed: {e}"))?;
+            .craft(
+                &recipe,
+                self.hero.level,
+                &self.item_templates,
+                &self.affix_defs,
+                &mut rng,
+            )
+            .map_err(|e| format!("blacksmith craft `{}` failed: {e}", recipe.id))?;
         let _ = self
             .hero
             .inventory
             .sell_from_bag(self.hero.inventory.bag.len() - 1);
+
+        // Data affixes: every rolled magic+ item carries affixes from the data table.
+        let data_affixes = !self.affix_defs.is_empty();
+        if data_affixes && crafted.affixes.is_empty() {
+            return Err("crafted item rolled no data affixes".into());
+        }
+
+        // Jeweler: combine gems by the first data recipe, then socket the result.
+        let mut jeweler = String::new();
+        if let Some(rc) = self.gem_recipes.first().cloned() {
+            self.hero.inventory.add_gems(&rc.from, rc.count);
+            self.hero.inventory.gold = self.hero.inventory.gold.saturating_add(rc.gold);
+            self.hero
+                .inventory
+                .combine_gems(&rc)
+                .map_err(|e| format!("jeweler combine `{}` failed: {e}", rc.id))?;
+            let slot = EquipSlot::ALL
+                .into_iter()
+                .find(|s| self.hero.inventory.equipped_at(*s).is_some())
+                .ok_or_else(|| "nothing equipped to socket".to_string())?;
+            if let Some(Some(it)) = self.hero.inventory.equipped.get_mut(slot as usize) {
+                it.affixes.push(crate::items::ItemAffix {
+                    kind: crate::items::AffixKind::Sockets,
+                    value: 1.0,
+                });
+            }
+            let (gems, tpls) = (self.gem_defs.clone(), self.item_templates.clone());
+            let gem = self
+                .hero
+                .inventory
+                .socket_best_gem(slot, &gems, &tpls)
+                .map_err(|e| format!("jeweler socket failed: {e}"))?;
+            jeweler = format!("{} → {gem}", rc.id);
+        }
 
         // Save/load JSON roundtrip.
         let save = SaveData {
@@ -4229,7 +4371,18 @@ impl CombatWorld {
             picked,
             equipped_count,
             salvaged,
-            crafted_name: crafted.display_name(),
+            crafted_name: format!(
+                "{} [{}]",
+                crafted.display_name(),
+                crafted
+                    .affixes
+                    .iter()
+                    .map(|a| a.kind.format_zh(a.value))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            crafted_recipe: recipe.id.clone(),
+            jeweler,
             dps_before,
             dps_after,
             gold_gained: self.hero.inventory.gold.saturating_sub(gold_before),
@@ -4768,6 +4921,9 @@ pub struct LootSmokeReport {
     pub equipped_count: usize,
     pub salvaged: usize,
     pub crafted_name: String,
+    pub crafted_recipe: String,
+    /// `<combine recipe> → <socketed gem>` (empty when the pack has no gems).
+    pub jeweler: String,
     pub dps_before: f32,
     pub dps_after: f32,
     pub gold_gained: u32,

@@ -341,6 +341,11 @@ impl WorldPack {
         self.areas.iter().find(|a| a.id.eq_ignore_ascii_case(name))
     }
 
+    /// Whether appearance `sno_id` is packed.
+    pub fn has_appearance(&self, sno_id: i32) -> bool {
+        self.app_index.contains_key(&sno_id)
+    }
+
     pub fn read_appearance(&self, sno_id: i32) -> Result<PackedAppearance> {
         let &(off, len) = self
             .app_index

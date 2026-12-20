@@ -8,8 +8,8 @@ use opend3_render::hud::HudRenderer;
 use opend3_render::math::{project_to_screen, Mat4};
 use opend3_sim::combat::{CombatWorld, SoundEvent, WorldPropKind};
 use opend3_sim::items::{
-    default_craft_recipes, roll_vendor_stock, CraftRecipe, DropKind, EquipSlot, ItemCompareDelta,
-    ItemInstance, BACKPACK_CAPACITY, EQUIP_SLOT_COUNT,
+    roll_vendor_stock, CraftRecipe, DropKind, EquipSlot, ItemCompareDelta, ItemInstance,
+    BACKPACK_CAPACITY, EQUIP_SLOT_COUNT,
 };
 use opend3_sim::quest::{LoreEntry, QuestLog};
 use opend3_sim::skills::{rune_modifier, HeroClass, PassiveSpec, ACTIVE_SKILL_SLOTS};
@@ -55,6 +55,8 @@ pub struct UiState {
     /// Selected radial wheel equipment slot (`0..EQUIP_SLOT_COUNT`) inside `UiPanel::Inventory`.
     pub wheel_slot: usize,
     pub recipes: Vec<CraftRecipe>,
+    /// Artisan the `Blacksmith` panel serves: `0` blacksmith, `1` jeweler.
+    pub artisan: u8,
     pub vendor_stock: Vec<ItemInstance>,
     pub vendor_level: u32,
     pub has_save: bool,
@@ -74,7 +76,8 @@ impl UiState {
             cursor: 0,
             skill_slot: 0,
             wheel_slot: 0,
-            recipes: default_craft_recipes(),
+            recipes: Vec::new(),
+            artisan: 0,
             vendor_stock: Vec::new(),
             vendor_level: 0,
             has_save: false,
@@ -97,9 +100,16 @@ impl UiState {
         self.cursor = 0;
         self.confirm_new_game = false;
         if panel == UiPanel::Merchant && self.vendor_level != world.hero.level {
-            self.vendor_stock =
-                roll_vendor_stock(&mut self.rng, world.hero.level, &world.item_templates);
+            self.vendor_stock = roll_vendor_stock(
+                &mut self.rng,
+                world.hero.level,
+                &world.item_templates,
+                &world.affix_defs,
+            );
             self.vendor_level = world.hero.level;
+        }
+        if panel == UiPanel::Blacksmith {
+            self.refresh_artisan_rows(world);
         }
         if panel != UiPanel::None {
             world.sound_events.push(SoundEvent::UiOpen);
@@ -175,10 +185,28 @@ impl UiState {
         } else {
             0
         };
+        if self.panel == UiPanel::Blacksmith {
+            self.refresh_artisan_rows(world);
+        }
         world.sound_events.push(SoundEvent::UiClick);
     }
 
+    /// Rows of the artisan panel: blacksmith recipes, or the jeweler's socket (tab 0) and
+    /// gem combine (tab 1) actions, all from data.
+    pub fn refresh_artisan_rows(&mut self, world: &CombatWorld) {
+        if self.artisan == 0 {
+            self.recipes = available_recipes(&world.craft_recipes, world.hero.level, 0);
+        } else {
+            self.recipes = jeweler_rows(world, self.tab);
+        }
+        self.cursor = self.cursor.min(self.recipes.len().saturating_sub(1));
+    }
+
     pub fn confirm(&mut self, world: &mut CombatWorld) {
+        if self.panel == UiPanel::Blacksmith && self.artisan == 1 {
+            self.confirm_jeweler(world);
+            return;
+        }
         match (self.panel, self.tab) {
             (UiPanel::Inventory, 0) => {
                 let slot = WHEEL_SLOTS[self.wheel_slot % WHEEL_SLOTS.len()];
@@ -240,6 +268,7 @@ impl UiState {
                         &recipe,
                         world.hero.level,
                         &world.item_templates,
+                        &world.affix_defs,
                         &mut self.rng,
                     ) {
                         Ok(item) => {
@@ -350,6 +379,9 @@ impl UiState {
     }
 
     fn active_list_len(&self, world: &CombatWorld) -> usize {
+        if self.panel == UiPanel::Blacksmith && self.artisan == 1 {
+            return self.recipes.len();
+        }
         match (self.panel, self.tab) {
             (UiPanel::None, _) => 0,
             (UiPanel::Inventory, 0) => WHEEL_SLOTS.len(),
@@ -946,8 +978,9 @@ pub fn draw_modal_panel(
     let py = (sh - ph) * 0.5 - 8.0 * scale;
     let title = match ui.panel {
         UiPanel::Inventory => "角色与背包",
-        UiPanel::Blacksmith => "铁匠铺 · 黑德里格",
-        UiPanel::Merchant => "商人 · 黑心商拉德克",
+        UiPanel::Blacksmith if ui.artisan == 1 => "珠宝匠",
+        UiPanel::Blacksmith => "铁匠铺",
+        UiPanel::Merchant => "商人",
         UiPanel::Skills => "技能与职业",
         UiPanel::Quests => "任务日志与典籍",
         UiPanel::Dialogue | UiPanel::Title | UiPanel::WorldMap | UiPanel::None => "",
@@ -981,6 +1014,7 @@ pub fn draw_modal_panel(
     // Tabs
     let (t0, t1) = match ui.panel {
         UiPanel::Inventory => ("背包", "已装备"),
+        UiPanel::Blacksmith if ui.artisan == 1 => ("镶嵌", "合成"),
         UiPanel::Blacksmith => ("分解", "锻造"),
         UiPanel::Merchant => ("购买", "出售"),
         UiPanel::Skills => ("技能", "被动"),
@@ -1038,6 +1072,19 @@ pub fn draw_modal_panel(
 
     // Left column: grid or list
     let selected_item: Option<&ItemInstance> = match (ui.panel, ui.tab) {
+        (UiPanel::Blacksmith, _) if ui.artisan == 1 => {
+            draw_recipe_list(
+                hud,
+                ui_sprites,
+                left_x,
+                content_y,
+                left_w,
+                &ui.recipes,
+                ui.cursor,
+                sc,
+            );
+            None
+        }
         (UiPanel::Inventory, 0) | (UiPanel::Blacksmith, 0) | (UiPanel::Merchant, 1) => {
             draw_bag_grid(
                 hud,
@@ -1249,6 +1296,38 @@ pub fn draw_modal_panel(
             sc * 0.82,
             &price_line,
             [242, 206, 98, 255],
+        );
+    } else if ui.panel == UiPanel::Blacksmith && ui.artisan == 1 {
+        let gems: Vec<String> = world
+            .hero
+            .inventory
+            .gems
+            .iter()
+            .map(|(g, n)| {
+                let name = world
+                    .gem_defs
+                    .iter()
+                    .find(|d| &d.id == g)
+                    .map_or(g.as_str(), |d| d.name.as_str());
+                format!("{name} ×{n}")
+            })
+            .collect();
+        draw_wrapped_text(
+            hud,
+            right_x + 8.0 * scale,
+            iy,
+            right_w - 16.0 * scale,
+            sc * 0.82,
+            &format!(
+                "{}\n宝石: {}",
+                ui.recipes.get(ui.cursor).map_or("", |r| r.name.as_str()),
+                if gems.is_empty() {
+                    "无".to_string()
+                } else {
+                    gems.join("、")
+                }
+            ),
+            [226, 208, 168, 255],
         );
     } else if ui.panel == UiPanel::Blacksmith && ui.tab == 1 {
         if let Some(r) = ui.recipes.get(ui.cursor) {
@@ -3208,7 +3287,7 @@ fn draw_slot_icon(
         EquipSlot::Chest => 3,
         EquipSlot::Shoulders => 4,
         EquipSlot::Gloves | EquipSlot::Bracers => 5,
-        EquipSlot::Boots | EquipSlot::Belt => 6,
+        EquipSlot::Boots | EquipSlot::Belt | EquipSlot::Legs => 6,
         EquipSlot::Amulet => 7,
         EquipSlot::Ring1 => 8,
         EquipSlot::Ring2 => 9,
@@ -3241,6 +3320,7 @@ const WHEEL_SLOTS: [EquipSlot; EQUIP_SLOT_COUNT] = [
     EquipSlot::Belt,
     EquipSlot::Ring1,
     EquipSlot::Ring2,
+    EquipSlot::Legs,
     EquipSlot::Boots,
     EquipSlot::Offhand,
 ];
@@ -4035,4 +4115,176 @@ fn area_title(id: &str) -> String {
         .node(id)
         .map(|n| n.title.clone())
         .unwrap_or_else(|| id.to_string())
+}
+
+/// Blacksmith recipes the hero can use: for each slot and rarity, the highest-level recipe
+/// unlocked at `hero_level` (the lowest one when none is unlocked yet).
+pub(crate) fn available_recipes(
+    all: &[CraftRecipe],
+    hero_level: u32,
+    artisan: u8,
+) -> Vec<CraftRecipe> {
+    let mut best: std::collections::BTreeMap<(u8, u8), &CraftRecipe> = Default::default();
+    for r in all.iter().filter(|r| r.artisan == artisan) {
+        let key = (r.slot as u8, r.rarity as u8);
+        let unlocked = r.level as u32 <= hero_level.max(1);
+        match best.get(&key) {
+            None => {
+                best.insert(key, r);
+            }
+            Some(b) => {
+                let b_unlocked = b.level as u32 <= hero_level.max(1);
+                let better = match (unlocked, b_unlocked) {
+                    (true, false) => true,
+                    (true, true) => r.level > b.level,
+                    (false, false) => r.level < b.level,
+                    (false, true) => false,
+                };
+                if better {
+                    best.insert(key, r);
+                }
+            }
+        }
+    }
+    best.into_values().cloned().collect()
+}
+
+/// Jeweler panel rows: tab 0 lists equipped items with open sockets (`socket:<slot>`),
+/// tab 1 the data gem combines the hero holds gems for (`combine:<index>`).
+pub(crate) fn jeweler_rows(world: &CombatWorld, tab: u8) -> Vec<CraftRecipe> {
+    let inv = &world.hero.inventory;
+    let row = |id: String, name: String, slot: EquipSlot, rarity, gold| CraftRecipe {
+        id,
+        name,
+        slot,
+        rarity,
+        gold_cost: gold,
+        parts_cost: 0,
+        dust_cost: 0,
+        crystal_cost: 0,
+        soul_cost: 0,
+        breath_cost: 0,
+        gem_cost: Vec::new(),
+        artisan: 1,
+        level: 1,
+        result: String::new(),
+        fixed_affixes: Vec::new(),
+    };
+    let gem_name = |id: &str| {
+        world
+            .gem_defs
+            .iter()
+            .find(|g| g.id == id)
+            .map_or(id.to_string(), |g| g.name.clone())
+    };
+    if tab == 0 {
+        EquipSlot::ALL
+            .iter()
+            .filter_map(|&s| {
+                let it = inv.equipped_at(s)?;
+                let open = opend3_sim::items::open_sockets(it);
+                (open > 0).then(|| {
+                    row(
+                        format!("socket:{}", s as u8),
+                        format!("{} · {}（{} 个空镶孔）", s.label_zh(), it.name, open),
+                        s,
+                        it.rarity,
+                        0,
+                    )
+                })
+            })
+            .collect()
+    } else {
+        let mut rows: Vec<CraftRecipe> = world
+            .gem_recipes
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| inv.gem_count(&r.from) > 0)
+            .map(|(i, r)| {
+                row(
+                    format!("combine:{i}"),
+                    format!("{}×{} → {}", gem_name(&r.from), r.count, gem_name(&r.to)),
+                    EquipSlot::Amulet,
+                    opend3_sim::items::ItemRarity::Magic,
+                    r.gold,
+                )
+            })
+            .collect();
+        // Jewelry the jeweler crafts from data (rings / amulets with gem costs).
+        rows.extend(
+            available_recipes(&world.craft_recipes, world.hero.level, 1)
+                .into_iter()
+                .map(|mut r| {
+                    let gems: Vec<String> = r
+                        .gem_cost
+                        .iter()
+                        .map(|(g, n)| format!("{}×{n}", gem_name(g)))
+                        .collect();
+                    if !gems.is_empty() {
+                        r.name = format!("{}（{}）", r.name, gems.join("、"));
+                    }
+                    r.id = format!("craft:{}", r.id);
+                    r
+                }),
+        );
+        rows
+    }
+}
+
+impl UiState {
+    fn confirm_jeweler(&mut self, world: &mut CombatWorld) {
+        let Some(r) = self.recipes.get(self.cursor).cloned() else {
+            return;
+        };
+        let res = if let Some(s) = r.id.strip_prefix("socket:") {
+            let slot = s.parse().ok().and_then(EquipSlot::from_u8);
+            match slot {
+                Some(slot) => {
+                    let (gems, tpls) = (world.gem_defs.clone(), world.item_templates.clone());
+                    world
+                        .hero
+                        .inventory
+                        .socket_best_gem(slot, &gems, &tpls)
+                        .map(|g| format!("镶嵌成功：{g}"))
+                }
+                None => Err("无效部位"),
+            }
+        } else if let Some(id) = r.id.strip_prefix("craft:") {
+            match world.craft_recipes.iter().find(|c| c.id == id).cloned() {
+                Some(rc) => {
+                    let (tpls, affixes) = (world.item_templates.clone(), world.affix_defs.clone());
+                    world
+                        .hero
+                        .inventory
+                        .craft(&rc, world.hero.level, &tpls, &affixes, &mut self.rng)
+                        .map(|it| format!("制作成功：{}", it.display_name()))
+                }
+                None => Err("无效配方"),
+            }
+        } else if let Some(i) = r.id.strip_prefix("combine:") {
+            match i
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| world.gem_recipes.get(i).cloned())
+            {
+                Some(rc) => world
+                    .hero
+                    .inventory
+                    .combine_gems(&rc)
+                    .map(|_| format!("合成成功：{}", r.name)),
+                None => Err("无效配方"),
+            }
+        } else {
+            Err("无效操作")
+        };
+        match res {
+            Ok(msg) => {
+                world.hero.recompute_stats(&world.exp_table);
+                world.sound_events.push(SoundEvent::ItemEquip);
+                world.push_toast(msg, [0.55, 0.9, 1.0, 1.0]);
+            }
+            Err(e) => world.push_toast(e, [1.0, 0.35, 0.3, 1.0]),
+        }
+        self.refresh_artisan_rows(world);
+    }
 }
