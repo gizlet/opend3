@@ -380,7 +380,13 @@ impl Builder<'_> {
             .min_by_key(|n| self.places.distance(context, &n.plan.id))?;
         Some((
             n.plan.id.clone(),
-            candidates.len() > 1 || o.kind == ot::ENTER_SCENE || n.aliases.contains(&id),
+            candidates.len() > 1
+                || o.kind == ot::ENTER_SCENE
+                || n.aliases.contains(&id)
+                || self
+                    .model
+                    .inferred_pairs
+                    .contains(&(n.plan.world_sno, n.plan.level_area_sno)),
         ))
     }
 

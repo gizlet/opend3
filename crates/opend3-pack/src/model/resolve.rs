@@ -117,6 +117,16 @@ pub fn identity_tokens(s: &str) -> HashSet<String> {
     out
 }
 
+/// When a level and world agree up to their act separator, keep a matching
+/// scene family ahead of unrelated families that share only an actor name.
+fn shared_family_prefix(world: &str, area: &str) -> Option<String> {
+    let (prefix, rest) = area.split_once('_')?;
+    if super::act_number(prefix) == 0 || !format!("{prefix}{rest}").eq_ignore_ascii_case(world) {
+        return None;
+    }
+    Some(world.to_ascii_lowercase())
+}
+
 fn tokens_match(a: &str, b: &str) -> bool {
     a == b || (a.len() >= 4 && b.len() >= 4 && (a.starts_with(b) || b.starts_with(a)))
 }
@@ -336,6 +346,34 @@ impl DataModel {
                 ranked.insert(0, ThemeMatch { family, score: 0.0 });
             }
         }
+        if expected.is_empty() {
+            if let Some(stem) = self
+                .name(world)
+                .zip(self.name(la))
+                .and_then(|(w, l)| shared_family_prefix(w, l))
+            {
+                let mut prefix = stem.as_str();
+                while prefix.contains('_') {
+                    if self
+                        .scenes
+                        .family(prefix)
+                        .iter()
+                        .any(|s| s.buildable() && !s.variant)
+                    {
+                        ranked.retain(|t| t.family != prefix);
+                        ranked.insert(
+                            0,
+                            ThemeMatch {
+                                family: prefix.into(),
+                                score: 0.0,
+                            },
+                        );
+                        break;
+                    }
+                    prefix = prefix.rsplit_once('_').unwrap().0;
+                }
+            }
+        }
         for mut theme in ranked.into_iter().take(6) {
             if let Some((mut kind, mut tiles)) = self.layout_theme_for(&theme.family, &expected) {
                 if !expected.is_empty()
@@ -491,6 +529,16 @@ fn prefer_originals(v: Vec<&SceneEntry>) -> Vec<&SceneEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn family_prefix_needs_the_full_world_identity() {
+        assert_eq!(
+            shared_family_prefix("a2Dun_Gate_01", "A2_Dun_Gate_01").as_deref(),
+            Some("a2dun_gate_01")
+        );
+        assert!(shared_family_prefix("a2Dun_Gate_01", "A2_Dun_Gate_02").is_none());
+        assert!(shared_family_prefix("a2Dun_Gate_01", "A1_Dun_Gate_01").is_none());
+    }
 
     #[test]
     fn identity_tokens_split_camel_and_strip_digits() {
