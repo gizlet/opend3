@@ -1273,11 +1273,17 @@ pub fn draw_modal_panel(
             col,
         );
         iy += 16.0 * scale;
+        let kind = world
+            .item_templates
+            .iter()
+            .find(|t| t.id == it.template_id && t.slot == it.slot)
+            .and_then(|t| t.ranged_kind());
+        let label = kind.map_or_else(|| it.slot.label_zh(), |k| k.label_zh());
         hud.text(
             right_x + 8.0 * scale,
             iy,
             sc * 0.82,
-            &format!("{} · iLv.{}", it.slot.label_zh(), it.item_level),
+            &format!("{} · iLv.{}", label, it.item_level),
             [180, 172, 158, 255],
         );
         iy += 14.0 * scale;

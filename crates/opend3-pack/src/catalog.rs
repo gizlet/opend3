@@ -475,7 +475,9 @@ fn write_modifiers(w: &mut BinWriter, mods: &[AffixModifier]) {
     }
 }
 
-fn read_modifiers(r: &mut BinReader<'_>) -> Option<Vec<AffixModifier>> {
+// Set tiers and rolled item rows share the wire fields but have distinct
+// validation rules. The caller validates the complete row in its context.
+fn read_modifier_fields(r: &mut BinReader<'_>) -> Option<Vec<AffixModifier>> {
     let mut mods = Vec::new();
     for _ in 0..r.read_u8().ok()? {
         mods.push(AffixModifier {
@@ -486,6 +488,11 @@ fn read_modifiers(r: &mut BinReader<'_>) -> Option<Vec<AffixModifier>> {
             max: r.read_f32().ok()?,
         });
     }
+    Some(mods)
+}
+
+fn read_modifiers(r: &mut BinReader<'_>) -> Option<Vec<AffixModifier>> {
+    let mods = read_modifier_fields(r)?;
     (mods.is_empty() || AffixModifier::is_valid_row(&mods)).then_some(mods)
 }
 
@@ -516,7 +523,7 @@ fn decode_sets(buf: &[u8], templates: &BTreeMap<&str, EquipSlot>) -> Option<SetC
         let set = r.read_i32().ok()?;
         let tier = SetTier {
             pieces: r.read_u8().ok()?,
-            modifiers: read_modifiers(&mut r)?,
+            modifiers: read_modifier_fields(&mut r)?,
         };
         if !tier.valid()
             || usize::from(tier.pieces) > crate::model::items::piece_capacity(&out, set)
@@ -3415,6 +3422,43 @@ pub(crate) fn snap_to_area_walkable(area: &PackedArea, hint: [f32; 2]) -> [f32; 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_stats_round_trip_only_inside_set_bonuses() {
+        let mut cat = CatalogPack::default();
+        let slots = BTreeMap::from([("a", EquipSlot::Helm), ("b", EquipSlot::Belt)]);
+        let stat = AffixModifier {
+            attribute: 12,
+            param: -1,
+            kind: AffixKind::Intelligence,
+            min: 130.,
+            max: 130.,
+        };
+        let mut sets = SetCatalog {
+            members: slots
+                .iter()
+                .map(|(&id, &slot)| (id.to_string(), (2, slot)))
+                .collect(),
+            tiers: BTreeMap::from([(
+                2,
+                vec![SetTier {
+                    pieces: 2,
+                    modifiers: vec![stat],
+                }],
+            )]),
+        };
+        cat.set_equipment_sets(&sets);
+        assert_eq!(
+            decode_sets(cat.section(TAG_SETS).unwrap(), &slots),
+            Some(sets.clone())
+        );
+        let mut w = BinWriter::with_capacity(32);
+        write_modifiers(&mut w, &[stat]);
+        assert!(read_modifiers(&mut BinReader::new(&w.into_bytes())).is_none());
+        sets.tiers.get_mut(&2).unwrap()[0].modifiers[0].attribute = 13;
+        cat.set_equipment_sets(&sets);
+        assert!(decode_sets(cat.section(TAG_SETS).unwrap(), &slots).is_none());
+    }
 
     #[test]
     fn equipment_sets_validate_members_tiers_and_legacy_absence() {

@@ -239,6 +239,8 @@ pub struct HeroSim {
     pub pending_skill_slot: u8,
     /// Bind the delayed hit to the skill and rune paid for at the start of the swing.
     pending_primary: Option<(SkillSpec, u8)>,
+    /// Rate captured with the paid primary. The renderer uses the same clock.
+    primary_rate: f32,
     pub ww_tick: f32,
     pub dash_timer: f32,
     pub dash_cd: f32,
@@ -312,6 +314,7 @@ impl HeroSim {
             attack_hit_done: false,
             pending_skill_slot: 0,
             pending_primary: None,
+            primary_rate: 1.,
             ww_tick: 0.0,
             dash_timer: 0.0,
             dash_cd: 0.0,
@@ -2541,7 +2544,12 @@ impl CombatWorld {
                 self.not_ready_msg = None;
             }
         }
-        self.hero.state_time += dt;
+        let rate = if matches!(self.hero.state, AnimState::Attack1 | AnimState::Attack2) {
+            self.hero.primary_rate
+        } else {
+            1.
+        };
+        self.hero.state_time += dt * rate;
         self.step_bleeds(dt);
 
         if self.hero.is_alive() {
@@ -2904,6 +2912,14 @@ impl CombatWorld {
         self.hero.attack_hit_done = false;
         self.hero.pending_skill_slot = 0;
         self.hero.pending_primary = Some(cast);
+        // Scale contact, recovery and the animation pose together. Cast
+        // cooldowns and ongoing effects continue to use elapsed seconds.
+        let rate = self.hero.stats.aps / crate::items::BASE_ATTACKS_PER_SECOND;
+        self.hero.primary_rate = if rate.is_finite() && rate > 0. {
+            rate
+        } else {
+            1.
+        };
         self.sound_events.push(SoundEvent::Cleave);
         true
     }
@@ -2949,6 +2965,7 @@ impl CombatWorld {
             return false;
         };
         self.hero.pending_primary = None;
+        self.hero.primary_rate = 1.;
         let aim_r = match spec.effect {
             SkillEffect::Projectile { range, .. } => range,
             SkillEffect::GroundDot { cast_range, .. } => cast_range + 8.0,
@@ -6085,6 +6102,50 @@ mod damage_tests {
         let hero = dash_encounter().hero;
         let next = CombatWorld::new(NavWorld::default(), "next".into(), [0.; 3], Some(hero));
         assert_eq!((next.hero.dash_timer, next.hero.dash_first_hit), (0., None));
+    }
+
+    #[test]
+    fn attack_speed_moves_contact_and_recovery_but_not_cooldowns() {
+        for (scale, ticks) in [(1., 14), (1.5, 9), (0.5, 27)] {
+            let mut w = encounter();
+            w.monsters.clear();
+            w.hero.stats.aps = crate::items::BASE_ATTACKS_PER_SECOND * scale;
+            w.hero.skills[0].casts[0].cooldown = Some(3.);
+            assert!(w.start_primary(false, 0., 0.));
+            // An equipment change affects the next swing only.
+            w.hero.stats.aps = crate::items::BASE_ATTACKS_PER_SECOND;
+            for i in 1..=ticks {
+                w.step(CombatInput {
+                    dt: 0.013,
+                    ..Default::default()
+                });
+                assert_eq!(
+                    w.hero.attack_hit_done,
+                    i == ticks,
+                    "scale {scale} frame {i}"
+                );
+                assert!((w.hero.skill_cds[0] - (3. - 0.013 * i as f32)).abs() < 0.0001);
+                assert!((w.hero.state_time - 0.013 * i as f32 * scale).abs() < 0.0001);
+            }
+            let mut frames = ticks;
+            while matches!(w.hero.state, AnimState::Attack1 | AnimState::Attack2) && frames < 100 {
+                w.step(CombatInput {
+                    dt: 0.013,
+                    ..Default::default()
+                });
+                frames += 1;
+            }
+            assert!((frames as f32 * 0.013 - HERO_CLEAVE_DURATION / scale).abs() <= 0.0131);
+            assert!(w.hero.skill_cds[0] > 2.);
+            w.hero.skills[3].anim = AnimState::Attack2;
+            w.hero.skills[3].casts[0].cost = Some(0.);
+            assert!(w.try_cast_instant_skill(3, false, 0., 0.));
+            w.step(CombatInput {
+                dt: 0.013,
+                ..Default::default()
+            });
+            assert_eq!(w.hero.state_time, 0.013);
+        }
     }
 
     #[test]

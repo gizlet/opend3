@@ -191,6 +191,7 @@ pub fn verify(
     let members = sets.members.len();
     let mut intrinsic_rows = 0;
     let mut shield_rows = 0;
+    let mut ranged_rows = 0;
     let mut intrinsic_rng = 1619;
     for t in items.iter().filter(|t| !t.intrinsic.is_empty()) {
         let level = u32::from(t.item_level.max(t.req_level));
@@ -205,6 +206,29 @@ pub fn verify(
         )
         .ok_or_else(|| format!("{}: intrinsic template did not roll", t.id))?;
         verify_roll(&instance, level, &table, affixes)?;
+        if t.ranged_kind().is_some() {
+            // Use only the intrinsic prefix, with a second instance of the
+            // same base gear as the control. The class flag is never rolled.
+            let mut rolled = instance.clone();
+            rolled.affixes.truncate(t.intrinsic.len());
+            let mut inv = Inventory::new();
+            if !inv.add_to_bag(rolled) || inv.equip_from_bag_at_level(0, level).is_none() {
+                return Err(format!("{}: failed to equip ranged item", t.id));
+            }
+            let stats = DerivedStats::compute(level, &inv, -1);
+            let gear = inv.equipped[t.slot as usize]
+                .as_mut()
+                .ok_or("ranged item in wrong slot")?;
+            let sockets = opend3_sim::items::open_sockets(gear);
+            gear.affixes.clear();
+            if DerivedStats::compute(level, &inv, -1) == stats && sockets == 0 {
+                return Err(format!(
+                    "{}: ranged modifiers did not affect equipment",
+                    t.id
+                ));
+            }
+            ranged_rows += 1;
+        }
         if t.intrinsic.iter().any(|m| m.kind.is_shield()) {
             let block = instance
                 .shield_block()
@@ -428,6 +452,6 @@ pub fn verify(
             bad.iter().take(12).cloned().collect::<Vec<_>>().join(", ")
         ));
     }
-    println!("PASS --test-economy | catalog_items={} affixes={} rolls={rolled} offers={offered} crafted={} upgrades={upgrades} combines={} socket_checks={effects} intrinsic_rows={intrinsic_rows} salvage_tiers={salvage_tiers} shields={shield_rows} set_members={members} set_tiers={tiers} special_rolls={special_rolls} unavailable={special_unavailable}",items.len(),affixes.len(),recipes.len(),combines.len());
+    println!("PASS --test-economy | catalog_items={} affixes={} rolls={rolled} offers={offered} crafted={} upgrades={upgrades} combines={} socket_checks={effects} intrinsic_rows={intrinsic_rows} salvage_tiers={salvage_tiers} shields={shield_rows} set_members={members} set_tiers={tiers} ranged_intrinsics={ranged_rows} special_rolls={special_rolls} unavailable={special_unavailable}",items.len(),affixes.len(),recipes.len(),combines.len());
     Ok(())
 }

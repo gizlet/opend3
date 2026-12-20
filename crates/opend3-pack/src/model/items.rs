@@ -5,13 +5,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use opend3_formats::casc::CascArchive;
 use opend3_formats::gamebalance::{
-    gbid_hash, AffixRow, GameBalance, GameBalanceTable, ItemRow, ItemTypeRow, RecipeRecord,
-    RecipeRow, SetBonusRow, SocketedEffectRow,
+    gbid_hash, AffixRow, AffixSpec, GameBalance, GameBalanceTable, ItemRow, ItemTypeRow,
+    RecipeRecord, RecipeRow, SetBonusRow, SocketedEffectRow,
 };
 use opend3_formats::skillkit::SkillKit;
 use opend3_formats::stringlist::StringList;
 use opend3_formats::SnoGroup;
-use opend3_sim::items::{AffixKind, AffixModifier, EquipSlot, ItemRarity, SetCatalog, SetTier};
+use opend3_sim::items::{
+    AffixKind, AffixModifier, EquipSlot, ItemRarity, RangedKind, SetCatalog, SetTier,
+};
 use opend3_sim::skills::{synthesize_skill_spec, HeroClass, SkillEffect, SkillSpec};
 
 use super::coverage::Category;
@@ -232,8 +234,17 @@ fn outside_campaign(name: &str) -> bool {
         || matches!(name.as_str(), "cowbell" | "a1_blackmushroom")
 }
 
-fn effect(spec: &opend3_formats::gamebalance::AffixSpec) -> Option<AffixModifier> {
+fn effect(spec: &AffixSpec) -> Option<AffixModifier> {
     let kind = AffixModifier::kind_for(spec.attribute, spec.param)?;
+    modifier(spec, kind).filter(AffixModifier::is_valid)
+}
+
+fn set_effect(spec: &AffixSpec) -> Option<AffixModifier> {
+    let kind = SetTier::kind_for(spec.attribute, spec.param)?;
+    modifier(spec, kind)
+}
+
+fn modifier(spec: &AffixSpec, kind: AffixKind) -> Option<AffixModifier> {
     let (min, max) = spec.range?;
     let scale = if kind.is_percent() { 100.0 } else { 1.0 };
     let m = AffixModifier {
@@ -243,7 +254,50 @@ fn effect(spec: &opend3_formats::gamebalance::AffixSpec) -> Option<AffixModifier
         min: min * scale,
         max: max * scale,
     };
-    m.is_valid().then_some(m)
+    Some(m)
+}
+
+// A single boolean that agrees with both the exact ItemType and its slot
+// describes equipment identity. The type chain already carries this fact.
+// Never drop an unrecognized or ambiguous input to rescue a partial row.
+fn kind_marker(specs: &[AffixSpec], hash: i32, slot: u8) -> Result<Option<usize>, ()> {
+    let mut found = None;
+    for (i, s) in specs
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| matches!(s.attribute, 502 | 503 | 527))
+    {
+        let kind =
+            RangedKind::from_item_type(hash, EquipSlot::from_u8(slot).ok_or(())?).ok_or(())?;
+        if found.is_some()
+            || s.attribute != kind.marker()
+            || s.param != -1
+            || s.range != Some((1., 1.))
+        {
+            return Err(());
+        }
+        found = Some(i);
+    }
+    Ok(found)
+}
+
+fn intrinsic_row(
+    specs: &[AffixSpec],
+    marker: Result<Option<usize>, ()>,
+    slot: u8,
+    skills: &HashMap<i32, SkillSpec>,
+) -> Option<Vec<AffixModifier>> {
+    let skip = marker.ok()?;
+    let mods = specs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != skip)
+        .map(|(_, s)| effect(s))
+        .collect::<Option<Vec<_>>>()?;
+    (AffixModifier::is_valid_row(&mods)
+        && (!mods[0].kind.is_shield() || slot == EquipSlot::Offhand as u8)
+        && mods.iter().all(|m| supports_modifier(m, skills)))
+    .then_some(mods)
 }
 
 fn affix_data(row: &AffixRow, legendary_hash: i32) -> Option<AffixData> {
@@ -419,7 +473,7 @@ fn compile_sets(
             let tier = r
                 .specs
                 .iter()
-                .map(effect)
+                .map(set_effect)
                 .collect::<Option<Vec<_>>>()
                 .map(|modifiers| SetTier {
                     pieces: r.pieces as u8,
@@ -665,6 +719,8 @@ pub fn build_economy_with_recipe_rules(
         });
     }
     let mut intrinsic_cov = Category::new("item_intrinsic_rows");
+    let mut marker_cov = Category::new("item_type_markers");
+    let mut stat_cov = Category::new("item_stat_blocks");
     let mut bounds_cov = Category::new("item_formula_bounds");
     let mut literal_cov = Category::new("item_curve_literal");
     let mut inferred_cov = Category::new("item_curve_inferred_level");
@@ -758,20 +814,27 @@ pub fn build_economy_with_recipe_rules(
         }
         // Keep partial attribute blocks out of combat. A usable base item and
         // a complete embedded modifier row are separate coverage claims.
-        let intrinsic = row
-            .inline_specs
-            .iter()
-            .map(effect)
-            .collect::<Option<Vec<_>>>()
-            .filter(|mods| {
-                AffixModifier::is_valid_row(mods)
-                    && (!mods[0].kind.is_shield() || slot == EquipSlot::Offhand as u8)
-                    && mods.iter().all(|m| supports_modifier(m, &active_skills))
-            })
-            .unwrap_or_default();
+        let marker = kind_marker(&row.inline_specs, row.item_type_hash, slot);
+        if marker != Ok(None) {
+            marker_cov.add(marker.is_ok(), || {
+                format!("{} (invalid type marker)", row.name)
+            });
+        }
+        let intrinsic =
+            intrinsic_row(&row.inline_specs, marker, slot, &active_skills).unwrap_or_default();
         if !row.inline_specs.is_empty() {
+            let only_type = matches!(marker, Ok(Some(_))) && row.inline_specs.len() == 1;
+            let missing = || format!("{} (incomplete item attributes)", row.name);
+            if !only_type {
+                stat_cov.add(!intrinsic.is_empty(), missing);
+            }
+            // Retain the original denominator, including marker-only rows.
             intrinsic_cov.add(!intrinsic.is_empty(), || {
-                format!("{} (incomplete item attributes)", row.name)
+                if only_type {
+                    format!("{} (type marker only)", row.name)
+                } else {
+                    missing()
+                }
             });
         }
         // The two quantity lists establish material identity, not whether the
@@ -1070,6 +1133,16 @@ pub fn build_economy_with_recipe_rules(
             random_affixes,
         });
     }
+    let mut base_stats = Category::new("set_base_stat_tiers");
+    for row in set_rows.iter().filter(|r| {
+        r.parent != -1 && r.pieces > 0 && r.specs.iter().any(|s| matches!(s.attribute, 12 | 13))
+    }) {
+        let complete = sets
+            .tiers
+            .get(&row.parent)
+            .is_some_and(|v| v.iter().any(|t| i32::from(t.pieces) == row.pieces));
+        base_stats.add(complete, || row.name.clone());
+    }
     let [casts, costs, gains, cooldowns] = super::casts::coverage(&active_refs, &active_skills);
     let cast_inputs = active_skills
         .iter()
@@ -1087,6 +1160,9 @@ pub fn build_economy_with_recipe_rules(
         coverage: vec![
             items_cov,
             intrinsic_cov,
+            marker_cov,
+            stat_cov,
+            base_stats,
             set_headers,
             set_links,
             set_tiers,
@@ -1197,7 +1273,47 @@ pub fn merge_services(npcs: &mut Vec<StoryActor>, services: Vec<StoryActor>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opend3_formats::gamebalance::AffixSpec;
+    #[test]
+    fn type_markers_require_exact_class_slot_and_value_before_rolling_stats() {
+        let flag = AffixSpec {
+            attribute: 527,
+            param: -1,
+            range: Some((1., 1.)),
+        };
+        let speed = AffixSpec {
+            attribute: 203,
+            param: -1,
+            range: Some((0.1, 0.15)),
+        };
+        let offhand = EquipSlot::Offhand as u8;
+        let quiver = |specs: &[AffixSpec]| kind_marker(specs, gbid_hash("Quiver"), offhand);
+        let skills = HashMap::new();
+        for pair in [[flag, speed], [speed, flag]] {
+            let actual = intrinsic_row(&pair, quiver(&pair), offhand, &skills).unwrap();
+            assert_eq!(actual, [effect(&speed).unwrap()]);
+        }
+        assert!(intrinsic_row(&[flag], quiver(&[flag]), offhand, &skills).is_none());
+        assert!(quiver(&[flag, flag]).is_err());
+        assert!(quiver(&[AffixSpec {
+            range: Some((0., 1.)),
+            ..flag
+        }])
+        .is_err());
+        assert!(quiver(&[AffixSpec { param: 0, ..flag }]).is_err());
+        assert!(kind_marker(&[flag], gbid_hash("Quiver"), EquipSlot::Weapon as u8).is_err());
+        assert!(kind_marker(&[flag], gbid_hash("Shield"), offhand).is_err());
+        assert!(kind_marker(&[flag], gbid_hash("Quiver"), 255).is_err());
+        let mixed = [
+            flag,
+            speed,
+            AffixSpec {
+                attribute: 1293,
+                ..speed
+            },
+        ];
+        assert!(intrinsic_row(&mixed, quiver(&mixed), offhand, &skills).is_none());
+        assert!(effect(&flag).is_none());
+    }
 
     #[test]
     fn only_unique_reachable_tiers_apply_independently_of_item_names() {

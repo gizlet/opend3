@@ -8,6 +8,8 @@ use std::sync::OnceLock;
 
 pub const BACKPACK_CAPACITY: usize = 24;
 pub const EQUIP_SLOT_COUNT: usize = 13;
+/// Reference rate for an unarmed hero and the original primary animations.
+pub const BASE_ATTACKS_PER_SECOND: f32 = 1.3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -1045,16 +1047,29 @@ pub struct SetTier {
 }
 
 impl SetTier {
+    /// Older type-33 tiers use base stats where later item-style rows use
+    /// 1210/1211. This interpretation is limited to unparameterized set
+    /// constants. Keep the original attribute in the packed row.
+    pub fn kind_for(attribute: i32, param: i32) -> Option<AffixKind> {
+        match (attribute, param) {
+            (12, -1) => Some(AffixKind::Intelligence),
+            (13, -1) => Some(AffixKind::Vitality),
+            _ => AffixModifier::kind_for(attribute, param),
+        }
+    }
+
     /// Each bonus is one complete, constant row. A set has no individual item
     /// on which to apply local weapon, armor, socket or level modifiers.
     pub fn valid(&self) -> bool {
         (2..=EQUIP_SLOT_COUNT).contains(&usize::from(self.pieces))
             && (1..=8).contains(&self.modifiers.len())
-            && AffixModifier::is_valid_row(&self.modifiers)
-            && self
-                .modifiers
-                .iter()
-                .all(|m| m.min > 0. && m.min == m.max && m.supports_set_bonus())
+            && self.modifiers.iter().all(|m| {
+                m.min > 0.
+                    && m.min == m.max
+                    && Self::kind_for(m.attribute, m.param) == Some(m.kind)
+                    && m.kind.valid_values(m.min, m.max)
+                    && m.supports_set_bonus()
+            })
     }
 }
 
@@ -1113,6 +1128,46 @@ impl SetCatalog {
             }
         }
         bonuses
+    }
+}
+
+/// Ranged equipment identified by its primary ItemType, never by a display
+/// string, a parent type or an item's filename. The fixed flags in some
+/// source rows redundantly encode the same class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangedKind {
+    Bow,
+    Crossbow,
+    HandCrossbow,
+    Quiver,
+}
+
+impl RangedKind {
+    pub fn from_item_type(hash: i32, slot: EquipSlot) -> Option<Self> {
+        match slot {
+            EquipSlot::Weapon if hash == gbid_hash("Bow") => Some(Self::Bow),
+            EquipSlot::Weapon if hash == gbid_hash("Crossbow") => Some(Self::Crossbow),
+            EquipSlot::Weapon if hash == gbid_hash("HandXbow") => Some(Self::HandCrossbow),
+            EquipSlot::Offhand if hash == gbid_hash("Quiver") => Some(Self::Quiver),
+            _ => None,
+        }
+    }
+
+    pub const fn marker(self) -> i32 {
+        match self {
+            Self::Bow => 502,
+            Self::Crossbow | Self::HandCrossbow => 503,
+            Self::Quiver => 527,
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Bow => "弓",
+            Self::Crossbow => "弩",
+            Self::HandCrossbow => "手弩",
+            Self::Quiver => "箭袋",
+        }
     }
 }
 
@@ -2077,7 +2132,7 @@ impl DerivedStats {
             armor: 4.0 + (lv - 1.0) * 1.5,
             damage_min: 28.0 + (lv - 1.0) * 4.0,
             damage_max: 40.0 + (lv - 1.0) * 5.0,
-            aps: 1.3,
+            aps: BASE_ATTACKS_PER_SECOND,
             dps: 0.0,
             crit_chance: 0.14,
             crit_damage: 0.65,
@@ -2994,6 +3049,10 @@ fn exact_template<'a>(
 }
 
 impl ItemTemplate {
+    pub fn ranged_kind(&self) -> Option<RangedKind> {
+        RangedKind::from_item_type(*self.type_hashes.first()?, self.slot)
+    }
+
     fn valid_intrinsic(&self) -> bool {
         self.intrinsic.is_empty()
             || (AffixModifier::is_valid_row(&self.intrinsic)
@@ -3944,6 +4003,54 @@ mod tests {
             ],
             [2., 4., 6., 8., 10.]
         );
+    }
+
+    #[test]
+    fn type_markers_are_not_item_bonuses_or_inherited_from_an_ancestor() {
+        let mut t = template();
+        for (name, slot, expected) in [
+            ("Bow", EquipSlot::Weapon, RangedKind::Bow),
+            ("Crossbow", EquipSlot::Weapon, RangedKind::Crossbow),
+            ("HandXbow", EquipSlot::Weapon, RangedKind::HandCrossbow),
+            ("Quiver", EquipSlot::Offhand, RangedKind::Quiver),
+        ] {
+            t.slot = slot;
+            t.type_hashes = vec![gbid_hash(name)];
+            assert_eq!(t.ranged_kind(), Some(expected));
+            assert!(AffixModifier::kind_for(expected.marker(), -1).is_none());
+            t.type_hashes.insert(0, gbid_hash("Other"));
+            assert_eq!(t.ranged_kind(), None);
+            assert!(RangedKind::from_item_type(gbid_hash(name), EquipSlot::Helm).is_none());
+        }
+    }
+
+    #[test]
+    fn base_stat_aliases_are_exclusive_to_scalar_set_rows() {
+        for (id, kind) in [(12, AffixKind::Intelligence), (13, AffixKind::Vitality)] {
+            let mut tier = SetTier {
+                pieces: 2,
+                modifiers: vec![AffixModifier {
+                    attribute: id,
+                    param: -1,
+                    kind,
+                    min: 110.,
+                    max: 110.,
+                }],
+            };
+            assert!(tier.valid());
+            assert!(!AffixModifier::is_valid_row(&tier.modifiers));
+            tier.modifiers[0].param = 0;
+            assert!(!tier.valid());
+            tier.modifiers[0].param = -1;
+            tier.modifiers[0].kind = AffixKind::Strength;
+            assert!(!tier.valid());
+            tier.modifiers[0].kind = kind;
+            tier.modifiers[0].max = 120.;
+            assert!(!tier.valid());
+            tier.modifiers[0].max = 110.;
+            tier.modifiers.push(constant(277, -1, 5.));
+            assert!(!tier.valid());
+        }
     }
 
     #[test]
