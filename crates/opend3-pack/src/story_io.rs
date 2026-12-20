@@ -5,7 +5,7 @@ use opend3_sim::story::{
     ConvLine, Conversation, Objective, ObjectiveKind, ObjectiveSet, Quest, SceneTarget, Step, Story,
 };
 
-const STORY_VERSION: u32 = 5;
+const STORY_VERSION: u32 = 6;
 
 fn write_pairs(w: &mut BinWriter, v: &[(String, String)]) {
     w.write_u32(v.len() as u32);
@@ -17,7 +17,7 @@ fn write_pairs(w: &mut BinWriter, v: &[(String, String)]) {
 
 fn read_pairs(r: &mut BinReader) -> Option<Vec<(String, String)>> {
     let n = r.read_u32().ok()?;
-    let mut out = Vec::with_capacity(n as usize);
+    let mut out = Vec::new();
     for _ in 0..n {
         out.push((r.read_str().ok()?, r.read_str().ok()?));
     }
@@ -31,11 +31,13 @@ pub fn encode_story(s: &Story) -> Vec<u8> {
         .flat_map(|q| &q.steps)
         .flat_map(|s| &s.sets)
         .flat_map(|set| &set.objectives);
-    let version = if objectives
+    let version = if objectives.clone().any(|o| !o.sites.is_empty()) {
+        STORY_VERSION
+    } else if objectives
         .clone()
         .any(|o| o.kind == ObjectiveKind::DestroyProp)
     {
-        STORY_VERSION
+        5
     } else if s
         .quests
         .iter()
@@ -93,6 +95,14 @@ fn encode_version(s: &Story, version: u32) -> Vec<u8> {
                             w.write_u16(n);
                         }
                     }
+                    if version >= 6 {
+                        w.write_u32(o.sites.len() as u32);
+                        for &pos in &o.sites {
+                            for x in pos {
+                                w.write_f32(x);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -123,7 +133,7 @@ pub fn decode_story(buf: &[u8]) -> Option<Story> {
         return None;
     }
     let nq = r.read_u32().ok()?;
-    let mut quests = Vec::with_capacity(nq as usize);
+    let mut quests = Vec::new();
     for _ in 0..nq {
         let sno = r.read_i32().ok()?;
         let id = r.read_str().ok()?;
@@ -132,20 +142,22 @@ pub fn decode_story(buf: &[u8]) -> Option<Story> {
         let description = r.read_str().ok()?;
         let first_step = r.read_i32().ok()?;
         let ns = r.read_u32().ok()?;
-        let mut steps = Vec::with_capacity(ns as usize);
+        let mut steps = Vec::new();
         for _ in 0..ns {
             let sid = r.read_i32().ok()?;
             let stitle = r.read_str().ok()?;
             let area = r.read_str().ok()?;
             let nset = r.read_u32().ok()?;
-            let mut sets = Vec::with_capacity(nset as usize);
+            let mut occupied = std::collections::HashSet::new();
+            let mut sets = Vec::new();
             for _ in 0..nset {
                 let next_step = r.read_i32().ok()?;
                 let no = r.read_u32().ok()?;
-                let mut objectives = Vec::with_capacity(no as usize);
+                let mut objectives = Vec::new();
                 for _ in 0..no {
                     let mut objective = Objective {
                         scene: None,
+                        sites: Vec::new(),
                         id: r.read_i32().ok()?,
                         kind: ObjectiveKind::from_u8(r.read_u8().ok()?),
                         needed: r.read_u32().ok()?,
@@ -200,6 +212,34 @@ pub fn decode_story(buf: &[u8]) -> Option<Story> {
                             return None;
                         }
                         objective.scene = Some(scene);
+                    }
+                    if version >= 6 {
+                        let count = r.read_u32().ok()?;
+                        if count > 0
+                            && (sid < 0
+                                || next_step == -2
+                                || objective.kind != ObjectiveKind::KillActor
+                                || objective.optional
+                                || objective.area.trim().is_empty()
+                                || objective.target.trim().is_empty()
+                                || count != objective.needed
+                                || count > 256)
+                        {
+                            return None;
+                        }
+                        for _ in 0..count {
+                            let pos = [r.read_f32().ok()?, r.read_f32().ok()?, r.read_f32().ok()?];
+                            // A vertical offset alone cannot create two independent
+                            // instances on the same navigation plane. Normalize -0.
+                            let xy =
+                                [pos[0], pos[1]].map(|v| if v == 0. { 0 } else { v.to_bits() });
+                            if !pos.into_iter().all(f32::is_finite)
+                                || !occupied.insert((objective.area.clone(), xy))
+                            {
+                                return None;
+                            }
+                            objective.sites.push(pos);
+                        }
                     }
                     objectives.push(objective);
                 }
@@ -270,17 +310,17 @@ pub fn decode_story(buf: &[u8]) -> Option<Story> {
         });
     }
     let nc = r.read_u32().ok()?;
-    let mut conversations = Vec::with_capacity(nc as usize);
+    let mut conversations = Vec::new();
     for _ in 0..nc {
         let sno = r.read_i32().ok()?;
         let id = r.read_str().ok()?;
         let nn = r.read_u32().ok()?;
-        let mut npcs = Vec::with_capacity(nn as usize);
+        let mut npcs = Vec::new();
         for _ in 0..nn {
             npcs.push(r.read_str().ok()?);
         }
         let nl = r.read_u32().ok()?;
-        let mut lines = Vec::with_capacity(nl as usize);
+        let mut lines = Vec::new();
         for _ in 0..nl {
             lines.push(ConvLine {
                 line_id: r.read_i32().ok()?,
@@ -296,6 +336,9 @@ pub fn decode_story(buf: &[u8]) -> Option<Story> {
             lines,
         });
     }
+    if r.remaining() != 0 {
+        return None;
+    }
     Some(Story {
         quests,
         conversations,
@@ -306,9 +349,8 @@ pub fn decode_story(buf: &[u8]) -> Option<Story> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn story_roundtrips() {
-        let s = Story {
+    fn sample() -> Story {
+        Story {
             quests: vec![Quest {
                 sno: 5,
                 id: "q".into(),
@@ -326,6 +368,7 @@ mod tests {
                             id: 1,
                             kind: ObjectiveKind::KillCount,
                             scene: None,
+                            sites: Vec::new(),
                             needed: 5,
                             optional: false,
                             target: "a".into(),
@@ -348,7 +391,12 @@ mod tests {
                     voices: vec![("leah".into(), "vo_9_1".into())],
                 }],
             }],
-        };
+        }
+    }
+
+    #[test]
+    fn story_roundtrips() {
+        let s = sample();
         assert_eq!(decode_story(&encode_story(&s)), Some(s.clone()));
         let legacy = decode_story(&encode_version(&s, 1)).unwrap();
         let obj = &legacy.quests[0].steps[0].sets[0].objectives[0];
@@ -373,6 +421,7 @@ mod tests {
         assert!(decode_story(&encode_story(&gated)).is_none());
         let mut targets = s.clone();
         targets.quests[0].steps[0].sets[0].objectives[0].kind = ObjectiveKind::DestroyProp;
+        assert_eq!(encode_story(&targets), encode_version(&targets, 5));
         assert_eq!(decode_story(&encode_story(&targets)), Some(targets.clone()));
         assert!(decode_story(&encode_version(&targets, 4)).is_none());
         for count in [0, 1, 257] {
@@ -395,5 +444,57 @@ mod tests {
         assert_eq!(decode_story(&bytes), Some(scenes.clone()));
         scenes.quests[0].steps[0].sets[0].objectives[0].target = "scene:99".into();
         assert!(decode_story(&encode_story(&scenes)).is_none());
+    }
+
+    #[test]
+    fn fixed_sites_require_valid_distinct_placements() {
+        let mut fixed = sample();
+        let o = &mut fixed.quests[0].steps[0].sets[0].objectives[0];
+        o.kind = ObjectiveKind::KillActor;
+        o.target = "guard".into();
+        o.needed = 2;
+        o.sites = vec![[1.25, 2., 3.], [-4., 7., 8.]];
+        let bytes = encode_story(&fixed);
+        assert_eq!(bytes[..4], 6u32.to_le_bytes());
+        assert_eq!(decode_story(&bytes), Some(fixed.clone()));
+        let old = decode_story(&encode_version(&fixed, 5)).unwrap();
+        assert!(old.quests[0].steps[0].sets[0].objectives[0]
+            .sites
+            .is_empty());
+        for cut in 0..bytes.len() {
+            assert!(decode_story(&bytes[..cut]).is_none());
+        }
+        let mut oversized = bytes.clone();
+        let start = bytes
+            .windows(12)
+            .position(|w| w == [1.25_f32, 2., 3.].map(f32::to_le_bytes).as_flattened())
+            .unwrap();
+        oversized[start - 4..start].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_story(&oversized).is_none());
+        let mut junk = bytes;
+        junk.push(7);
+        assert!(decode_story(&junk).is_none());
+        let reject = |edit: fn(&mut Objective)| {
+            let mut bad = fixed.clone();
+            edit(&mut bad.quests[0].steps[0].sets[0].objectives[0]);
+            assert!(decode_story(&encode_story(&bad)).is_none());
+        };
+        reject(|o| o.kind = ObjectiveKind::KillCount);
+        reject(|o| o.target.clear());
+        reject(|o| o.area.clear());
+        reject(|o| o.optional = true);
+        reject(|o| o.needed = 1);
+        reject(|o| o.sites[0][2] = f32::NAN);
+        reject(|o| o.sites[1][0] = f32::INFINITY);
+        reject(|o| o.sites = vec![[0., 4., 0.], [-0., 4., 1.]]);
+        reject(|o| {
+            o.needed = 257;
+            o.sites = (0..257).map(|i| [i as f32, 0., 0.]).collect();
+        });
+        let set = &mut fixed.quests[0].steps[0].sets[0];
+        let mut other = set.objectives[0].clone();
+        other.target = "archer".into();
+        set.objectives.push(other);
+        assert!(decode_story(&encode_story(&fixed)).is_none());
     }
 }

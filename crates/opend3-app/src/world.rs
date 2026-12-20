@@ -38,7 +38,7 @@ use opend3_sim::save::{SaveData, SAVE_FORMAT_VERSION};
 use opend3_sim::skills::{
     synthesize_skill_spec, HeroClass, PassiveSpec, SkillEffect, SkillSpec, ACTIVE_SKILL_SLOTS,
 };
-use opend3_sim::story::{SpawnRequest, Story};
+use opend3_sim::story::{KillSite, SpawnRequest, Story};
 use opend3_sim::{NavTile, NavWorld};
 
 use crate::audio::{verify_audio_pack, GameAudio};
@@ -3170,7 +3170,7 @@ pub(crate) fn run_session(
                                     let _ = write_hero_save(sp, &world, &qlog, audio.is_muted());
                                 }
                                 announce_area(&mut world, &area_gpu.area_title);
-                                if let Some(ev) = qlog.on_enter_area(&world.area_id) {
+                                if let Some(ev) = qlog.on_world_rebuilt(&world.area_id) {
                                     if handle_quest_event(&mut world, ev) {
                                         if let Some(ref sp) = save_path {
                                             let _ = write_hero_save(
@@ -3297,16 +3297,19 @@ pub(crate) fn run_session(
 
         let rk = std::mem::take(&mut world.recent_kills);
         let here = world.area_id.clone();
-        let ev = qlog.on_defeats(
-            &here,
-            rk,
-            world.boss_defeated_ids.iter().map(String::as_str).chain(
-                world
-                    .defeated_kinds
-                    .iter()
-                    .filter_map(|&idx| archetypes.get(idx).map(|m| m.id.as_str())),
-            ),
-        );
+        let site_hit = !world.defeated_sites.is_empty();
+        let ev = report_site_deaths(&mut world, &mut qlog, &archetypes).or_else(|| {
+            qlog.on_defeats(
+                &here,
+                rk,
+                world.boss_defeated_ids.iter().map(String::as_str).chain(
+                    world
+                        .defeated_kinds
+                        .iter()
+                        .filter_map(|&idx| archetypes.get(idx).map(|m| m.id.as_str())),
+                ),
+            )
+        });
         world.boss_defeated_ids.clear();
         world.defeated_kinds.clear();
         let ev = ev.or_else(|| {
@@ -3319,7 +3322,7 @@ pub(crate) fn run_session(
         // An event can change the step. A second event from that same combat
         // tick must not also complete the next objective.
         let ev = ev.or_else(|| {
-            if rk != 0 || ui.is_open() {
+            if rk != 0 || site_hit || ui.is_open() {
                 return None;
             }
             if !world.hero.is_alive() {
@@ -3356,8 +3359,10 @@ pub(crate) fn run_session(
             }
         }
         if let WorldSource::Pack(pack) = &source {
+            let mut sites = Vec::new();
             for req in qlog.take_spawns(&here) {
                 match req {
+                    SpawnRequest::Site(site) => sites.push(site),
                     SpawnRequest::Actor(id) => {
                         if let Some(b) = all_bosses.iter().find(|b| b.id == id) {
                             boss_def = Some(b.clone());
@@ -3414,6 +3419,25 @@ pub(crate) fn run_session(
                         world.add_encounter(&monster_stats, &pool, n as usize);
                     }
                 }
+            }
+            if !sites.is_empty() {
+                let first = world.monsters.len();
+                spawn_quest_sites(&mut world, &monster_stats, &archetypes, &sites)?;
+                let kinds: Vec<_> = world.monsters[first..].iter().map(|m| m.kind_idx).collect();
+                let subset = filter_archetypes(&archetypes, &kinds);
+                ensure_combat_skins_loaded(
+                    pack,
+                    &source,
+                    &mut renderer,
+                    &mut gpu,
+                    &subset,
+                    None,
+                    false,
+                    &mut skin_templates,
+                    &mut clips,
+                    &mut weapon_apps,
+                    view_max_tex,
+                );
             }
         }
         if let Some(phase) = world.pending_boss_phase_event.take() {
@@ -6975,6 +6999,34 @@ fn apply_hero_skill_pools(
     if let Some((a, p)) = pools.get(&hero.class) {
         hero.set_skill_pools(a.clone(), p.clone());
     }
+}
+
+/// Resolve against the packed roster once per placement. Never substitute an
+/// ambient actor or pick one arbitrarily when IDs collide.
+pub(crate) fn spawn_quest_sites(
+    world: &mut CombatWorld,
+    stats: &[MonsterStats],
+    actors: &[PackedMonsterArchetype],
+    sites: &[KillSite],
+) -> Result<(), String> {
+    world.add_quest_sites(stats, sites, |id| {
+        let mut found = actors.iter().enumerate().filter(|(_, a)| a.id == id);
+        let (index, _) = found.next()?;
+        found.next().is_none().then_some(index)
+    })
+}
+
+/// Consume the entire tick, even when a death advances the step. Never
+/// replay leftover events against the next set of objectives.
+pub(crate) fn report_site_deaths(
+    world: &mut CombatWorld,
+    log: &mut QuestLog,
+    actors: &[PackedMonsterArchetype],
+) -> Option<QuestEvent> {
+    world.defeated_sites.drain(..).find_map(|death| {
+        let actor = actors.get(death.kind_idx)?;
+        log.on_site_defeat(&world.area_id, &actor.id, &death)
+    })
 }
 
 fn filter_archetypes(

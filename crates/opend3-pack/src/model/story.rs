@@ -883,6 +883,7 @@ impl Builder<'_> {
     ) -> Objective {
         let mut obj = Objective {
             scene: None,
+            sites: Vec::new(),
             id: o.id,
             kind: ObjectiveKind::Scripted,
             needed: o.count.max(1) as u32,
@@ -1389,6 +1390,7 @@ impl Builder<'_> {
                         id: o.id,
                         kind: ObjectiveKind::QuestCompleted,
                         scene: None,
+                        sites: Vec::new(),
                         needed: 1,
                         optional: false,
                         target: previous.id.clone(),
@@ -1912,6 +1914,7 @@ mod tests {
         assert!(death_condition(&flag));
         let trigger = Objective {
             scene: None,
+            sites: Vec::new(),
             id: 2,
             kind: ObjectiveKind::Trigger,
             needed: 1,
@@ -2011,6 +2014,7 @@ mod tests {
     fn mixed_group_requires_all_mapped_actors_and_preserves_counts() {
         let objective = Objective {
             scene: None,
+            sites: Vec::new(),
             id: 17,
             kind: ObjectiveKind::KillCount,
             needed: 3,

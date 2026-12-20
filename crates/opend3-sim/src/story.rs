@@ -113,6 +113,8 @@ pub struct Objective {
     pub id: i32,
     pub kind: ObjectiveKind,
     pub scene: Option<SceneTarget>,
+    /// Exact, area-local monster origins. Empty keeps the ordinary encounter policy.
+    pub sites: Vec<[f32; 3]>,
     pub needed: u32,
     /// Does not gate its set (count `0` in data).
     pub optional: bool,
@@ -349,7 +351,22 @@ pub fn dialogue_lines<F: Fn(&str) -> String>(
         .collect()
 }
 
+// Reserved in the existing per-step activation list. Coordinates give each
+// instance a stable identity even when a compiler reorders its markers.
+const SITE_PREFIX: &str = "@site:";
+
 impl Objective {
+    fn site_key(&self, quest: i32, step: i32, pos: [f32; 3]) -> String {
+        let [x, y, z] = pos.map(f32::to_bits);
+        format!(
+            "{SITE_PREFIX}{quest}:{step}:{}:{}:{}:{}:{x:08x}{y:08x}{z:08x}",
+            self.id,
+            self.area.len(),
+            self.area,
+            self.target
+        )
+    }
+
     pub fn in_area(&self, area: &str) -> bool {
         self.area.is_empty() || self.area == area
     }
@@ -365,13 +382,15 @@ impl Objective {
     }
 
     fn accepts_gizmo(&self, id: &str) -> bool {
-        if !matches!(
-            self.kind,
-            ObjectiveKind::Interact
-                | ObjectiveKind::CollectItem
-                | ObjectiveKind::Trigger
-                | ObjectiveKind::DestroyProp
-        ) || self.target.is_empty()
+        if id.starts_with(SITE_PREFIX)
+            || !matches!(
+                self.kind,
+                ObjectiveKind::Interact
+                    | ObjectiveKind::CollectItem
+                    | ObjectiveKind::Trigger
+                    | ObjectiveKind::DestroyProp
+            )
+            || self.target.is_empty()
         {
             return false;
         }
@@ -401,9 +420,30 @@ pub enum QuestEvent {
     },
 }
 
+/// An authored spawn carries its identity throughout combat, even after the
+/// monster has moved away from its origin. Only the current quest issues one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KillSite {
+    pub(crate) key: String,
+    pub(crate) area: String,
+    actor: String,
+    pub(crate) pos: [f32; 3],
+}
+
+impl KillSite {
+    pub fn actor(&self) -> &str {
+        &self.actor
+    }
+
+    pub fn position(&self) -> [f32; 3] {
+        self.pos
+    }
+}
+
 /// Something the world should spawn for the active step.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SpawnRequest {
+    Site(KillSite),
     /// A boss or unique monster archetype id.
     Actor(String),
     /// `count` regular monsters of the area.
@@ -462,7 +502,21 @@ impl QuestCheckpoint {
             {
                 counts[0] = 0;
             }
-            if live && !self.match_gizmos(set, &counts, &mut matched) {
+            // Older saves carry an aggregate count but cannot identify which
+            // sites were cleared. Restart only the corresponding objectives.
+            if live
+                && !self
+                    .activated_gizmos
+                    .iter()
+                    .any(|id| id.starts_with(SITE_PREFIX))
+            {
+                for (o, count) in set.objectives.iter().zip(&mut counts) {
+                    if !o.sites.is_empty() {
+                        *count = 0;
+                    }
+                }
+            }
+            if live && !self.match_gizmos(quest.sno, set, &counts, &mut matched) {
                 return None;
             }
             progress.push(counts);
@@ -533,11 +587,36 @@ impl QuestCheckpoint {
 
     // An activation can count once per alternative. Items and triggers also have
     // non-gizmo event sources, but every Interact count needs a matching use.
-    fn match_gizmos(&self, set: &ObjectiveSet, counts: &[u32], matched: &mut [bool]) -> bool {
+    fn match_gizmos(
+        &self,
+        quest: i32,
+        set: &ObjectiveSet,
+        counts: &[u32],
+        matched: &mut [bool],
+    ) -> bool {
         let mut remaining = counts.to_vec();
+        let mut sites = std::collections::HashMap::new();
+        for (i, o) in set.objectives.iter().enumerate() {
+            for &pos in &o.sites {
+                sites.insert(o.site_key(quest, self.step_id, pos), i);
+            }
+        }
         let mut seen = HashSet::new();
         for (id, used) in self.activated_gizmos.iter().zip(matched) {
             let first = seen.insert(id);
+            if id.starts_with(SITE_PREFIX) {
+                if !first {
+                    return false;
+                }
+                if let Some(&i) = sites.get(id) {
+                    if remaining[i] == 0 {
+                        return false;
+                    }
+                    remaining[i] -= 1;
+                    *used = true;
+                }
+                continue;
+            }
             if let Some((_, count)) = set
                 .objectives
                 .iter()
@@ -552,7 +631,9 @@ impl QuestCheckpoint {
             }
         }
         set.objectives.iter().zip(remaining).all(|(o, n)| {
-            !matches!(o.kind, ObjectiveKind::Interact | ObjectiveKind::DestroyProp) || n == 0
+            n == 0
+                || (o.sites.is_empty()
+                    && !matches!(o.kind, ObjectiveKind::Interact | ObjectiveKind::DestroyProp))
         })
     }
 }
@@ -933,6 +1014,26 @@ impl QuestLog {
                 continue;
             }
             match o.kind {
+                ObjectiveKind::KillActor if !o.sites.is_empty() => {
+                    if self.current_area != area_id
+                        || o.area != area_id
+                        || o.sites.len() != o.needed as usize
+                    {
+                        continue;
+                    }
+                    let quest = self.story.quests[self.quest_idx].sno;
+                    for &pos in &o.sites {
+                        let key = o.site_key(quest, self.step_id, pos);
+                        if !self.activated_gizmos.contains(&key) {
+                            out.push(SpawnRequest::Site(KillSite {
+                                key,
+                                pos,
+                                actor: o.target.clone(),
+                                area: o.area.clone(),
+                            }));
+                        }
+                    }
+                }
                 ObjectiveKind::KillActor if o.area == area_id || self.step_area() == area_id => {
                     for _ in 0..o.needed.max(1).saturating_sub(done).min(256) {
                         out.push(SpawnRequest::Actor(o.target.clone()));
@@ -952,6 +1053,7 @@ impl QuestLog {
             .into_iter()
             .find(|(o, d)| {
                 o.kind == ObjectiveKind::KillActor
+                    && o.sites.is_empty()
                     && !o.optional
                     && !o.target.is_empty()
                     && o.in_area(area_id)
@@ -1065,6 +1167,13 @@ impl QuestLog {
         event
     }
 
+    /// A forced reload can replace the simulation without moving to a new
+    /// area. Rebuild outstanding enemies without replaying an arrival event.
+    pub fn on_world_rebuilt(&mut self, area: &str) -> Option<QuestEvent> {
+        self.spawned.clear();
+        self.on_enter_area(area)
+    }
+
     pub fn on_enter_area(&mut self, area_id: &str) -> Option<QuestEvent> {
         if area_id.is_empty() || area_id == self.current_area {
             return None;
@@ -1142,6 +1251,42 @@ impl QuestLog {
         })
     }
 
+    /// Only a combat death from this step and area may clear an authored site.
+    /// A stale event must not add an activation or fall through to area kills.
+    pub fn on_site_defeat(
+        &mut self,
+        area: &str,
+        actor: &str,
+        death: &crate::combat::SiteDeath,
+    ) -> Option<QuestEvent> {
+        if self.current_area != area
+            || !self.spawned.iter().any(|id| id == area)
+            || self.activated_gizmos.contains(&death.key)
+        {
+            return None;
+        }
+        let quest = self.active_quest()?.sno;
+        let step = self.step_id;
+        let matches = |o: &Objective| {
+            o.kind == ObjectiveKind::KillActor
+                && !o.optional
+                && o.area == area
+                && o.target == actor
+                && o.sites
+                    .iter()
+                    .any(|&pos| o.site_key(quest, step, pos) == death.key)
+        };
+        if !self
+            .objectives()
+            .iter()
+            .any(|(o, done)| *done < o.needed && matches(o))
+        {
+            return None;
+        }
+        self.activated_gizmos.push(death.key.clone());
+        self.bump(1, matches)
+    }
+
     /// Resolve all deaths against the step that was active during the combat tick.
     /// A named death consumed by a specific objective cannot count a second time.
     pub fn on_defeats<'a>(
@@ -1184,7 +1329,10 @@ impl QuestLog {
     pub fn on_defeat_boss(&mut self, actor_id: &str) -> Option<QuestEvent> {
         let area = self.current_area.clone();
         self.bump(1, |o| {
-            o.kind == ObjectiveKind::KillActor && o.in_area(&area) && o.target == actor_id
+            o.kind == ObjectiveKind::KillActor
+                && o.sites.is_empty()
+                && o.in_area(&area)
+                && o.target == actor_id
         })
     }
 
@@ -1247,6 +1395,7 @@ mod tests {
             id: 0,
             kind,
             scene: None,
+            sites: Vec::new(),
             needed,
             optional: false,
             target: target.into(),
@@ -1615,6 +1764,82 @@ mod tests {
         story.quests.truncate(1);
         story.quests[0].steps = vec![step(10, "town", vec![(next, os)])];
         QuestLog::new(story)
+    }
+
+    #[test]
+    fn site_deaths_are_scoped_and_restore_the_exact_outstanding_positions() {
+        use crate::combat::SiteDeath;
+        let mut group = obj(ObjectiveKind::KillActor, "guard", 7);
+        group.area = "town".into();
+        group.sites = (1..=7).map(|n| [n as f32 * 5., 2., 0.]).collect();
+        let mut other = obj(ObjectiveKind::KillActor, "archer", 1);
+        other.area = group.area.clone();
+        other.sites = vec![[50., 2., 0.]];
+        let mut log = one_step(vec![group, other], -1);
+        assert!(log.take_spawns("town").is_empty());
+        log.on_enter_area("town");
+        assert!(log.take_spawns("other").is_empty());
+        let requests = log.pending_spawns("town");
+        assert_eq!(requests.len(), 8);
+        assert!(log.wants_boss_in_area("town").is_none());
+        let death = |i: usize| {
+            let SpawnRequest::Site(s) = &requests[i] else {
+                panic!()
+            };
+            SiteDeath {
+                monster_id: i as u32 + 1,
+                kind_idx: usize::from(i == 7),
+                key: s.key.clone(),
+            }
+        };
+        log.on_site_defeat("town", "guard", &death(0));
+        assert_eq!(log.take_spawns("town"), requests);
+        assert!(log.take_spawns("town").is_empty());
+        log.on_defeat_boss("guard");
+        log.on_defeats("town", 2, ["archer", "guard"].into_iter());
+        log.on_site_defeat("other", "guard", &death(0));
+        log.on_site_defeat("town", "archer", &death(0));
+        log.on_interact_gizmo(&death(0).key);
+        assert_eq!(log.progress_total(), 0);
+        for i in [6, 1, 6] {
+            log.on_site_defeat("town", "guard", &death(i));
+        }
+        log.on_site_defeat("town", "archer", &death(7));
+        assert_eq!(log.progress_total(), 3);
+        let saved = log.checkpoint().unwrap();
+        let expected: Vec<_> = [0, 2, 3, 4, 5].map(|i| requests[i].clone()).to_vec();
+        log.on_enter_area("away");
+        assert!(log.take_spawns("town").is_empty());
+        log.on_enter_area("town");
+        assert_eq!(log.take_spawns("town"), expected);
+        log.on_enter_area("town");
+        assert!(log.take_spawns("town").is_empty());
+        log.on_world_rebuilt("town");
+        assert_eq!(log.take_spawns("town"), expected);
+        let mut resumed = QuestLog::new(log.story.clone());
+        for edit in [0, 1, 2] {
+            let mut bad = saved.clone();
+            match edit {
+                0 => bad.activated_gizmos[0] = bad.activated_gizmos[1].clone(),
+                1 => bad.activated_gizmos[0].push('x'),
+                _ => bad.objectives[0][0].1 = 3,
+            }
+            assert!(!resumed.restore_checkpoint(&bad, "town"));
+        }
+        let mut legacy = saved.clone();
+        legacy.activated_gizmos.clear();
+        assert!(resumed.restore_checkpoint(&legacy, "town"));
+        assert_eq!(resumed.progress_total(), 0);
+        assert!(resumed.restore_checkpoint(&saved, "town"));
+        assert_eq!(resumed.take_spawns("town"), expected);
+        for i in [5, 2, 1, 3, 4] {
+            assert!(resumed.on_site_defeat("town", "guard", &death(i)).is_none());
+        }
+        assert_eq!(resumed.progress_total(), 7);
+        assert!(matches!(
+            resumed.on_site_defeat("town", "guard", &death(0)),
+            Some(QuestEvent::QuestCompleted { .. })
+        ));
     }
 
     #[test]
