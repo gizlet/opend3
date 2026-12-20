@@ -1,7 +1,8 @@
 //! Index of every `Scene` in the archive: tileset family, grid coordinates, exits,
 //! walkability, and the portal / start-location markers placed in it.
 
-use std::collections::HashMap;
+use opend3_sim::drlg::TileConnectivity;
+use std::collections::{HashMap, HashSet};
 
 use opend3_formats::actor::Actor;
 use opend3_formats::casc::CascArchive;
@@ -86,7 +87,20 @@ pub struct SceneIndex {
     pub scenes: Vec<SceneEntry>,
     by_sno: HashMap<i32, usize>,
     by_family: HashMap<String, Vec<usize>>,
-    start_ids: std::collections::HashSet<i32>,
+    start_ids: HashSet<i32>,
+    shared_worlds: HashSet<i32>,
+}
+
+// A world-only destination cannot identify a level area when several areas share the world.
+fn shared_worlds(destinations: impl Iterator<Item = (i32, i32)>) -> HashSet<i32> {
+    let mut first = HashMap::new();
+    let mut shared = HashSet::new();
+    for (world, area) in destinations {
+        if world > 0 && area > 0 && *first.entry(world).or_insert(area) != area {
+            shared.insert(world);
+        }
+    }
+    shared
 }
 
 impl SceneIndex {
@@ -117,7 +131,12 @@ impl SceneIndex {
                 appearance_sno: sc.appearance_sno,
                 walkable: sc.walkable_count(),
                 name_exits: parse_scene_exit_mask(&e.name),
-                nav_exits: sc.compute_nav_edge_mask(2),
+                nav_exits: TileConnectivity::from_squares(
+                    sc.squares_x,
+                    sc.squares_y,
+                    &sc.nav_squares,
+                )
+                .exit_mask(),
                 role: classify_scene_role(&e.name),
                 grid: parse_grid_coords(&e.name),
                 marker_sets: sc.marker_set_snos.clone(),
@@ -179,6 +198,10 @@ impl SceneIndex {
             }
             scenes.push(entry);
         }
+        Self::from_entries(scenes)
+    }
+
+    fn from_entries(scenes: Vec<SceneEntry>) -> Self {
         let mut by_sno = HashMap::new();
         let mut by_family: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, s) in scenes.iter().enumerate() {
@@ -189,7 +212,14 @@ impl SceneIndex {
             .iter()
             .flat_map(|s| s.starts.iter().map(|st| st.id))
             .collect();
+        let shared_worlds = shared_worlds(
+            scenes
+                .iter()
+                .flat_map(|s| &s.portals)
+                .map(|p| (p.dest_world, p.dest_level_area)),
+        );
         Self {
+            shared_worlds,
             scenes,
             by_sno,
             by_family,
@@ -225,8 +255,12 @@ impl SceneIndex {
         out
     }
 
+    /// Destinations usable for area resolution. All raw markers remain on each SceneEntry.
     pub fn portals(&self) -> impl Iterator<Item = &PortalMarker> {
-        self.scenes.iter().flat_map(|s| s.portals.iter())
+        self.scenes
+            .iter()
+            .flat_map(|s| s.portals.iter())
+            .filter(|p| p.dest_level_area > 0 || !self.shared_worlds.contains(&p.dest_world))
     }
 }
 
@@ -292,9 +326,10 @@ pub fn scene_family(name: &str) -> (String, bool) {
     let mut stopped_at = None;
     // Grid tiles (`..._E08_S01`) belong to the family named before their coordinates, even
     // when that name contains a layout word (`trOut_Highlands_Entrance_E08_S01`).
-    let grid_at = toks
-        .windows(2)
-        .position(|w| is_grid_token(w[0], b'E') && is_grid_token(w[1], b'S'));
+    let grid_at = toks.windows(2).position(|w| {
+        (is_grid_token(w[0], b'E') || is_grid_token(w[0], b'W'))
+            && (is_grid_token(w[1], b'S') || is_grid_token(w[1], b'N'))
+    });
     for (k, t) in toks.iter().enumerate().skip(i) {
         if Some(k) == grid_at || (grid_at.is_none() && is_stop_token(t)) {
             stopped_at = Some(k);
@@ -332,6 +367,158 @@ pub fn scene_family(name: &str) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn arrival_fixture() -> crate::model::DataModel {
+        use crate::model::DataModel;
+        let entry =
+            |sno, name: &str, start, dest_world, dest_level_area, dest_start_id| SceneEntry {
+                sno,
+                name: name.into(),
+                family: name.to_ascii_lowercase(),
+                variant: false,
+                squares: (16, 16),
+                appearance_sno: 1,
+                walkable: 256,
+                name_exits: 0,
+                nav_exits: 0,
+                role: SceneRole::Normal,
+                grid: None,
+                marker_sets: vec![],
+                placements: vec![],
+                starts: vec![StartMarker {
+                    actor_sno: 1,
+                    pos: [1.; 3],
+                    id: start,
+                }],
+                portals: vec![PortalMarker {
+                    actor_sno: 2,
+                    pos: [1.; 3],
+                    dest_world,
+                    dest_level_area,
+                    dest_start_id,
+                    quest_range: -1,
+                }],
+            };
+        let mut model = DataModel {
+            acts: vec![],
+            worlds: HashMap::new(),
+            level_areas: HashMap::new(),
+            area_titles: HashMap::new(),
+            idf: HashMap::new(),
+            names: HashMap::from([
+                (11, (48, "Cabin".into())),
+                (12, (48, "Valley".into())),
+                (13, (48, "Farm".into())),
+                (20, (22, "Valley".into())),
+            ]),
+            scenes: SceneIndex::from_entries(vec![
+                entry(1, "Cabin", 10, 12, 20, 21),
+                entry(2, "Valley", 40, 13, 30, 50),
+                entry(3, "Hollow", 21, 11, 31, 10),
+                entry(4, "Brook", 21, 13, 31, 10),
+            ]),
+        };
+        model.idf = model.token_idf();
+        model
+    }
+
+    #[test]
+    fn reciprocal_arrival_requires_an_unambiguous_return_world() {
+        let mut model = arrival_fixture();
+        let plan = model.plan_area(12, 20).unwrap();
+        assert_eq!(plan.tiles[0].scene_sno, 3);
+        assert_eq!(model.verify_plan(&plan), Some(true));
+        model.scenes.scenes[3].portals[0].dest_world = 11;
+        let ambiguous = model.plan_area(12, 20).unwrap();
+        assert_eq!(model.verify_plan(&ambiguous), Some(false));
+    }
+
+    #[test]
+    fn portals_for_the_same_area_in_other_worlds_do_not_verify_a_plan() {
+        let mut model = arrival_fixture();
+        let mut other = model.scenes.scenes[0].portals[0].clone();
+        other.dest_world = 13;
+        other.dest_start_id = 40;
+        model.scenes.scenes[0].portals.push(other);
+        assert_eq!(model.expected_starts(12, 20), vec![21]);
+        assert_eq!(model.expected_starts(13, 20), vec![40]);
+        assert!(model.expected_starts(11, 20).is_empty());
+        let plan = model.plan_area(12, 20).unwrap();
+        assert_eq!(plan.tiles[0].scene_sno, 3);
+        assert_eq!(model.verify_plan(&plan), Some(true));
+    }
+
+    #[test]
+    fn graph_checks_the_world_of_an_aliased_portal_destination() {
+        let mut model = arrival_fixture();
+        model.names.extend([
+            (14, (48, "Brook".into())),
+            (31, (22, "Cabin".into())),
+            (34, (22, "Brook".into())),
+            (35, (22, "Valley_Side".into())),
+        ]);
+        model.acts.push(super::super::ActInfo {
+            number: 1,
+            name: "A1".into(),
+            sno: 100,
+            quests: vec![],
+            areas: vec![(14, 34), (11, 31), (12, 20), (12, 35)],
+        });
+        let portal = &mut model.scenes.scenes[0].portals[0];
+        portal.dest_level_area = 35;
+        portal.dest_start_id = 40;
+        portal.dest_world = 13;
+        let graph = model.area_graph(&[1]);
+        assert_eq!(graph.by_level_area(35).unwrap().plan.level_area_sno, 20);
+        assert_eq!(graph.get("cabin").unwrap().links, ["brook"]);
+        model.scenes.scenes[0].portals[0].dest_world = 12;
+        let graph = model.area_graph(&[1]);
+        assert_eq!(graph.get("cabin").unwrap().links, ["brook", "valley"]);
+        assert_eq!(graph.get("valley").unwrap().links, ["cabin"]);
+    }
+
+    #[test]
+    fn parent_grid_requires_same_world_evidence() {
+        use opend3_formats::world_data::LevelAreaRecord;
+        let mut model = arrival_fixture();
+        model.names.insert(32, (22, "Act_Hills".into()));
+        model.names.insert(33, (22, "Act_Plateau".into()));
+        model.level_areas.insert(
+            33,
+            LevelAreaRecord {
+                sno_id: 33,
+                flags: 0,
+                parent_sno: 32,
+                parent2_sno: -1,
+            },
+        );
+        let mut entries = model.scenes.scenes;
+        entries[0].portals[0].dest_level_area = 32;
+        for (i, s) in entries[2..].iter_mut().enumerate() {
+            s.family = "hills".into();
+            s.grid = Some((i as i32, 0));
+        }
+        model.scenes = SceneIndex::from_entries(entries);
+        model.idf = model.token_idf();
+        let plan = model.plan_area(12, 33).unwrap();
+        assert_eq!(plan.theme.family, "hills");
+        assert_eq!(plan.tiles.len(), 2);
+        assert_eq!(model.verify_plan(&plan), None);
+        model.scenes.scenes[0].portals[0].dest_world = 13;
+        assert_ne!(model.plan_area(12, 33).unwrap().theme.family, "hills");
+    }
+
+    #[test]
+    fn world_only_destinations_do_not_identify_regions() {
+        assert_eq!(
+            shared_worlds([(1, 2), (1, -1), (1, 2), (3, 4), (3, 5)].into_iter()),
+            HashSet::from([3])
+        );
+        assert_eq!(
+            scene_family("Hills_Entrance_W01_N02"),
+            ("hills_entrance".into(), false)
+        );
+    }
 
     #[test]
     fn families_strip_variants_and_layout_tokens() {

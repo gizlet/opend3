@@ -35,7 +35,7 @@ pub use scenes::{PortalMarker, SceneEntry, SceneIndex, StartMarker};
 /// `StringList` holding level-area display names keyed by lower-case `LevelArea` name.
 pub const LEVEL_AREA_NAMES_SNO: i32 = 52014;
 
-/// One act: its story quests and the level areas its waypoints reach.
+/// One act: its story quests and the areas identified by waypoints or quests.
 #[derive(Clone, Debug)]
 pub struct ActInfo {
     pub sno: i32,
@@ -75,12 +75,43 @@ impl DataModel {
             let Ok(act) = Act::parse(&raw) else {
                 continue;
             };
+            // Scripted interiors may have a quest destination but no waypoint or
+            // inbound portal. Join only exact record names, with the optional act prefix.
+            let mut areas = act.areas();
+            for q in act.quests.iter().filter_map(|q| quests::decode(arc, *q)) {
+                for o in q
+                    .steps
+                    .iter()
+                    .flat_map(|s| &s.sets)
+                    .flat_map(|set| &set.objectives)
+                {
+                    let Some(entry) = arc.toc_entry(o.sno1) else {
+                        continue;
+                    };
+                    if o.sno1 <= 0 || entry.group != o.group1 {
+                        continue;
+                    }
+                    let pair = quest_destination(
+                        number,
+                        o.kind,
+                        entry.group,
+                        o.sno1,
+                        &entry.name,
+                        |g, n| arc.find_sno(g as i32, n),
+                    );
+                    if let Some((w, la)) =
+                        pair.filter(|(_, la)| !areas.iter().any(|(_, l)| l == la))
+                    {
+                        areas.push((w, la));
+                    }
+                }
+            }
             acts.push(ActInfo {
                 sno: e.sno_id,
                 name: e.name.clone(),
                 number,
                 quests: act.quests.clone(),
-                areas: act.areas(),
+                areas,
             });
         }
         acts.sort_by_key(|a| a.number);
@@ -134,16 +165,16 @@ impl DataModel {
         model
     }
 
-    /// Start-location ids that portals into `la` (or into `world`, when they name no level
-    /// area) expect to find in it.
+    /// Start locations are local to a world, even when portals reuse a level area ID.
+    /// The scene index already excludes ambiguous world-only destinations.
     pub fn expected_starts(&self, world: i32, la: i32) -> Vec<i32> {
         let mut out: Vec<i32> = self
             .scenes
             .portals()
             .filter(|p| {
                 p.dest_start_id >= 0
-                    && (p.dest_level_area == la
-                        || (p.dest_level_area <= 0 && p.dest_world == world))
+                    && p.dest_world == world
+                    && (p.dest_level_area == la || p.dest_level_area <= 0)
             })
             .map(|p| p.dest_start_id)
             .collect();
@@ -196,8 +227,7 @@ impl DataModel {
             .unwrap_or_else(|| self.name(la).unwrap_or("?").to_string())
     }
 
-    /// Every `(World, LevelArea)` of an act: its waypoint areas plus areas reachable from
-    /// them through portal markers whose destination level area belongs to the act.
+    /// Waypoint and quest pairs plus portal destinations whose level area belongs to the act.
     pub fn act_areas(&self, act: &ActInfo) -> Vec<(i32, i32)> {
         let mut out: Vec<(i32, i32)> = act.areas.clone();
         let prefix = format!("a{}_", act.number);
@@ -244,6 +274,37 @@ impl DataModel {
     }
 }
 
+/// A quest may name either side of the pair. Preserve every token except an
+/// optional, complete act prefix on the level area.
+fn quest_destination(
+    act: u8,
+    kind: i32,
+    group: i32,
+    id: i32,
+    name: &str,
+    lookup: impl Fn(SnoGroup, &str) -> Option<i32>,
+) -> Option<(i32, i32)> {
+    use quests::objective_type::{ENTER_LEVEL_AREA, ENTER_WORLD};
+    match kind {
+        ENTER_WORLD if group == SnoGroup::Worlds as i32 => {
+            let area = lookup(SnoGroup::LevelArea, name)
+                .or_else(|| lookup(SnoGroup::LevelArea, &format!("A{act}_{name}")))?;
+            Some((id, area))
+        }
+        ENTER_LEVEL_AREA if group == SnoGroup::LevelArea as i32 => {
+            let world = lookup(SnoGroup::Worlds, name).or_else(|| {
+                let (prefix, rest) = name.split_once('_')?;
+                if act_number(prefix) != act || rest.is_empty() {
+                    return None;
+                }
+                lookup(SnoGroup::Worlds, rest)
+            })?;
+            Some((world, id))
+        }
+        _ => None,
+    }
+}
+
 /// `A1`..`A5` → 1..5; anything else (OpenWorld, WeeklyChallenge, test data) → 0.
 pub fn act_number(name: &str) -> u8 {
     let b = name.as_bytes();
@@ -257,6 +318,29 @@ pub fn act_number(name: &str) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quest_destinations_require_a_typed_exact_counterpart() {
+        use quests::objective_type::{ENTER_LEVEL_AREA, ENTER_WORLD};
+        let lookup = |group, name: &str| match (group, name) {
+            (SnoGroup::Worlds, "Tower_02") => Some(10),
+            (SnoGroup::LevelArea, "A3_Tower_02") => Some(20),
+            _ => None,
+        };
+        let area = |name| quest_destination(3, ENTER_LEVEL_AREA, 22, 20, name, lookup);
+        assert_eq!(area("A3_Tower_02"), Some((10, 20)));
+        assert_eq!(area("A2_Tower_02"), None);
+        assert_eq!(area("A3_Tower_02_Annex"), None);
+        assert_eq!(area("A3_Tower"), None);
+        assert_eq!(
+            quest_destination(3, ENTER_WORLD, 48, 10, "Tower_02", lookup),
+            Some((10, 20))
+        );
+        assert_eq!(
+            quest_destination(3, ENTER_WORLD, 22, 10, "Tower_02", lookup),
+            None
+        );
+    }
 
     #[test]
     fn act_numbers() {

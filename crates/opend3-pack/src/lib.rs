@@ -47,7 +47,7 @@ pub use catalog::{
     TAG_PROPS_INTERACT, TAG_RECIPES, TAG_SHAKES, TAG_SKILLKITS, TAG_SKILL_CATALOG, TAG_STORY,
     TAG_TOWN_NPCS, TAG_UI_SPRITES, TAG_WEATHER, TAG_WORLD_NODES,
 };
-pub use manifest::{find_pack_dir, PackManifest};
+pub use manifest::{act_pack_dirs, find_pack_dir, PackManifest};
 pub use mesh::{PackedAppearance, PackedSkin, PackedSubMesh, PackedVertex};
 pub use packer::{build_pack, PackMode, PackOptions, PackProfile, PackReport, PackRuntime};
 pub use ui_atlas::{FX_ATLAS_KEY, UI_ATLAS_KEY, UI_MENU_ATLAS_KEY};

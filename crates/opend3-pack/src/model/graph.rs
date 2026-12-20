@@ -84,7 +84,7 @@ impl DataModel {
         let mut seen = BTreeSet::new();
         for act in self.acts.iter().filter(|a| acts.contains(&a.number)) {
             for (w, la) in self.act_areas(act) {
-                if !seen.insert(la) {
+                if seen.contains(&la) {
                     continue;
                 }
                 let Some(plan) = self.plan_area(w, la) else {
@@ -96,19 +96,20 @@ impl DataModel {
                 {
                     continue;
                 }
-                // Level areas laid out on the same tiles are regions of one map.
+                seen.insert(la);
+                // A fixed layout can be reused by distinct worlds. Only merge regions
+                // within a world, preserving the level area IDs for incoming portals.
                 let key = |p: &AreaPlan| {
                     let mut t: Vec<i32> = p.tiles.iter().map(|t| t.scene_sno).collect();
                     t.sort_unstable();
-                    (p.theme.family.clone(), t)
+                    (p.world_sno, p.theme.family.clone(), t)
                 };
                 let k = key(&plan);
                 // Stitched levels share a tile pool but are distinct levels: never merge them.
                 let fixed = !matches!(plan.kind, AreaLayoutKind::Stitched { .. });
-                if let Some(i) = plans
-                    .iter()
-                    .position(|(p, _)| p.id == plan.id || (fixed && key(p) == k))
-                {
+                if let Some(i) = plans.iter().position(|(p, _)| {
+                    p.id == plan.id || (fixed && p.kind == plan.kind && key(p) == k)
+                }) {
                     aliases[i].push(la);
                     continue;
                 }
@@ -134,26 +135,19 @@ impl DataModel {
             }
         };
 
-        // Portal markers inside each area's own scenes.
+        // Only fixed layouts own their markers. A level area (including an alias)
+        // may also be used in another world, so require both destination IDs.
         for (i, (plan, _)) in plans.iter().enumerate() {
-            let scenes: Vec<i32> = match plan.kind {
-                AreaLayoutKind::Stitched { .. } => self
-                    .scenes
-                    .theme(&plan.theme.family)
-                    .iter()
-                    .map(|s| s.sno)
-                    .collect(),
-                _ => plan.tiles.iter().map(|t| t.scene_sno).collect(),
-            };
-            for sno in scenes {
-                let Some(s) = self.scenes.get(sno) else {
+            if matches!(plan.kind, AreaLayoutKind::Stitched { .. }) {
+                continue;
+            }
+            for tile in &plan.tiles {
+                let Some(s) = self.scenes.get(tile.scene_sno) else {
                     continue;
                 };
                 for p in &s.portals {
                     if let Some(&j) = index.get(&p.dest_level_area) {
-                        // Stitched pools share scenes across areas; only grid/single areas
-                        // own their portal markers unambiguously.
-                        if !matches!(plan.kind, AreaLayoutKind::Stitched { .. }) {
+                        if plans[j].0.world_sno == p.dest_world {
                             link(i, j, &mut edges);
                         }
                     }
@@ -180,9 +174,9 @@ impl DataModel {
         for (i, (plan, _)) in plans.iter().enumerate() {
             by_world.entry(plan.world_sno).or_default().push(i);
         }
-        // LevelArea parents.
-        for (i, (plan, _)) in plans.iter().enumerate() {
-            if let Some(rec) = self.level_areas.get(&plan.level_area_sno) {
+        // Each region of a shared grid can have its own parent.
+        for (&la, &i) in &index {
+            if let Some(rec) = self.level_areas.get(&la) {
                 for parent in [rec.parent_sno, rec.parent2_sno] {
                     if let Some(&j) = index.get(&parent) {
                         link(i, j, &mut edges);

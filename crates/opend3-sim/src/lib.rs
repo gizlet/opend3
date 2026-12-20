@@ -5,6 +5,8 @@ pub mod drlg;
 pub mod formula;
 pub mod items;
 pub mod quest;
+mod reach;
+pub use reach::NavComponent;
 pub mod save;
 pub mod skills;
 pub mod story;
@@ -33,9 +35,13 @@ impl NavTile {
     }
 
     pub fn square_at(&self, wx: f32, wy: f32) -> Option<NavGridSquare> {
+        self.squares.get(self.cell_index(wx, wy)?).copied()
+    }
+
+    fn cell_index(&self, wx: f32, wy: f32) -> Option<usize> {
         let lx = wx - self.origin_x;
         let ly = wy - self.origin_y;
-        if lx < 0.0 || ly < 0.0 {
+        if !lx.is_finite() || !ly.is_finite() || lx < 0.0 || ly < 0.0 {
             return None;
         }
         let gx = (lx / NAV_CELL_SIZE).floor() as usize;
@@ -43,7 +49,7 @@ impl NavTile {
         if gx >= self.squares_x || gy >= self.squares_y {
             return None;
         }
-        self.squares.get(gy * self.squares_x + gx).copied()
+        gy.checked_mul(self.squares_x)?.checked_add(gx)
     }
 }
 
@@ -148,6 +154,13 @@ impl NavWorld {
 
     /// Find the closest walkable tile-center spawn near `(hint_x, hint_y)`.
     pub fn find_spawn(&self, hint: Option<[f32; 2]>) -> Option<[f32; 3]> {
+        if self
+            .tiles
+            .iter()
+            .any(|t| t.squares_x.checked_mul(t.squares_y) != Some(t.squares.len()))
+        {
+            return None;
+        }
         let (hx, hy) = hint.map(|h| (h[0], h[1])).unwrap_or_else(|| {
             let (mut sx, mut sy, mut n) = (0.0f64, 0.0f64, 0usize);
             for t in &self.tiles {
@@ -178,8 +191,15 @@ impl NavWorld {
                         let py = t.origin_y + (gy as f32 + 0.5) * NAV_CELL_SIZE;
                         let d2 = (px - hx) * (px - hx) + (py - hy) * (py - hy);
                         if d2 < best_d2 {
+                            // Overlapping tiles use the first sample, including blocked cells.
+                            let Some(actual) = self
+                                .sample(px, py)
+                                .filter(|s| s.is_walkable() && s.height.is_finite())
+                            else {
+                                continue;
+                            };
                             best_d2 = d2;
-                            best = Some([px, py, sq.height]);
+                            best = Some([px, py, actual.height]);
                         }
                     }
                 }

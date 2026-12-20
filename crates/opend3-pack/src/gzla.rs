@@ -28,34 +28,76 @@ pub struct GzlaShardReport {
     pub total_bytes: u64,
 }
 
-/// Emit two `.gzla` Schema 1 staging directories (`act1-world` and `audio`) beside `pack_dir`
-/// (`<out_dir>/gzla/act1-world` and `<out_dir>/gzla/audio`).
+/// Emit `.gzla` Schema 1 staging directories beside `pack_dir` (`<out_dir>/gzla/<name>`):
+/// the world (`world`, or `act<N>` for one act of a split pack), its audio and videos.
+/// A split act mounts under `Data/act<N>/.opend3`, where the runtime discovers it.
 pub fn write_split_gzla_stages(
     pack_dir: &Path,
     out_root: &Path,
+    act: Option<u8>,
 ) -> Result<Vec<GzlaShardReport>, String> {
+    if act.is_some_and(|a| !(1..=5).contains(&a)) {
+        return Err("invalid act number for staging".into());
+    }
     let gzla_root = out_root.join("gzla");
-    let mut shards: Vec<(&str, &str, &[&str])> = vec![
+    let (prefix, base) = match act {
+        Some(a) => (format!("act{a}"), format!("Data/act{a}/.opend3")),
+        None => ("world".to_string(), "Data/.opend3".to_string()),
+    };
+    let world_files: &[&str] = &[
+        PACK_MANIFEST_FILE,
+        PACK_WORLD_FILE,
+        PACK_TEXTURES_FILE,
+        PACK_CATALOG_FILE,
+    ];
+    let mut shards: Vec<(String, String, &[&str])> = vec![
+        (prefix.clone(), base.clone(), world_files),
         (
-            "act1-world",
-            "Data/.opend3",
-            &[
-                PACK_MANIFEST_FILE,
-                PACK_WORLD_FILE,
-                PACK_TEXTURES_FILE,
-                PACK_CATALOG_FILE,
-            ],
+            format!("{prefix}-audio"),
+            format!("{base}/audio"),
+            &[PACK_AUDIO_FILE],
         ),
-        ("audio", "Data/.opend3/audio", &[PACK_AUDIO_FILE]),
     ];
     if pack_dir.join(PACK_VIDEO_FILE).is_file() {
-        shards.push(("videos", "Data/.opend3/videos", &[PACK_VIDEO_FILE]));
+        shards.push((
+            format!("{prefix}-videos"),
+            format!("{base}/videos"),
+            &[PACK_VIDEO_FILE],
+        ));
     }
 
     let mut reports = Vec::with_capacity(shards.len());
-    for &(name, mount, files) in &shards {
+    for (name, mount, files) in &shards {
+        let (name, mount, files) = (name.as_str(), mount.as_str(), *files);
         let stage = gzla_root.join(name);
+        let meta = format!(
+            "{{\n  \"schema\": 1,\n  \"id\": \"{APP_ID}\",\n  \"name\": \"{name}\",\n  \"mount\": \"{mount}\"\n}}\n"
+        );
+        for fname in files {
+            if !pack_dir.join(fname).is_file() {
+                return Err(format!("missing required file for {name}: {fname}"));
+            }
+        }
         if stage.exists() {
+            let own_stage = !stage.is_symlink()
+                && fs::read_to_string(stage.join("asset.json")).is_ok_and(|s| s == meta)
+                && fs::read_dir(&stage).is_ok_and(|mut entries| {
+                    entries.all(|entry| {
+                        entry.is_ok_and(|f| {
+                            let filename = f.file_name();
+                            let file = filename.to_string_lossy();
+                            f.file_type().is_ok_and(|ty| ty.is_file())
+                                && (matches!(file.as_ref(), "asset.json" | "CHECKSUMS")
+                                    || files.contains(&file.as_ref()))
+                        })
+                    })
+                });
+            if !own_stage {
+                return Err(format!(
+                    "{} contains unrelated files or different stage metadata",
+                    stage.display()
+                ));
+            }
             fs::remove_dir_all(&stage)
                 .map_err(|e| format!("failed to clean {}: {e}", stage.display()))?;
         }
@@ -63,20 +105,14 @@ pub fn write_split_gzla_stages(
             .map_err(|e| format!("failed to create {}: {e}", stage.display()))?;
 
         let mut rel_entries: Vec<(String, PathBuf)> = Vec::new();
-        let meta = format!(
-            "{{\n  \"schema\": 1,\n  \"id\": \"{APP_ID}\",\n  \"name\": \"{name}\",\n  \"mount\": \"{mount}\"\n}}\n"
-        );
         let meta_path = stage.join("asset.json");
         fs::write(&meta_path, meta.as_bytes())
             .map_err(|e| format!("failed to write {}: {e}", meta_path.display()))?;
         rel_entries.push(("asset.json".to_string(), meta_path));
 
         let mut total_bytes = meta.len() as u64;
-        for &fname in files {
+        for &fname in files.iter() {
             let src = pack_dir.join(fname);
-            if !src.is_file() {
-                continue;
-            }
             let dst = stage.join(fname);
             let n = fs::copy(&src, &dst).map_err(|e| {
                 format!("failed to copy {} -> {}: {e}", src.display(), dst.display())
@@ -262,6 +298,46 @@ impl Sha256 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_mounts_and_checksums_follow_the_selected_act() {
+        let root = std::env::temp_dir().join(format!("opend3-stages-{}", std::process::id()));
+        let pack = root.join("source");
+        fs::create_dir_all(&pack).unwrap();
+        for file in [
+            PACK_MANIFEST_FILE,
+            PACK_WORLD_FILE,
+            PACK_TEXTURES_FILE,
+            PACK_CATALOG_FILE,
+            PACK_AUDIO_FILE,
+        ] {
+            fs::write(pack.join(file), file).unwrap();
+        }
+        assert!(write_split_gzla_stages(&pack, &root, Some(0)).is_err());
+        let reports = write_split_gzla_stages(&pack, &root, Some(2)).unwrap();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].mount, "Data/act2/.opend3");
+        assert_eq!(reports[1].mount, "Data/act2/.opend3/audio");
+        for report in &reports {
+            let sums = fs::read_to_string(report.stage_dir.join("CHECKSUMS")).unwrap();
+            assert_eq!(sums.lines().count(), report.file_count);
+            for line in sums.lines() {
+                let (digest, file) = line.split_once("  ").unwrap();
+                assert_eq!(sha256_file(&report.stage_dir.join(file)).unwrap(), digest);
+            }
+        }
+        fs::write(pack.join(PACK_CATALOG_FILE), "new catalog").unwrap();
+        write_split_gzla_stages(&pack, &root, Some(2)).unwrap();
+        let stage = &reports[0].stage_dir;
+        assert_eq!(
+            fs::read_to_string(stage.join(PACK_CATALOG_FILE)).unwrap(),
+            "new catalog"
+        );
+        fs::write(stage.join("unrelated"), "keep").unwrap();
+        assert!(write_split_gzla_stages(&pack, &root, Some(2)).is_err());
+        assert_eq!(fs::read_to_string(stage.join("unrelated")).unwrap(), "keep");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn sha256_matches_nist_vector() {

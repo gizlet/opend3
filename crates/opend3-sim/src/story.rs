@@ -2,6 +2,8 @@
 //! quest runner that advances it. Nothing here names a quest, NPC or area: every step,
 //! objective target and line comes from the packed story.
 
+use std::collections::HashSet;
+
 use crate::items::ItemRarity;
 use crate::skills::HeroClass;
 
@@ -18,8 +20,12 @@ pub enum ObjectiveKind {
     KillActor = 3,
     /// Kill `needed` monsters in area `target`.
     KillCount = 4,
-    /// Server-scripted event: completes after the player spends a moment in area `target`.
+    /// No usable event binding. Kept visible, never completed by the clock.
     Scripted = 5,
+    /// A pickup keyed by signed GameBalance id.
+    CollectItem = 6,
+    /// A named event, optionally represented by an interactive world marker.
+    Trigger = 7,
 }
 
 impl ObjectiveKind {
@@ -30,6 +36,8 @@ impl ObjectiveKind {
             2 => Self::Interact,
             3 => Self::KillActor,
             4 => Self::KillCount,
+            6 => Self::CollectItem,
+            7 => Self::Trigger,
             _ => Self::Scripted,
         }
     }
@@ -48,6 +56,10 @@ pub struct Objective {
     /// Does not gate its set (count `0` in data).
     pub optional: bool,
     pub target: String,
+    /// Per-objective location. Empty for legacy records without reliable placement.
+    pub area: String,
+    /// Nonempty when using a substitute action or inferred placement.
+    pub approximation: String,
     /// Conversation SNO played by this objective (`-1` none).
     pub conversation: i32,
     pub text: String,
@@ -55,9 +67,15 @@ pub struct Objective {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ObjectiveSet {
-    /// Step entered when this set completes (`-1` / unknown id: quest ends).
+    /// Only -1 means a verified quest end. -2 is auxiliary, never an exit.
     pub next_step: i32,
     pub objectives: Vec<Objective>,
+}
+
+impl ObjectiveSet {
+    fn is_live(&self) -> bool {
+        self.next_step != -2 && self.objectives.iter().any(|o| !o.optional)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -83,6 +101,35 @@ pub struct Quest {
 impl Quest {
     pub fn step(&self, id: i32) -> Option<&Step> {
         self.steps.iter().find(|s| s.id == id)
+    }
+
+    // A changed catalog may still contain the step but no playable path to it.
+    fn reachable_step(&self, id: i32) -> Option<&Step> {
+        let mut pending = vec![self.first_step];
+        let mut seen = HashSet::new();
+        while let Some(next) = pending.pop() {
+            if !seen.insert(next) {
+                continue;
+            }
+            let Some(step) = self.step(next) else {
+                continue;
+            };
+            if step.id == id {
+                return Some(step);
+            }
+            for set in &step.sets {
+                if set.is_live()
+                    && set.next_step != -1
+                    && set
+                        .objectives
+                        .iter()
+                        .all(|o| o.optional || (o.kind.is_concrete() && !o.target.is_empty()))
+                {
+                    pending.push(set.next_step);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -216,8 +263,38 @@ pub fn dialogue_lines<F: Fn(&str) -> String>(
         .collect()
 }
 
-/// Seconds a scripted objective waits in its area before firing.
-pub const SCRIPTED_DELAY: f32 = 1.5;
+impl Objective {
+    pub fn in_area(&self, area: &str) -> bool {
+        self.area.is_empty() || self.area == area
+    }
+
+    /// Each multi-use objective places distinct instances; repeating the same one
+    /// cannot satisfy a second slot. Unnumbered ids remain valid for old catalogs.
+    pub fn gizmo_id(&self, index: u32) -> String {
+        if self.needed <= 1 || self.area.is_empty() {
+            self.target.clone()
+        } else {
+            format!("{}#{}", self.target, index + 1)
+        }
+    }
+
+    fn accepts_gizmo(&self, id: &str) -> bool {
+        if !matches!(
+            self.kind,
+            ObjectiveKind::Interact | ObjectiveKind::CollectItem | ObjectiveKind::Trigger
+        ) || self.target.is_empty()
+        {
+            return false;
+        }
+        if self.needed <= 1 || self.area.is_empty() {
+            return id == self.target;
+        }
+        id.strip_prefix(self.target.as_str())
+            .and_then(|n| n.strip_prefix('#'))
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some_and(|n| n > 0 && n <= self.needed && self.gizmo_id(n - 1) == id)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuestEvent {
@@ -243,10 +320,88 @@ pub enum SpawnRequest {
     Wave(u32),
 }
 
+/// Only durable progress. The world rebuilds enemies and dialogue on load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestCheckpoint {
+    pub quest_id: String,
+    pub step_id: i32,
+    /// (Objective id, done) per set, in catalog order. IDs can repeat across branches.
+    pub objectives: Vec<Vec<(i32, u32)>>,
+    pub activated_gizmos: Vec<String>,
+}
+
+impl QuestCheckpoint {
+    fn validated_progress(&self, quest: &Quest) -> Option<Vec<Vec<u32>>> {
+        if self.quest_id != quest.id {
+            return None;
+        }
+        let step = quest.reachable_step(self.step_id)?;
+        if self.objectives.len() != step.sets.len() {
+            return None;
+        }
+        let mut progress = Vec::new();
+        let mut matched = vec![false; self.activated_gizmos.len()];
+        for (set, saved) in step.sets.iter().zip(&self.objectives) {
+            if saved.len() != set.objectives.len() {
+                return None;
+            }
+            let live = set.is_live();
+            let mut counts = Vec::new();
+            let mut satisfied = live;
+            for (o, &(id, done)) in set.objectives.iter().zip(saved) {
+                if id != o.id
+                    || done > o.needed.max(1)
+                    || (done > 0 && (!live || !o.kind.is_concrete() || o.target.is_empty()))
+                {
+                    return None;
+                }
+                satisfied &= o.optional || done == o.needed.max(1);
+                counts.push(done);
+            }
+            // A real event would already have taken a valid exit, including rewards.
+            if satisfied && (set.next_step == -1 || quest.step(set.next_step).is_some()) {
+                return None;
+            }
+            if live && !self.match_gizmos(set, &counts, &mut matched) {
+                return None;
+            }
+            progress.push(counts);
+        }
+        matched.into_iter().all(|m| m).then_some(progress)
+    }
+
+    // An activation can count once per alternative. Items and triggers also have
+    // non-gizmo event sources, but every Interact count needs a matching use.
+    fn match_gizmos(&self, set: &ObjectiveSet, counts: &[u32], matched: &mut [bool]) -> bool {
+        let mut remaining = counts.to_vec();
+        let mut seen = HashSet::new();
+        for (id, used) in self.activated_gizmos.iter().zip(matched) {
+            let first = seen.insert(id);
+            if let Some((_, count)) = set
+                .objectives
+                .iter()
+                .zip(&mut remaining)
+                .filter(|(o, count)| {
+                    **count > 0 && (first || o.area.is_empty()) && o.accepts_gizmo(id)
+                })
+                .min_by_key(|(o, _)| o.kind != ObjectiveKind::Interact)
+            {
+                *count -= 1;
+                *used = true;
+            }
+        }
+        set.objectives
+            .iter()
+            .zip(remaining)
+            .all(|(o, n)| o.kind != ObjectiveKind::Interact || n == 0)
+    }
+}
+
 /// Progress through the story.
 #[derive(Clone, Debug, Default)]
 pub struct QuestLog {
     pub story: Story,
+    pub rewards: Option<crate::items::QuestRewards>,
     /// Index of the active quest (`story.quests.len()` once everything is done).
     pub quest_idx: usize,
     pub step_id: i32,
@@ -254,8 +409,8 @@ pub struct QuestLog {
     progress: Vec<Vec<u32>>,
     pub completed: Vec<String>,
     pub activated_gizmos: Vec<String>,
-    scripted_timer: f32,
-    spawned: bool,
+    current_area: String,
+    spawned: Vec<String>,
     pub lore: Vec<crate::quest::LoreEntry>,
     pub dialogue: Vec<DialogueLine>,
     pub dialogue_idx: usize,
@@ -291,8 +446,9 @@ impl QuestLog {
 
     fn enter_step(&mut self, id: i32) {
         self.step_id = id;
-        self.scripted_timer = 0.0;
-        self.spawned = false;
+        self.activated_gizmos.clear();
+        self.spawned.clear();
+        self.pending_talk_npc = None;
         self.progress = self
             .current_step()
             .map(|s| {
@@ -310,6 +466,47 @@ impl QuestLog {
         self.enter_quest(0);
     }
 
+    pub fn checkpoint(&self) -> Option<QuestCheckpoint> {
+        let quest = self.active_quest()?;
+        let step = quest.step(self.step_id)?;
+        let objectives = step
+            .sets
+            .iter()
+            .zip(&self.progress)
+            .map(|(set, counts)| {
+                set.objectives
+                    .iter()
+                    .zip(counts)
+                    .map(|(o, &done)| (o.id, done))
+                    .collect()
+            })
+            .collect();
+        Some(QuestCheckpoint {
+            quest_id: quest.id.clone(),
+            step_id: step.id,
+            objectives,
+            activated_gizmos: self.activated_gizmos.clone(),
+        })
+    }
+
+    /// Call after `restore_completed` and before `on_enter_area`. A stale checkpoint
+    /// leaves the first unfinished quest untouched and never emits a quest event.
+    pub fn restore_checkpoint(&mut self, checkpoint: &QuestCheckpoint, area_id: &str) -> bool {
+        let Some(progress) = self
+            .active_quest()
+            .and_then(|q| checkpoint.validated_progress(q))
+        else {
+            return false;
+        };
+        self.enter_step(checkpoint.step_id);
+        self.progress = progress;
+        self.activated_gizmos
+            .clone_from(&checkpoint.activated_gizmos);
+        // Restoring the saved map is not another visit. Spawn requests remain fresh.
+        self.current_area = area_id.to_owned();
+        true
+    }
+
     pub fn is_completed(&self, quest_id: &str) -> bool {
         self.completed.iter().any(|q| q == quest_id)
     }
@@ -322,24 +519,18 @@ impl QuestLog {
         self.active_quest().and_then(|q| q.step(self.step_id))
     }
 
-    /// Sets that can complete the step: those with concrete objectives when any exist,
-    /// otherwise the scripted ones.
+    /// Side sets (-2) describe related interactions, not successful exits.
+    /// Missing links stay visible and cannot complete the quest.
     fn live_sets(&self) -> Vec<usize> {
         let Some(step) = self.current_step() else {
             return Vec::new();
         };
-        let concrete: Vec<usize> = step
-            .sets
+        step.sets
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.objectives.iter().any(|o| o.kind.is_concrete()))
+            .filter(|(_, set)| set.is_live())
             .map(|(i, _)| i)
-            .collect();
-        if concrete.is_empty() {
-            (0..step.sets.len()).collect()
-        } else {
-            concrete
-        }
+            .collect()
     }
 
     /// Live objectives of the active step with their done counts.
@@ -363,6 +554,17 @@ impl QuestLog {
             return String::new();
         };
         let mut s = step.title.clone();
+        if let Some((o, _)) = self
+            .objectives()
+            .into_iter()
+            .find(|(o, d)| !o.optional && *d < o.needed.max(1))
+        {
+            if !o.kind.is_concrete() {
+                s.insert_str(0, "? ");
+            } else if !o.approximation.is_empty() {
+                s.insert_str(0, "≈ ");
+            }
+        }
         if let Some((o, done)) = self
             .objectives()
             .into_iter()
@@ -375,7 +577,11 @@ impl QuestLog {
 
     /// Sum of done counts on the active step (to tell progress from a stall).
     pub fn progress_total(&self) -> u32 {
-        self.progress.iter().flatten().sum()
+        self.progress
+            .iter()
+            .flatten()
+            .copied()
+            .fold(0, u32::saturating_add)
     }
 
     /// Position of the active step in its quest's step list.
@@ -387,13 +593,22 @@ impl QuestLog {
 
     /// Area the active step plays out in.
     pub fn step_area(&self) -> &str {
-        self.current_step().map_or("", |s| s.area.as_str())
+        self.objectives()
+            .into_iter()
+            .find(|(o, d)| !o.optional && *d < o.needed.max(1) && !o.area.is_empty())
+            .map_or_else(
+                || self.current_step().map_or("", |s| s.area.as_str()),
+                |(o, _)| o.area.as_str(),
+            )
     }
 
     fn wants(&self, kind: ObjectiveKind, target: &str) -> bool {
-        self.objectives()
-            .iter()
-            .any(|(o, done)| o.kind == kind && o.target == target && *done < o.needed.max(1))
+        self.objectives().iter().any(|(o, done)| {
+            o.kind == kind
+                && o.in_area(&self.current_area)
+                && o.target == target
+                && *done < o.needed.max(1)
+        })
     }
 
     pub fn npc_marker(&self, npc_id: &str) -> Option<char> {
@@ -401,14 +616,24 @@ impl QuestLog {
     }
 
     pub fn wants_gizmo(&self, gizmo_id: &str) -> bool {
-        self.wants(ObjectiveKind::Interact, gizmo_id)
+        self.objectives().into_iter().any(|(o, d)| {
+            o.in_area(&self.current_area)
+                && o.accepts_gizmo(gizmo_id)
+                && d < o.needed.max(1)
+                && (o.area.is_empty() || !self.activated_gizmos.iter().any(|id| id == gizmo_id))
+        })
     }
 
     /// Conversation to play when talking to `npc_id` for the active step.
     pub fn talk_conversation(&self, npc_id: &str) -> Option<i32> {
         self.objectives()
             .into_iter()
-            .find(|(o, _)| o.kind == ObjectiveKind::Talk && o.target == npc_id)
+            .find(|(o, d)| {
+                o.kind == ObjectiveKind::Talk
+                    && o.in_area(&self.current_area)
+                    && o.target == npc_id
+                    && *d < o.needed.max(1)
+            })
             .map(|(o, _)| o.conversation)
             .filter(|&c| c > 0)
     }
@@ -434,49 +659,51 @@ impl QuestLog {
     pub fn take_spawns(&mut self, area_id: &str) -> Vec<SpawnRequest> {
         let out = self.pending_spawns(area_id);
         if !out.is_empty() {
-            self.spawned = true;
+            self.spawned.push(area_id.to_owned());
         }
         out
     }
 
     /// What [`Self::take_spawns`] would hand out, without consuming it.
     pub fn pending_spawns(&self, area_id: &str) -> Vec<SpawnRequest> {
-        if self.spawned {
-            return Vec::new();
-        }
-        let Some(step) = self.current_step() else {
-            return Vec::new();
-        };
-        if !step.area.is_empty() && step.area != area_id {
+        if area_id.is_empty() || self.spawned.iter().any(|a| a == area_id) {
             return Vec::new();
         }
         let mut out = Vec::new();
         for (o, done) in self.objectives() {
-            if done >= o.needed.max(1) || o.optional {
+            if done >= o.needed.max(1) || o.optional || !o.in_area(area_id) || o.target.is_empty() {
                 continue;
             }
             match o.kind {
-                ObjectiveKind::KillActor => out.push(SpawnRequest::Actor(o.target.clone())),
-                ObjectiveKind::KillCount => out.push(SpawnRequest::Wave(o.needed - done)),
+                ObjectiveKind::KillActor if o.area == area_id || self.step_area() == area_id => {
+                    for _ in 0..o.needed.max(1).saturating_sub(done).min(256) {
+                        out.push(SpawnRequest::Actor(o.target.clone()));
+                    }
+                }
+                ObjectiveKind::KillCount if o.target == area_id => {
+                    out.push(SpawnRequest::Wave(o.needed.max(1) - done))
+                }
                 _ => {}
             }
         }
         out
     }
 
-    /// Boss id the active step wants killed in `area_id` (without consuming spawns).
     pub fn wants_boss_in_area(&self, area_id: &str) -> Option<&str> {
-        let step = self.current_step()?;
-        if !step.area.is_empty() && step.area != area_id {
-            return None;
-        }
         self.objectives()
             .into_iter()
-            .find(|(o, d)| o.kind == ObjectiveKind::KillActor && *d < o.needed.max(1))
+            .find(|(o, d)| {
+                o.kind == ObjectiveKind::KillActor
+                    && !o.optional
+                    && !o.target.is_empty()
+                    && o.in_area(area_id)
+                    && (!o.area.is_empty() || self.step_area() == area_id)
+                    && *d < o.needed.max(1)
+            })
             .map(|(o, _)| o.target.as_str())
     }
 
-    /// Conversation a scripted objective plays when it fires (none for most).
+    /// Compatibility query for legacy catalogs. Time never fires this conversation.
     pub fn scripted_conversation(&self) -> Option<i32> {
         self.objectives()
             .into_iter()
@@ -485,20 +712,29 @@ impl QuestLog {
     }
 
     fn bump<F: Fn(&Objective) -> bool>(&mut self, amount: u32, f: F) -> Option<QuestEvent> {
-        let live = self.live_sets();
+        if amount == 0 {
+            return None;
+        }
         let mut hit = false;
-        if let Some(step) = self.current_step().cloned() {
-            for si in live {
+        let live = self.live_sets();
+        let step = self.story.quests.get(self.quest_idx)?.step(self.step_id)?;
+        for si in live {
+            // An event may count towards alternative branches, but cannot pay
+            // for multiple requirements in a single branch (e.g. three waves).
+            let mut remaining = amount;
+            for optional in [false, true] {
                 for (oi, o) in step.sets[si].objectives.iter().enumerate() {
-                    if f(o) {
-                        if let Some(p) = self.progress.get_mut(si).and_then(|p| p.get_mut(oi)) {
-                            let cap = o.needed.max(1);
-                            if *p < cap {
-                                *p = (*p + amount).min(cap);
-                                hit = true;
-                            }
-                        }
+                    if remaining == 0 {
+                        break;
                     }
+                    if o.optional != optional || o.target.is_empty() || !f(o) {
+                        continue;
+                    }
+                    let p = &mut self.progress[si][oi];
+                    let delta = remaining.min(o.needed.max(1).saturating_sub(*p));
+                    *p += delta;
+                    remaining -= delta;
+                    hit |= delta != 0;
                 }
             }
         }
@@ -519,14 +755,9 @@ impl QuestLog {
                 .all(|(oi, o)| o.optional || self.progress[si][oi] >= o.needed.max(1))
         })?;
         let quest = self.active_quest()?.clone();
-        let mut next = step.sets[done_set].next_step;
-        if quest.step(next).is_none() {
-            next = step
-                .sets
-                .iter()
-                .map(|s| s.next_step)
-                .find(|&n| quest.step(n).is_some())
-                .unwrap_or(-1);
+        let next = step.sets[done_set].next_step;
+        if next != -1 && quest.step(next).is_none() {
+            return None;
         }
         if let Some(ns) = quest.step(next) {
             let title = ns.title.clone();
@@ -544,76 +775,123 @@ impl QuestLog {
                 .get(self.quest_idx + 1)
                 .is_none_or(|n| n.act != quest.act);
             self.enter_quest(self.quest_idx + 1);
+            let rewards = self
+                .rewards
+                .unwrap_or_else(|| crate::items::default_drop_policy().quest_rewards);
             Some(QuestEvent::QuestCompleted {
                 quest_id: quest.id,
                 quest_title: quest.title,
-                xp: 60 * steps,
-                gold: 40 * steps,
+                xp: rewards.xp_per_step.saturating_mul(steps),
+                gold: rewards.gold_per_step.saturating_mul(steps),
                 item_rarity: if last_of_act {
-                    ItemRarity::Legendary
+                    rewards.end_of_act
                 } else {
-                    ItemRarity::Rare
+                    rewards.quest
                 },
             })
         }
     }
 
     pub fn on_talk_npc(&mut self, npc_id: &str) -> Option<QuestEvent> {
-        self.bump(1, |o| o.kind == ObjectiveKind::Talk && o.target == npc_id)
+        let area = self.current_area.clone();
+        let conv = self.talk_conversation(npc_id);
+        self.bump(1, |o| {
+            o.kind == ObjectiveKind::Talk
+                && o.in_area(&area)
+                && o.target == npc_id
+                && (o.conversation <= 0 || Some(o.conversation) == conv)
+        })
     }
 
     pub fn on_enter_area(&mut self, area_id: &str) -> Option<QuestEvent> {
-        self.scripted_timer = 0.0;
+        if area_id.is_empty() || area_id == self.current_area {
+            return None;
+        }
+        self.current_area = area_id.to_string();
+        // A new map rebuilds the active enemies. Request only the outstanding counts.
+        self.spawned.clear();
         self.bump(1, |o| {
             o.kind == ObjectiveKind::EnterArea && o.target == area_id
         })
     }
 
     pub fn on_interact_gizmo(&mut self, gizmo_id: &str) -> Option<QuestEvent> {
-        if !self.activated_gizmos.iter().any(|g| g == gizmo_id) {
-            self.activated_gizmos.push(gizmo_id.to_string());
-        }
-        self.bump(1, |o| {
-            o.kind == ObjectiveKind::Interact && o.target == gizmo_id
-        })
-    }
-
-    /// `count` monsters died in `area_id`.
-    pub fn on_kill_monster(&mut self, area_id: &str, count: u32) -> Option<QuestEvent> {
-        if count == 0 {
+        if !self.wants_gizmo(gizmo_id) {
             return None;
         }
+        self.activated_gizmos.push(gizmo_id.to_owned());
+        let area = self.current_area.clone();
+        self.bump(1, |o| o.in_area(&area) && o.accepts_gizmo(gizmo_id))
+    }
+
+    /// Inventory pickups and interactive quest items share the same signed GBID.
+    pub fn on_quest_item(&mut self, gbid: i32, count: u32) -> Option<QuestEvent> {
+        if gbid == -1 {
+            return None;
+        }
+        let target = format!("item:{gbid}");
+        let area = self.current_area.clone();
         self.bump(count, |o| {
-            o.kind == ObjectiveKind::KillCount && (o.target.is_empty() || o.target == area_id)
+            o.kind == ObjectiveKind::CollectItem && o.in_area(&area) && o.target == target
         })
     }
 
-    /// A boss or unique monster archetype `actor_id` died.
-    pub fn on_defeat_boss(&mut self, actor_id: &str) -> Option<QuestEvent> {
+    pub fn on_trigger(&mut self, name: &str) -> Option<QuestEvent> {
+        let area = self.current_area.clone();
         self.bump(1, |o| {
-            o.kind == ObjectiveKind::KillActor && o.target == actor_id
+            o.kind == ObjectiveKind::Trigger && o.in_area(&area) && o.target == name
         })
     }
 
-    /// Advance scripted objectives while the hero stands in `area_id`.
-    pub fn tick(&mut self, area_id: &str, dt: f32) -> Option<QuestEvent> {
-        let step = self.current_step()?;
-        if !step.area.is_empty() && step.area != area_id {
+    /// Resolve all deaths against the step that was active during the combat tick.
+    /// A named death consumed by a specific objective cannot count a second time.
+    pub fn on_defeats<'a>(
+        &mut self,
+        area: &str,
+        count: u32,
+        ids: impl Iterator<Item = &'a str>,
+    ) -> Option<QuestEvent> {
+        if area != self.current_area || count == 0 {
             return None;
         }
-        let has_scripted = self
-            .objectives()
-            .iter()
-            .any(|(o, d)| o.kind == ObjectiveKind::Scripted && *d < o.needed.max(1));
-        if !has_scripted {
-            return None;
+        let mut other = count;
+        for id in ids.take(count as usize) {
+            let before = self.progress_total();
+            if let Some(ev) = self.on_defeat_boss(id) {
+                return Some(ev);
+            }
+            if self.progress_total() != before {
+                other -= 1;
+            }
         }
-        self.scripted_timer += dt;
-        if self.scripted_timer < SCRIPTED_DELAY {
-            return None;
+        if other > 0 {
+            self.on_kill_monster(area, other)
+        } else {
+            None
         }
-        self.scripted_timer = 0.0;
-        self.bump(1, |o| o.kind == ObjectiveKind::Scripted)
+    }
+
+    pub fn on_kill_monster(&mut self, area_id: &str, count: u32) -> Option<QuestEvent> {
+        let spawned = self.current_area == area_id && self.spawned.iter().any(|a| a == area_id);
+        self.bump(count, |o| {
+            o.kind == ObjectiveKind::KillCount
+                && o.target == area_id
+                && o.in_area(area_id)
+                && (o.area.is_empty() || spawned)
+        })
+    }
+
+    /// Only the named death event can satisfy a boss or unique actor objective.
+    pub fn on_defeat_boss(&mut self, actor_id: &str) -> Option<QuestEvent> {
+        let area = self.current_area.clone();
+        self.bump(1, |o| {
+            o.kind == ObjectiveKind::KillActor && o.in_area(&area) && o.target == actor_id
+        })
+    }
+
+    /// Retained for the world update loop. Elapsed time is never evidence of an event.
+    pub fn tick(&mut self, _area_id: &str, _dt: f32) -> Option<QuestEvent> {
+        None
     }
 
     pub fn start_dialogue(
@@ -656,16 +934,6 @@ impl QuestLog {
         self.dialogue_idx = 0;
     }
 
-    /// Complete the first live set of the active step (debug / headless tests).
-    pub fn force_complete_step(&mut self) -> Option<QuestEvent> {
-        let si = *self.live_sets().first()?;
-        let step = self.current_step()?.clone();
-        for (oi, o) in step.sets[si].objectives.iter().enumerate() {
-            self.progress[si][oi] = o.needed.max(1);
-        }
-        self.check_step()
-    }
-
     pub fn all_done(&self) -> bool {
         self.quest_idx >= self.story.quests.len()
     }
@@ -682,6 +950,8 @@ mod tests {
             needed,
             optional: false,
             target: target.into(),
+            area: String::new(),
+            approximation: String::new(),
             conversation: -1,
             text: String::new(),
         }
@@ -723,18 +993,18 @@ mod tests {
                             "town",
                             vec![
                                 (12, vec![obj(ObjectiveKind::Scripted, "", 1)]),
-                                (-2, vec![obj(ObjectiveKind::Talk, "npc", 1)]),
+                                (12, vec![obj(ObjectiveKind::Talk, "npc", 1)]),
                             ],
                         ),
                         step(
                             12,
                             "cave",
-                            vec![(13, vec![obj(ObjectiveKind::Scripted, "", 1)])],
+                            vec![(13, vec![obj(ObjectiveKind::Trigger, "open", 1)])],
                         ),
                         step(
                             13,
                             "cave",
-                            vec![(99, vec![obj(ObjectiveKind::KillActor, "boss", 1)])],
+                            vec![(-1, vec![obj(ObjectiveKind::KillActor, "boss", 1)])],
                         ),
                     ],
                 },
@@ -757,20 +1027,45 @@ mod tests {
     }
 
     #[test]
+    fn combat_tick_does_not_credit_future_objectives() {
+        let mut data = sample();
+        data.quests[0].steps[1] = step(
+            11,
+            "town",
+            vec![(-1, vec![obj(ObjectiveKind::KillActor, "target", 1)])],
+        );
+        let mut log = QuestLog::new(data);
+        log.on_enter_area("town");
+        log.take_spawns("town");
+        assert!(matches!(
+            log.on_defeats("town", 3, ["target"].into_iter()),
+            Some(QuestEvent::StepAdvanced { .. })
+        ));
+        assert_eq!(log.progress_total(), 0);
+        assert!(log.on_defeats("cave", 1, ["target"].into_iter()).is_none());
+        assert!(matches!(
+            log.on_defeats("town", 1, ["target"].into_iter()),
+            Some(QuestEvent::QuestCompleted { .. })
+        ));
+    }
+
+    #[test]
     fn data_quest_chain_runs() {
         let mut log = QuestLog::new(sample());
         assert_eq!(log.take_spawns("town"), vec![SpawnRequest::Wave(3)]);
         assert!(log.on_kill_monster("cave", 3).is_none());
         assert!(log.on_kill_monster("town", 2).is_none());
         assert!(log.on_kill_monster("town", 1).is_some());
-        // Concrete talk set wins over the scripted one, and the scripted next id is used.
+        // Only the concrete alternative can actually fire.
         assert_eq!(log.npc_marker("npc"), Some('!'));
         assert!(log.tick("town", 5.0).is_none());
         assert!(log.on_talk_npc("npc").is_some());
         assert_eq!(log.step_id, 12);
         assert!(log.tick("town", 5.0).is_none());
         assert!(log.tick("cave", 1.0).is_none());
-        assert!(log.tick("cave", 1.0).is_some());
+        assert!(log.tick("cave", 3600.0).is_none());
+        assert!(log.on_trigger("wrong").is_none());
+        assert!(log.on_trigger("open").is_some());
         assert_eq!(log.wants_boss_in_area("cave"), Some("boss"));
         let ev = log.on_defeat_boss("boss").unwrap();
         assert!(matches!(ev, QuestEvent::QuestCompleted { ref quest_id, .. } if quest_id == "q1"));
@@ -784,5 +1079,188 @@ mod tests {
         let mut log = QuestLog::new(sample());
         log.restore_completed(&["q1".into()]);
         assert_eq!(log.active_quest().unwrap().id, "q2");
+    }
+
+    fn one_step(os: Vec<Objective>, next: i32) -> QuestLog {
+        let mut story = sample();
+        story.quests.truncate(1);
+        story.quests[0].steps = vec![step(10, "town", vec![(next, os)])];
+        QuestLog::new(story)
+    }
+
+    #[test]
+    fn resume_rebuilds_outstanding_spawns_without_repeating_entry_or_gizmos() {
+        let mut story = sample();
+        let mut objectives = vec![
+            obj(ObjectiveKind::EnterArea, "cave", 2),
+            obj(ObjectiveKind::KillCount, "cave", 3),
+            obj(ObjectiveKind::KillActor, "giant", 2),
+            obj(ObjectiveKind::Interact, "lever", 2),
+        ];
+        for (i, o) in objectives.iter_mut().enumerate() {
+            o.id = i as i32;
+            o.area = "cave".into();
+        }
+        story.quests[0].steps[1] = step(11, "cave", vec![(12, objectives)]);
+        let mut log = QuestLog::new(story.clone());
+        log.on_enter_area("town");
+        log.on_kill_monster("town", 3);
+        log.on_enter_area("cave");
+        log.take_spawns("cave");
+        log.on_kill_monster("cave", 2);
+        log.on_defeat_boss("giant");
+        log.on_interact_gizmo("lever#2");
+        let saved = log.checkpoint().unwrap();
+        assert_eq!(saved.step_id, 11);
+
+        let mut resumed = QuestLog::new(story);
+        resumed.restore_completed(&log.completed);
+        assert!(resumed.restore_checkpoint(&saved, "cave"));
+        assert!(resumed.on_enter_area("cave").is_none());
+        assert!(!resumed.wants_gizmo("lever#2"));
+        resumed.on_interact_gizmo("lever#2");
+        resumed.on_kill_monster("cave", 1);
+        assert_eq!(resumed.checkpoint().as_ref(), Some(&saved));
+        assert_eq!(
+            resumed.take_spawns("cave"),
+            [SpawnRequest::Wave(1), SpawnRequest::Actor("giant".into())]
+        );
+        assert!(resumed.take_spawns("cave").is_empty());
+        resumed.on_kill_monster("cave", 1);
+        resumed.on_defeat_boss("giant");
+        resumed.on_interact_gizmo("lever#1");
+        assert_eq!(resumed.step_id, 11);
+        resumed.on_enter_area("town");
+        assert!(matches!(
+            resumed.on_enter_area("cave"),
+            Some(QuestEvent::StepAdvanced { .. })
+        ));
+        assert_eq!(resumed.step_id, 12);
+    }
+
+    #[test]
+    fn stale_or_impossible_checkpoint_is_rejected_atomically() {
+        let mut lever = obj(ObjectiveKind::Interact, "lever", 3);
+        lever.area = "town".into();
+        let mut log = one_step(vec![lever, obj(ObjectiveKind::Scripted, "wait", 1)], -1);
+        log.on_enter_area("town");
+        log.on_interact_gizmo("lever#1");
+        let saved = log.checkpoint().unwrap();
+        let mut reject = |change: fn(&mut QuestCheckpoint)| {
+            let mut bad = saved.clone();
+            change(&mut bad);
+            assert!(!log.restore_checkpoint(&bad, "elsewhere"));
+            assert_eq!(log.checkpoint().as_ref(), Some(&saved));
+            assert!(log.wants_gizmo("lever#2"));
+        };
+        reject(|c| c.quest_id = "q2".into());
+        reject(|c| c.step_id = 99);
+        reject(|c| c.objectives.clear());
+        reject(|c| c.objectives[0].push((0, 0)));
+        reject(|c| c.objectives[0][0].0 = 42);
+        reject(|c| c.objectives[0][0].1 = 4);
+        reject(|c| c.objectives[0][1].1 = 1);
+        reject(|c| c.activated_gizmos.clear());
+        reject(|c| c.activated_gizmos[0] = "lever#4".into());
+        reject(|c| {
+            c.objectives[0][0].1 = 2;
+            c.activated_gizmos.push("lever#1".into());
+        });
+    }
+
+    #[test]
+    fn checkpoint_needs_a_playable_path_even_when_step_ids_still_match() {
+        let mut log = QuestLog::new(sample());
+        log.on_kill_monster("town", 3);
+        log.on_talk_npc("npc");
+        let saved = log.checkpoint().unwrap();
+        assert_eq!(saved.step_id, 12);
+        assert!(QuestLog::new(sample()).restore_checkpoint(&saved, "town"));
+        let mut changed = sample();
+        // The talk branch now loops. Only an unresolved script points at 12.
+        changed.quests[0].steps[1].sets[1].next_step = 10;
+        assert!(!QuestLog::new(changed).restore_checkpoint(&saved, "town"));
+    }
+
+    #[test]
+    fn checkpoint_cannot_reopen_completed_quests_or_supply_a_finished_set() {
+        let mut log = QuestLog::new(sample());
+        let old = log.checkpoint().unwrap();
+        log.restore_completed(&["q1".into()]);
+        assert!(!log.restore_checkpoint(&old, "town"));
+        let mut current = log.checkpoint().unwrap();
+        assert!(log.restore_checkpoint(&current, "town"));
+        current.objectives[0][0].1 = 1;
+        assert!(!log.restore_checkpoint(&current, "town"));
+        assert_eq!(log.completed, ["q1"]);
+        assert!(matches!(
+            log.on_enter_area("x"),
+            Some(QuestEvent::QuestCompleted { .. })
+        ));
+        assert!(log.checkpoint().is_none());
+        assert!(!log.restore_checkpoint(&old, "town"));
+    }
+
+    #[test]
+    fn unresolved_and_dangling_links_cannot_grant_rewards() {
+        let mut log = one_step(vec![obj(ObjectiveKind::Scripted, "town", 1)], -1);
+        log.on_enter_area("town");
+        assert!(log.tick("town", f32::MAX).is_none());
+        assert!(log.on_trigger("town").is_none());
+        assert!(log.on_interact_gizmo("town").is_none());
+        assert!(log.check_step().is_none());
+        assert_eq!(log.progress_total(), 0);
+        for next in [-2, 100] {
+            let mut log = one_step(vec![obj(ObjectiveKind::Talk, "npc", 1)], next);
+            assert!(log.on_talk_npc("npc").is_none());
+            assert!(log.completed.is_empty());
+        }
+    }
+
+    #[test]
+    fn signed_pickup_and_distinct_switches_are_scoped_to_their_area() {
+        let mut items = vec![
+            obj(ObjectiveKind::CollectItem, "item:-17", 1),
+            obj(ObjectiveKind::Interact, "lever", 2),
+        ];
+        for o in &mut items {
+            o.area = "town".into();
+        }
+        let mut log = one_step(items, -1);
+        log.on_enter_area("wrong");
+        log.on_quest_item(-17, 1);
+        log.on_interact_gizmo("lever#1");
+        log.on_enter_area("town");
+        log.on_quest_item(17, 1);
+        assert_eq!(log.progress_total(), 0);
+        log.on_quest_item(-17, 1);
+        log.on_interact_gizmo("lever#2");
+        log.on_interact_gizmo("lever#2");
+        log.on_interact_gizmo("lever#3");
+        assert_eq!(log.progress_total(), 2);
+        assert!(log.on_interact_gizmo("lever#1").is_some());
+        assert!(log.all_done());
+    }
+
+    #[test]
+    fn waves_and_boss_require_separate_evidence() {
+        let mut mobs = vec![obj(ObjectiveKind::KillCount, "town", 2); 2];
+        mobs.push(obj(ObjectiveKind::KillActor, "giant", 1));
+        for o in &mut mobs {
+            o.area = "town".into();
+        }
+        let mut log = one_step(mobs, -1);
+        log.on_enter_area("elsewhere");
+        log.on_defeat_boss("giant");
+        log.on_enter_area("town");
+        log.on_kill_monster("town", 99);
+        assert_eq!(log.progress_total(), 0);
+        assert_eq!(log.take_spawns("town").len(), 3);
+        log.on_kill_monster("town", 2);
+        assert_eq!(log.progress_total(), 2);
+        log.on_kill_monster("town", u32::MAX);
+        log.on_defeat_boss("minor");
+        assert_eq!(log.progress_total(), 4);
+        assert!(log.on_defeat_boss("giant").is_some());
     }
 }

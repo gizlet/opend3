@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use opend3_formats::casc::CascArchive;
 use opend3_formats::scene::Scene;
+use opend3_sim::drlg::{generate_connected_dungeon, ConnectedDungeon, DrlgTileDef};
 
 use crate::archive::{PackedArea, PackedProp, PackedTile};
 use crate::catalog::{portal_kind, PackedDrlgPoolTile, PackedPortal, PackedWorldNode};
@@ -29,6 +30,29 @@ const DEFAULT_CLEAR: [f32; 4] = [0.04, 0.05, 0.07, 1.0];
 
 fn pool_id_of(family: &str) -> String {
     format!("pool_{family}")
+}
+
+/// Use the same measured borders and walkable room centers for play and verification.
+/// Read one pool member at a time so the entire set of scenes need not stay resident.
+pub fn generate_packed_dungeon(
+    world: &crate::WorldPack,
+    pool: &[DrlgTileDef],
+    seed: u64,
+    rooms: usize,
+) -> Result<ConnectedDungeon, String> {
+    generate_connected_dungeon(pool, seed, rooms, |def| {
+        let area = world.read_area(&def.area_key).map_err(|e| e.to_string())?;
+        let tile = area
+            .tiles
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("missing tile {}", def.area_key))?;
+        Ok((
+            tile.squares_x as usize,
+            tile.squares_y as usize,
+            tile.squares,
+        ))
+    })
 }
 
 /// Build every area of `acts`. `needed_apps` / `needed_clips` collect the appearances and
@@ -225,15 +249,18 @@ fn pack_fixed_area(
             v
         })
         .unwrap_or_default();
-    let mut wanted: Vec<i32> = Vec::new();
-    for s in model.scenes.scenes.iter() {
-        for p in &s.portals {
-            if p.dest_level_area == plan.level_area_sno || node.aliases.contains(&p.dest_level_area)
-            {
-                wanted.push(p.dest_start_id);
-            }
-        }
-    }
+    let wanted: BTreeSet<i32> = model
+        .scenes
+        .portals()
+        .filter(|p| {
+            p.dest_world == plan.world_sno
+                && (p.dest_level_area <= 0
+                    || p.dest_level_area == plan.level_area_sno
+                    || node.aliases.contains(&p.dest_level_area))
+        })
+        .map(|p| p.dest_start_id)
+        .filter(|&id| id >= 0)
+        .collect();
     let mut spawn: Option<(bool, [f32; 2])> = None;
     let mut portals = Vec::new();
     for t in &plan.tiles {
@@ -286,7 +313,7 @@ fn pack_fixed_area(
 }
 
 /// World-map nodes laid out by depth (x) and order within a depth (y).
-fn world_nodes(graph: &AreaGraph) -> Vec<PackedWorldNode> {
+pub(crate) fn world_nodes(graph: &AreaGraph) -> Vec<PackedWorldNode> {
     let max_depth = graph
         .nodes
         .iter()

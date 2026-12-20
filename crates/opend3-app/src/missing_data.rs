@@ -146,7 +146,7 @@ fn draw_missing_data_hud(renderer: &mut Renderer, checked_path: &str, sw: u32, s
         y + 5.0 * scale,
         content_w - 16.0 * scale,
         sc * 0.74,
-        "opend3 pack --data <游戏目录> --out <输出目录> --profile rk3326 --with-videos",
+        "opend3 pack --data <游戏目录> --out <输出目录> --split-acts",
         [142, 218, 252, 255],
     );
     y += cmd_box_h + 14.0 * scale;
@@ -155,14 +155,14 @@ fn draw_missing_data_hud(renderer: &mut Renderer, checked_path: &str, sw: u32, s
         x,
         y,
         sc * 0.92,
-        "2. 将生成的 .opend3/ 目录复制到掌机以下任意路径后重启：",
+        "2. 将所需的 act1 至 act5 目录连同隐藏文件复制到以下任一位置",
         [236, 228, 210, 255],
     );
     y += 22.0 * scale;
     for path_hint in [
-        "•  /data/opend3-data/.opend3/",
-        "•  /media/tf1/opend3-data/.opend3/",
-        "•  当前应用目录下的 Data/.opend3/",
+        "•  /data/opend3-data/",
+        "•  /media/tf1/opend3-data/",
+        "•  当前应用目录下的 Data/",
     ] {
         hud.text(
             x + 8.0 * scale,

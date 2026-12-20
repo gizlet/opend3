@@ -1,11 +1,7 @@
-//! Items and economy from `GameBalance` data: every equippable item, every affix (value
-//! ranges from its compiled formula, item levels, item types, exclusivity group) and every
-//! artisan recipe (ingredients, gold, result item, fixed affixes).
-//!
-//! Affixes name an engine attribute id; [`attribute_kind`] maps those ids onto the stat
-//! effects the simulation applies, the same way a power's tags map onto its archetype.
+//! Build the supported subset of the client economy. Coverage records missing
+//! references, unrepresentable effects and campaign exclusions separately.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use opend3_formats::casc::CascArchive;
 use opend3_formats::gamebalance::{
@@ -14,7 +10,7 @@ use opend3_formats::gamebalance::{
 };
 use opend3_formats::stringlist::StringList;
 use opend3_formats::SnoGroup;
-use opend3_sim::items::AffixKind;
+use opend3_sim::items::{AffixKind, AffixModifier, EquipSlot, ItemRarity};
 
 use super::coverage::Category;
 use super::graph::AreaGraph;
@@ -32,55 +28,13 @@ pub mod artisan {
     pub const MYSTIC: u8 = 2;
 }
 
-/// Engine attribute id → stat effect.
+/// Compatibility lookup for scalar and physical effects. Use `kind_for`
+/// with the actual parameter when decoding a record.
 pub fn attribute_kind(attr: i32) -> Option<AffixKind> {
-    use AffixKind as K;
-    Some(match attr {
-        34 | 1128 | 1129 | 1131 | 1132 => K::DamageReductionPct,
-        35 => K::BonusArmor,
-        50 | 197 => K::GoldFindPct,
-        60 => K::MagicFindPct,
-        71 | 73 | 347 | 350 | 351 => K::ResourceOnHit,
-        77 => K::ExperiencePct,
-        82 | 86 => K::HealthGlobeBonus,
-        93 => K::SingleResist,
-        96 => K::AllResist,
-        126 => K::LifeRegen,
-        135 => K::MaxLifePct,
-        152 => K::ResourceMax,
-        158 => K::ResourceRegen,
-        171 => K::MoveSpeedPct,
-        195 | 203 => K::AttackSpeedPct,
-        210 => K::CooldownReductionPct,
-        212 | 229 | 230 => K::MaxDamage,
-        214 | 215 | 237 | 238 => K::MinDamage,
-        222 | 231 => K::ElementalDamage,
-        240 | 241 | 1133 | 1134 | 1356 => K::DamagePct,
-        243 | 244 => K::ElementalDamagePct,
-        253 => K::CritChancePct,
-        258 => K::CritDamagePct,
-        268 => K::BlockChancePct,
-        339 => K::Thorns,
-        345 | 1130 => K::LifeStealPct,
-        352 => K::LifeOnHit,
-        353 => K::LifeOnKill,
-        391 => K::Sockets,
-        700..=707 => K::CcReductionPct,
-        78 | 239 => K::DamagePct,
-        1293 => K::ProcPower,
-        740 => K::ResourceCostReductionPct,
-        1076 => K::PickupRadius,
-        1117..=1124 | 1140..=1153 => K::HitEffectPct,
-        1196..=1207 => K::SkillDamagePct,
-        1208 => K::Strength,
-        1209 => K::Dexterity,
-        1210 => K::Intelligence,
-        1211 => K::Vitality,
-        1212 => K::LevelReqReduce,
-        1215 | 1321 => K::Indestructible,
-        1355 => K::AreaDamagePct,
-        _ => return None,
-    })
+    match attr {
+        212 | 214 | 215 | 229 | 230 | 237..=240 | 339 => AffixModifier::kind_for(attr, 0),
+        _ => AffixModifier::kind_for(attr, -1),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -99,24 +53,16 @@ pub struct ItemData {
     pub dmg_max: f32,
     pub aps: f32,
     pub armor: f32,
+    pub armor_delta: f32,
     /// Item type GBID and its ancestors.
     pub type_hashes: Vec<i32>,
-    /// One-handed melee weapon (the hero rigs' stance) or any non-weapon.
+    /// Whether the current hero stance supports this weapon appearance.
+    pub weapon_visual: bool,
+    /// Equipment stats can be used independently of the appearance.
     pub usable: bool,
 }
 
-#[derive(Clone, Debug)]
-pub struct AffixData {
-    pub id: String,
-    pub kind: AffixKind,
-    pub min: f32,
-    pub max: f32,
-    pub ilvl_min: u16,
-    pub ilvl_max: u16,
-    pub group: i32,
-    pub item_types: Vec<i32>,
-    pub legendary_only: bool,
-}
+pub type AffixData = opend3_sim::items::AffixDef;
 
 #[derive(Clone, Debug)]
 pub struct RecipeData {
@@ -131,8 +77,11 @@ pub struct RecipeData {
     pub materials: [u32; 5],
     /// Gems consumed: `(gem id, count)`.
     pub gems: Vec<(String, u32)>,
+    /// Equipment consumed by exact template ID and count.
+    pub equipment: Vec<(String, u32)>,
     pub result: String,
     pub fixed_affixes: Vec<String>,
+    pub random_affixes: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -146,6 +95,7 @@ pub struct GemData {
 
 #[derive(Clone, Debug)]
 pub struct GemRecipeData {
+    pub level: u16,
     pub id: String,
     pub from: String,
     pub count: u32,
@@ -186,114 +136,125 @@ fn is_junk(name: &str) -> bool {
     .any(|w| low.contains(w))
 }
 
-/// Equip slot of an item type, walking up its parents.
-fn equip_slot(types: &HashMap<i32, ItemTypeRow>, mut hash: i32) -> Option<u8> {
-    for _ in 0..8 {
+// Some numbered equipment rows have a localized test label and a test actor.
+// An actor can be shared, so its name alone cannot invalidate the item.
+fn test_equipment_label(actor: Option<&str>, label: &str) -> bool {
+    actor.is_some_and(|name| name.split('_').any(|s| s.eq_ignore_ascii_case("test")))
+        && (label.contains("测试") || label.to_ascii_lowercase().contains("test"))
+}
+
+/// The client slot codes differ from the simulation's stable save codes.
+/// Both one- and two-handed weapons list main hand (4), often after offhand (3).
+fn equip_slot(types: &HashMap<i32, ItemTypeRow>, hash: i32) -> Option<u8> {
+    use EquipSlot as S;
+    for hash in type_chain(types, hash) {
         let row = types.get(&hash)?;
-        let slot = match row.name.as_str() {
-            "Weapon" => Some(0),
-            "Shield" | "CrusaderShield" | "Offhand" | "OffHand" => Some(1),
-            "Helm" | "SpiritStone" | "VoodooMask" | "WizardHat" => Some(2),
-            "ChestArmor" | "Cloak" => Some(3),
-            "Shoulders" => Some(4),
-            "Gloves" => Some(5),
-            "Bracers" => Some(6),
-            "Belt" | "MightyBelt" => Some(7),
-            "Boots" => Some(8),
-            "Legs" => Some(12),
-            "Ring" => Some(9),
-            "Amulet" => Some(11),
-            _ => None,
-        };
-        if slot.is_some() {
-            return slot;
+        if row.equip_slots.contains(&4) {
+            return Some(S::Weapon as u8);
         }
-        if row.parent_hash == -1 || row.parent_hash == hash {
-            break;
+        for code in row.equip_slots {
+            let slot = match code {
+                1 => S::Helm,
+                2 => S::Chest,
+                3 => S::Offhand,
+                5 => S::Gloves,
+                6 => S::Belt,
+                7 => S::Boots,
+                8 => S::Shoulders,
+                9 => S::Legs,
+                10 => S::Bracers,
+                11 | 12 => S::Ring1,
+                13 => S::Amulet,
+                _ => continue,
+            };
+            return Some(slot as u8);
         }
-        hash = row.parent_hash;
     }
     None
 }
 
 fn type_chain(types: &HashMap<i32, ItemTypeRow>, mut hash: i32) -> Vec<i32> {
     let mut out = Vec::new();
-    for _ in 0..8 {
+    while hash != -1 && !out.contains(&hash) {
         out.push(hash);
         let Some(row) = types.get(&hash) else { break };
-        if row.parent_hash == -1 || row.parent_hash == hash {
-            break;
-        }
         hash = row.parent_hash;
     }
     out
 }
 
 fn one_hand_melee(types: &HashMap<i32, ItemTypeRow>, hash: i32) -> bool {
-    types.get(&hash).is_some_and(|r| {
-        matches!(
-            r.name.as_str(),
-            "Axe" | "Sword" | "Mace" | "Dagger" | "MightyWeapon1H" | "Flail1H" | "Spear"
-        )
-    })
+    type_chain(types, hash)
+        .into_iter()
+        .filter_map(|h| types.get(&h))
+        .any(|r| {
+            matches!(
+                r.name.as_str(),
+                "Axe"
+                    | "Sword"
+                    | "Mace"
+                    | "Dagger"
+                    | "MightyWeapon1H"
+                    | "Flail1H"
+                    | "Spear"
+                    | "CeremonialDagger"
+                    | "FistWeapon"
+                    | "Scythe1H"
+            )
+        })
 }
 
-/// Material slot (`0..4`) an ingredient item fills, from its name.
+/// Exact inventory currency IDs. Other reagents must never be silently substituted.
 fn material_slot(name: &str) -> Option<usize> {
-    let low = name.to_ascii_lowercase();
-    if !low.starts_with("crafting_") {
-        return None;
-    }
-    if low.contains("looted_reagent") {
-        Some(4)
-    } else if low.contains("assortedparts") {
-        Some(0)
-    } else if low.contains("magic") {
-        Some(1)
-    } else if low.contains("rare") {
-        Some(2)
-    } else if low.contains("legendary") {
-        Some(3)
-    } else {
-        None
-    }
+    [
+        "Crafting_AssortedParts_01",
+        "Crafting_Magic_01",
+        "Crafting_Rare_01",
+        "Crafting_Legendary_01",
+        "Crafting_Looted_Reagent_01",
+    ]
+    .iter()
+    .position(|id| name.eq_ignore_ascii_case(id))
+}
+
+fn outside_campaign(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("p2_actbountyreagent_")
+        || name.starts_with("demonorgan_")
+        || name.starts_with("cow_")
+        || matches!(name.as_str(), "cowbell" | "a1_blackmushroom")
+}
+
+fn effect(spec: &opend3_formats::gamebalance::AffixSpec) -> Option<AffixModifier> {
+    let kind = AffixModifier::kind_for(spec.attribute, spec.param)?;
+    let (min, max) = spec.range?;
+    let scale = if kind.is_percent() { 100.0 } else { 1.0 };
+    let m = AffixModifier {
+        attribute: spec.attribute,
+        param: spec.param,
+        kind,
+        min: min * scale,
+        max: max * scale,
+    };
+    m.is_valid().then_some(m)
 }
 
 fn affix_data(row: &AffixRow, legendary_hash: i32) -> Option<AffixData> {
-    let mut kinds: Vec<(AffixKind, (f32, f32))> = Vec::new();
-    for s in &row.specs {
-        if let (Some(k), Some(r)) = (attribute_kind(s.attribute), s.range) {
-            kinds.push((k, r));
-        }
-    }
-    let primaries = kinds
-        .iter()
-        .filter(|(k, _)| {
-            matches!(
-                k,
-                AffixKind::Strength
-                    | AffixKind::Dexterity
-                    | AffixKind::Intelligence
-                    | AffixKind::Vitality
-            )
-        })
-        .count();
-    let (mut kind, (mut min, mut max)) = *kinds.first()?;
-    if primaries >= 3 {
-        kind = AffixKind::AllStats;
-    }
-    // Percent attributes are stored as fractions.
-    if kind.is_percent() && max <= 1.0 {
-        min *= 100.0;
-        max *= 100.0;
+    let modifiers = row.specs.iter().map(effect).collect::<Option<Vec<_>>>()?;
+    let AffixModifier { kind, min, max, .. } = *modifiers.first()?;
+    let ilvl_min = u16::try_from(row.ilvl_min.max(0)).ok()?;
+    let ilvl_max = u16::try_from(row.ilvl_max).ok()?;
+    if ilvl_min > ilvl_max {
+        return None;
     }
     Some(AffixData {
         id: row.name.clone(),
+        modifiers,
         kind,
         min,
         max,
-        ilvl_min: row.ilvl_min.clamp(0, 999) as u16,
-        ilvl_max: row.ilvl_max.clamp(0, 999) as u16,
+        ilvl_min,
+        ilvl_max,
         group: row.group,
         item_types: row
             .item_types
@@ -305,8 +266,53 @@ fn affix_data(row: &AffixRow, legendary_hash: i32) -> Option<AffixData> {
     })
 }
 
+#[derive(Default, Debug, PartialEq)]
+struct Costs {
+    materials: [u32; 5],
+    gems: BTreeMap<String, u32>,
+    equipment: BTreeMap<String, u32>,
+}
+
+fn recipe_costs<'a>(
+    ingredients: &[(i32, u32)],
+    names: &HashMap<i32, String>,
+    gems: &HashMap<i32, String>,
+    equipment_id: impl Fn(i32) -> Option<&'a str>,
+) -> Option<Costs> {
+    let mut costs = Costs::default();
+    for &(hash, n) in ingredients {
+        if n == 0 {
+            return None;
+        }
+        let total = if let Some(id) = gems.get(&hash) {
+            costs.gems.entry(id.clone()).or_default()
+        } else if let Some(slot) = material_slot(names.get(&hash)?) {
+            &mut costs.materials[slot]
+        } else {
+            let id = equipment_id(hash).filter(|id| !id.is_empty())?;
+            costs.equipment.entry(id.to_owned()).or_default()
+        };
+        *total = total.checked_add(n)?;
+    }
+    Some(costs)
+}
+
+fn duplicate_ids(ids: impl Iterator<Item = i32>) -> HashSet<i32> {
+    let mut seen = HashSet::new();
+    ids.filter(|&id| !seen.insert(id)).collect()
+}
+
 /// Read the whole economy from data.
 pub fn build_economy(arc: &CascArchive) -> Economy {
+    build_economy_with_recipe_rules(arc, |_, _, _| {})
+}
+
+/// Optional observer of the exact rules emitted for each supported recipe.
+/// The callback receives the exact recipe ID, level and additional random affix count.
+pub fn build_economy_with_recipe_rules(
+    arc: &CascArchive,
+    mut record: impl FnMut(&str, u16, u32),
+) -> Economy {
     let names = arc
         .read_sno(ITEMS_STRINGLIST_SNO)
         .ok()
@@ -318,14 +324,20 @@ pub fn build_economy(arc: &CascArchive) -> Economy {
     let mut affix_rows: Vec<AffixRow> = Vec::new();
     let mut recipe_rows: Vec<(RecipeRow, u8)> = Vec::new();
     let mut socket_rows: Vec<SocketedEffectRow> = Vec::new();
+    let mut excluded = Category::new("excluded_recipes");
+    let mut excluded_items = Category::new("excluded_items");
+    let mut excluded_affixes = Category::new("excluded_affixes");
+    let mut tables = Category::new("balance_table_reads");
     let mut entries = arc.all_in_group(SnoGroup::GameBalance as i32);
     entries.sort_by_key(|e| e.sno_id);
     for e in entries {
         let lower = e.name.to_ascii_lowercase();
-        let Ok(buf) = arc.read_sno_base(e.sno_id) else {
-            continue;
-        };
-        let Ok(gb) = GameBalance::parse(&buf) else {
+        let gb = arc
+            .read_sno_base(e.sno_id)
+            .ok()
+            .and_then(|buf| GameBalance::parse(&buf).ok());
+        tables.add(gb.is_some(), || e.name.clone());
+        let Some(gb) = gb else {
             continue;
         };
         match gb.table {
@@ -334,7 +346,12 @@ pub fn build_economy(arc: &CascArchive) -> Economy {
                     types.insert(r.hash, r);
                 }
             }
-            GameBalanceTable::Items(rows) if !is_junk(&lower) => {
+            GameBalanceTable::Items(rows) if is_junk(&lower) => {
+                for row in rows {
+                    excluded_items.add(false, || format!("{} (test table)", row.name));
+                }
+            }
+            GameBalanceTable::Items(rows) => {
                 let hint = if lower.contains("legendary") { 4 } else { 0 };
                 item_rows.extend(rows.into_iter().map(|r| (r, hint)));
             }
@@ -348,6 +365,9 @@ pub fn build_economy(arc: &CascArchive) -> Economy {
                 } else if lower.contains("blacksmith") {
                     artisan::BLACKSMITH
                 } else {
+                    for row in rows {
+                        excluded.add(false, || format!("{} (other artisan)", row.name));
+                    }
                     continue;
                 };
                 recipe_rows.extend(rows.into_iter().map(|r| (r, a)));
@@ -361,9 +381,13 @@ pub fn build_economy(arc: &CascArchive) -> Economy {
     let mut items: Vec<ItemData> = Vec::new();
     let mut by_hash: HashMap<i32, usize> = HashMap::new();
     let mut item_names: HashMap<i32, String> = HashMap::new();
-    let mut seen_names: BTreeMap<String, usize> = BTreeMap::new();
-    let base_rows: HashMap<i32, ItemRow> =
-        item_rows.iter().map(|(r, _)| (r.hash, r.clone())).collect();
+    // Localization is display-only. Distinct GBIDs may share the same label.
+    let ambiguous_items = duplicate_ids(item_rows.iter().map(|(r, _)| r.hash));
+    let base_rows: HashMap<i32, &ItemRow> = item_rows
+        .iter()
+        .filter(|(r, _)| !ambiguous_items.contains(&r.hash))
+        .map(|(r, _)| (r.hash, r))
+        .collect();
     let type_named = |hash: i32, word: &str| {
         type_chain(&types, hash)
             .iter()
@@ -374,37 +398,75 @@ pub fn build_economy(arc: &CascArchive) -> Economy {
     let mut gems: Vec<GemData> = Vec::new();
     let mut gem_by_hash: HashMap<i32, String> = HashMap::new();
     let mut gem_cov = Category::new("gems");
+    let mut socket_cov = Category::new("socket_effects");
+    let all = gbid_hash("All");
     for (row, _) in &item_rows {
         if is_junk(&row.name) || !type_named(row.item_type_hash, "Gem") {
             continue;
         }
-        let Some(loc) = names.get(&row.name.to_ascii_lowercase()) else {
+        let loc = names
+            .get(&row.name.to_ascii_lowercase())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.contains('{'));
+        let Some(loc) = loc.filter(|_| !ambiguous_items.contains(&row.hash)) else {
+            gem_cov.add(false, || format!("{} (identity or localization)", row.name));
             continue;
         };
         let mut effects = Vec::new();
-        for e in socket_rows.iter().filter(|e| e.gem == row.hash) {
-            if let (Some(k), Some((_, mut v))) = (attribute_kind(e.spec.attribute), e.spec.range) {
-                if k.is_percent() && v <= 1.0 {
-                    v *= 100.0;
-                }
-                effects.push((e.item_type, k, v));
+        let mut complete = true;
+        let mut seen = HashSet::new();
+        for e in socket_rows
+            .iter()
+            .filter(|e| e.gem == row.hash && e.spec.attribute >= 0)
+        {
+            let parsed = effect(&e.spec).filter(|m| {
+                m.min == m.max
+                    && (e.item_type == all || types.contains_key(&e.item_type))
+                    && seen.insert((e.item_type, m.kind))
+            });
+            socket_cov.add(parsed.is_some(), || {
+                format!("{} (attr {})", row.name, e.spec.attribute)
+            });
+            if let Some(m) = parsed {
+                effects.push((e.item_type, m.kind, m.min));
+            } else {
+                complete = false;
             }
         }
-        gem_cov.add(!effects.is_empty(), || row.name.clone());
-        if effects.is_empty() {
+        gem_cov.add(complete && !effects.is_empty(), || row.name.clone());
+        if !complete || effects.is_empty() {
             continue;
         }
         gem_by_hash.insert(row.hash, row.name.clone());
         gems.push(GemData {
             id: row.name.clone(),
-            name: loc.trim().to_string(),
-            item_level: row.item_level.clamp(1, 70) as u16,
+            name: loc.to_string(),
+            item_level: row.item_level.clamp(1, u16::MAX as i32) as u16,
             effects,
         });
     }
     for (row, hint) in &item_rows {
+        if is_junk(&row.name) {
+            excluded_items.add(false, || format!("{} (non-production)", row.name));
+            continue;
+        }
+        if ambiguous_items.contains(&row.hash) {
+            items_cov.add(false, || format!("{} (ambiguous GBID)", row.name));
+            continue;
+        }
         item_names.insert(row.hash, row.name.clone());
         item_types.insert(row.hash, row.item_type_hash);
+        let Some(slot) = equip_slot(&types, row.item_type_hash) else {
+            if !types.contains_key(&row.item_type_hash)
+                || type_named(row.item_type_hash, "Weapon")
+                || type_named(row.item_type_hash, "Armor")
+            {
+                items_cov.add(false, || format!("{} (unresolved slot)", row.name));
+            } else if !type_named(row.item_type_hash, "Gem") {
+                excluded_items.add(false, || format!("{} (non-equipment)", row.name));
+            }
+            continue;
+        };
         // Legendary and set rows inherit base stats from their base item.
         let mut row = row.clone();
         if let Some(b) = base_rows
@@ -423,31 +485,32 @@ pub fn build_economy(arc: &CascArchive) -> Economy {
                 row.armor_delta = b.armor_delta;
             }
         }
-        let row = &row;
-        if is_junk(&row.name) {
-            continue;
-        }
-        let Some(slot) = equip_slot(&types, row.item_type_hash) else {
+        let Some(loc) = names
+            .get(&row.name.to_ascii_lowercase())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.contains('{'))
+        else {
+            items_cov.add(false, || {
+                let ty = &types[&row.item_type_hash].name;
+                format!(
+                    "{} (localization, {ty}, level {}/{}, actor {})",
+                    row.name, row.item_level, row.required_level, row.actor_sno
+                )
+            });
             continue;
         };
-        let lower = row.name.to_ascii_lowercase();
-        let Some(loc) = names.get(&lower).map(|s| s.trim().to_string()) else {
-            continue;
-        };
-        if loc.is_empty() || loc.contains('{') {
-            continue;
-        }
-        if let Some(&i) = seen_names.get(&loc) {
-            // Same item under another id (difficulty / season copies).
-            by_hash.insert(row.hash, i);
+        if test_equipment_label(arc.sno_name(row.actor_sno), loc) {
+            items_cov.add(false, || {
+                format!("{} (test label and actor {})", row.name, row.actor_sno)
+            });
             continue;
         }
         let stats_ok = match slot {
-            0 => row.weapon_dmg_min > 0.0,
-            1..=8 => row.armor_min > 0.0 || slot == 1,
+            0 => row.weapon_dmg_min > 0.0 && row.attacks_per_sec > 0.0,
+            2..=8 | 12 => row.armor_min > 0.0,
             _ => true,
         };
-        items_cov.add(stats_ok, || row.name.clone());
+        items_cov.add(stats_ok, || format!("{} (missing stats)", row.name));
         if !stats_ok {
             continue;
         }
@@ -457,27 +520,25 @@ pub fn build_economy(arc: &CascArchive) -> Economy {
             *hint
         };
         let idx = items.len();
-        seen_names.insert(loc.clone(), idx);
         by_hash.insert(row.hash, idx);
         items.push(ItemData {
             id: row.name.clone(),
-            name: loc,
+            name: loc.to_owned(),
             actor_sno: row.actor_sno,
             slot,
             rarity_hint,
-            item_level: row.item_level.clamp(1, 70) as u16,
-            req_level: row.required_level.clamp(1, 70) as u16,
-            base_gold: row.base_gold.max(25),
+            item_level: row.item_level.clamp(1, u16::MAX as i32) as u16,
+            req_level: row.required_level.clamp(1, u16::MAX as i32) as u16,
+            base_gold: row.base_gold,
             dmg_min: row.weapon_dmg_min,
             dmg_max: row.weapon_dmg_min + row.weapon_dmg_delta,
-            aps: if row.attacks_per_sec > 0.0 {
-                row.attacks_per_sec
-            } else {
-                1.3
-            },
-            armor: row.armor_min + row.armor_delta * 0.5,
+            aps: row.attacks_per_sec,
+            armor: row.armor_min,
+            armor_delta: row.armor_delta,
+            weapon_visual: slot == EquipSlot::Weapon as u8
+                && one_hand_melee(&types, row.item_type_hash),
             type_hashes: type_chain(&types, row.item_type_hash),
-            usable: slot != 0 || one_hand_melee(&types, row.item_type_hash),
+            usable: true,
         });
     }
 
@@ -485,21 +546,27 @@ pub fn build_economy(arc: &CascArchive) -> Economy {
     let legendary_hash = gbid_hash("LegendaryOnly");
     let mut affix_cov = Category::new("affixes");
     let mut affixes = Vec::new();
-    let mut affix_by_hash: HashMap<i32, String> = HashMap::new();
+    let mut affix_by_hash: HashMap<i32, usize> = HashMap::new();
+    let ambiguous_affixes = duplicate_ids(affix_rows.iter().map(|r| r.hash));
     for row in &affix_rows {
-        if row.specs.is_empty() || is_junk(&row.name) {
+        if is_junk(&row.name) {
+            excluded_affixes.add(false, || row.name.clone());
             continue;
         }
-        let a = affix_data(row, legendary_hash);
+        let a = affix_data(row, legendary_hash).filter(|_| !ambiguous_affixes.contains(&row.hash));
         affix_cov.add(a.is_some(), || {
             format!(
                 "{} (attr {})",
                 row.name,
-                row.specs.first().map_or(-1, |s| s.attribute)
+                row.specs
+                    .iter()
+                    .find(|s| effect(s).is_none())
+                    .or_else(|| row.specs.first())
+                    .map_or(-1, |s| s.attribute)
             )
         });
         if let Some(a) = a {
-            affix_by_hash.insert(row.hash, a.id.clone());
+            affix_by_hash.insert(row.hash, affixes.len());
             affixes.push(a);
         }
     }
@@ -508,63 +575,79 @@ pub fn build_economy(arc: &CascArchive) -> Economy {
     let mut smith_cov = Category::new("recipes_blacksmith");
     let mut jeweler_cov = Category::new("recipes_jeweler");
     let mut mystic_cov = Category::new("recipes_mystic");
-    let mut excluded = Category::new("excluded_recipes");
+    let mut roll_cov = Category::new("recipe_random_counts");
+    let mut gate_cov = Category::new("gem_recipe_levels");
     let mut recipes = Vec::new();
     let mut gem_recipes = Vec::new();
+    let usable_item = |hash: i32| {
+        by_hash
+            .get(&hash)
+            .map(|&idx| &items[idx])
+            .filter(|it| it.usable)
+    };
+    let ambiguous_recipes = duplicate_ids(recipe_rows.iter().map(|(r, _)| r.hash));
     for (row, art) in &recipe_rows {
-        if row.recipe_sno <= 0 || row.ingredients.is_empty() {
-            continue; // artisan training levels
-        }
-        let rec = arc
-            .read_sno(row.recipe_sno)
-            .ok()
-            .and_then(|b| RecipeRecord::parse(&b).ok());
-        // Gem combines.
-        if let Some(to) = rec.as_ref().and_then(|r| gem_by_hash.get(&r.item)) {
-            let mut from = None;
-            let mut breath = 0;
-            let mut ok = true;
-            for (g, n) in &row.ingredients {
-                if let Some(id) = gem_by_hash.get(g) {
-                    ok &= from.is_none();
-                    from = Some((id.clone(), *n));
-                } else if item_names.get(g).and_then(|n| material_slot(n)) == Some(4) {
-                    breath += n;
-                } else {
-                    ok = false;
-                }
-            }
-            let ok = ok && from.is_some();
-            jeweler_cov.add(ok, || row.name.clone());
-            if let (Some((from, count)), true) = (from, ok) {
-                gem_recipes.push(GemRecipeData {
-                    id: row.name.clone(),
-                    from,
-                    count,
-                    gold: row.gold,
-                    to: to.clone(),
-                    breath,
-                });
-            }
+        if is_junk(&row.name)
+            || (row.recipe_sno <= 0 && row.name.to_ascii_lowercase().contains("train"))
+        {
+            excluded.add(false, || {
+                format!("{} (training or non-production)", row.name)
+            });
             continue;
         }
-        // Outside the campaign: follower gear, adventure-mode / secret-level reagents.
-        let follower = rec
-            .as_ref()
-            .and_then(|r| item_types.get(&r.item))
-            .is_some_and(|&t| {
-                type_chain(&types, t).iter().any(|h| {
-                    types
-                        .get(h)
-                        .is_some_and(|r| r.name.to_ascii_lowercase().contains("follower"))
-                })
+        let cov = match *art {
+            artisan::JEWELER => &mut jeweler_cov,
+            artisan::MYSTIC => &mut mystic_cov,
+            _ => &mut smith_cov,
+        };
+        if row.recipe_sno <= 0
+            || ambiguous_recipes.contains(&row.hash)
+            || row.ingredients.is_empty()
+        {
+            cov.add(false, || {
+                format!("{} (invalid recipe or ingredients)", row.name)
             });
-        let foreign_reagent = row.ingredients.iter().any(|(g, _)| {
-            item_names
-                .get(g)
-                .is_some_and(|n| material_slot(n).is_none() && !gem_by_hash.contains_key(g))
+            continue;
+        }
+        let sno = row.recipe_sno;
+        if arc
+            .toc_entry(sno)
+            .is_some_and(|e| e.group != SnoGroup::Recipe as i32)
+        {
+            cov.add(false, || {
+                format!("{} (SNO {sno} is not a recipe)", row.name)
+            });
+            continue;
+        }
+        let rec = match arc.read_sno(sno).and_then(|b| RecipeRecord::parse(&b)) {
+            Ok(rec) if rec.sno_id == sno => rec,
+            Ok(rec) => {
+                cov.add(false, || {
+                    format!("{} (recipe SNO {sno} points to {})", row.name, rec.sno_id)
+                });
+                continue;
+            }
+            Err(err) => {
+                cov.add(false, || format!("{} (recipe SNO {sno}: {err})", row.name));
+                continue;
+            }
+        };
+        // Unknown ingredients are gaps. Only positively identified out-of-scope
+        // records belong in the exclusion category.
+        let follower = item_types.get(&rec.item).is_some_and(|&t| {
+            type_chain(&types, t)
+                .iter()
+                .filter_map(|h| types.get(h))
+                .any(|r| {
+                    r.equip_slots.contains(&23) || r.name.to_ascii_lowercase().contains("follower")
+                })
         });
-        if follower || foreign_reagent {
+        if follower
+            || row
+                .ingredients
+                .iter()
+                .any(|(g, _)| item_names.get(g).is_some_and(|id| outside_campaign(id)))
+        {
             excluded.add(false, || {
                 format!(
                     "{} ({})",
@@ -578,31 +661,76 @@ pub fn build_economy(arc: &CascArchive) -> Economy {
             });
             continue;
         }
-        let result = rec.as_ref().and_then(|r| by_hash.get(&r.item)).copied();
-        let mut materials = [0u32; 5];
-        let mut gem_cost: Vec<(String, u32)> = Vec::new();
-        let mut mats_ok = true;
-        for &(g, n) in &row.ingredients {
-            if let Some(id) = gem_by_hash.get(&g) {
-                gem_cost.push((id.clone(), n));
-                continue;
-            }
-            match item_names.get(&g).and_then(|n| material_slot(n)) {
-                Some(i) => materials[i] += n,
-                None => mats_ok = false,
-            }
-        }
-        let ok = result.is_some() && mats_ok;
-        let cov = match *art {
-            artisan::JEWELER => &mut jeweler_cov,
-            artisan::MYSTIC => &mut mystic_cov,
-            _ => &mut smith_cov,
-        };
-        cov.add(ok, || row.name.clone());
-        let (Some(ri), Some(rec), true) = (result, rec, mats_ok) else {
+        let Some(Costs {
+            materials,
+            gems: gem_cost,
+            equipment,
+        }) = recipe_costs(&row.ingredients, &item_names, &gem_by_hash, |hash| {
+            usable_item(hash).map(|it| it.id.as_str())
+        })
+        else {
+            cov.add(false, || {
+                format!("{} (unresolved or overflowing cost)", row.name)
+            });
             continue;
         };
-        let item = &items[ri];
+        let Ok(level) = u16::try_from(row.level.max(1)) else {
+            cov.add(false, || format!("{} (level)", row.name));
+            continue;
+        };
+        if let Some(to) = gem_by_hash.get(&rec.item) {
+            if *art != artisan::JEWELER
+                || gem_cost.len() != 1
+                || gem_cost.contains_key(to)
+                || !equipment.is_empty()
+                || materials[..4] != [0; 4]
+                || !rec.fixed_affixes.is_empty()
+                || rec.random_affixes != 0
+            {
+                cov.add(false, || format!("{} (unsupported gem recipe)", row.name));
+                continue;
+            }
+            let (from, count) = gem_cost.into_iter().next().expect("one gem type");
+            gate_cov.add(true, || row.name.clone());
+            cov.add(true, || row.name.clone());
+            record(&row.name, level, 0);
+            gem_recipes.push(GemRecipeData {
+                level,
+                id: row.name.clone(),
+                from,
+                count,
+                gold: row.gold,
+                to: to.clone(),
+                breath: materials[4],
+            });
+            continue;
+        }
+        let Some(item) = usable_item(rec.item) else {
+            cov.add(false, || format!("{} (unavailable result)", row.name));
+            continue;
+        };
+        let mut groups = HashSet::new();
+        let fixed_affixes = match rec
+            .fixed_affixes
+            .iter()
+            .map(|h| {
+                let Some(&idx) = affix_by_hash.get(h) else {
+                    return Err(format!("unresolved fixed affix {h}"));
+                };
+                let a = &affixes[idx];
+                if !matches!(a.group, -1 | 0) && !groups.insert(a.group) {
+                    return Err(format!("conflicting fixed affix group {} at {h}", a.group));
+                }
+                Ok(a.id.clone())
+            })
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(ids) => ids,
+            Err(reason) => {
+                cov.add(false, || format!("{} ({reason})", row.name));
+                continue;
+            }
+        };
         let rarity = if item.rarity_hint >= 3 {
             item.rarity_hint
         } else if materials[3] > 0 {
@@ -612,22 +740,48 @@ pub fn build_economy(arc: &CascArchive) -> Economy {
         } else {
             1
         };
+        // Fixed IDs are authored overrides, often outside random level/type
+        // bands. Only the additional choices use those bands. Distinct groups
+        // bound how many can actually be selected without a substitution.
+        let random_affixes = rec.random_affixes as u32;
+        let eligible = affixes
+            .iter()
+            .filter(|a| {
+                a.eligible(
+                    ItemRarity::from_u8(rarity),
+                    item.item_level,
+                    &item.type_hashes,
+                ) && !fixed_affixes.contains(&a.id)
+                    && (matches!(a.group, 0 | -1) || groups.insert(a.group))
+            })
+            .take(random_affixes as usize)
+            .count();
+        let enough = eligible == random_affixes as usize;
+        roll_cov.add(enough, || {
+            format!("{} ({eligible}/{random_affixes} groups)", row.name)
+        });
+        if !enough {
+            cov.add(false, || {
+                format!("{} (insufficient random groups)", row.name)
+            });
+            continue;
+        }
+        cov.add(true, || row.name.clone());
+        record(&row.name, level, rec.random_affixes as u32);
         recipes.push(RecipeData {
             id: row.name.clone(),
             name: item.name.clone(),
             artisan: *art,
             slot: item.slot,
             rarity,
-            level: item.req_level.max(item.item_level.min(70)),
+            level: level.max(item.req_level),
             gold: row.gold,
             materials,
-            gems: gem_cost,
+            gems: gem_cost.into_iter().collect(),
+            equipment: equipment.into_iter().collect(),
             result: item.id.clone(),
-            fixed_affixes: rec
-                .fixed_affixes
-                .iter()
-                .filter_map(|h| affix_by_hash.get(h).cloned())
-                .collect(),
+            fixed_affixes,
+            random_affixes,
         });
     }
     Economy {
@@ -643,6 +797,12 @@ pub fn build_economy(arc: &CascArchive) -> Economy {
             smith_cov,
             jeweler_cov,
             mystic_cov,
+            socket_cov,
+            roll_cov,
+            gate_cov,
+            tables,
+            excluded_items,
+            excluded_affixes,
             excluded,
         ],
     }
@@ -723,6 +883,137 @@ pub fn merge_services(npcs: &mut Vec<StoryActor>, services: Vec<StoryActor>) {
             }
         } else {
             npcs.push(s);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opend3_formats::gamebalance::AffixSpec;
+
+    #[test]
+    fn test_equipment_needs_both_label_and_actor_evidence() {
+        let actor = Some("sample_Test_variant");
+        assert!(test_equipment_label(actor, "Sample TEST 123"));
+        assert!(test_equipment_label(actor, "测试 123"));
+        assert!(!test_equipment_label(actor, "Silver band"));
+        assert!(!test_equipment_label(Some("contest_prize"), "Test 123"));
+        assert!(!test_equipment_label(None, "Test 123"));
+    }
+
+    #[test]
+    fn slot_codes_inherit_without_using_display_names() {
+        let row = |hash, parent_hash, equip_slots| ItemTypeRow {
+            name: "same".into(),
+            hash,
+            parent_hash,
+            flags: 0,
+            equip_slots,
+        };
+        let types = HashMap::from([
+            (1, row(1, -1, [3, 4, 21, 22])),
+            (2, row(2, -1, [3, -1, 21, -1])),
+            (3, row(3, 2, [-1; 4])),
+            (4, row(4, -1, [9, 33, -1, -1])),
+            (5, row(5, 6, [-1; 4])),
+            (6, row(6, 5, [-1; 4])),
+        ]);
+        assert_eq!(equip_slot(&types, 1), Some(EquipSlot::Weapon as u8));
+        assert_eq!(equip_slot(&types, 3), Some(EquipSlot::Offhand as u8));
+        assert_eq!(equip_slot(&types, 4), Some(EquipSlot::Legs as u8));
+        assert_eq!(equip_slot(&types, 5), None);
+        assert_eq!(duplicate_ids([1, 2, 1, 3].into_iter()), HashSet::from([1]));
+    }
+
+    #[test]
+    fn costs_merge_duplicate_rows_and_reject_unknown_or_overflowing_ingredients() {
+        let names = HashMap::from([
+            (1, "Crafting_Magic_01".into()),
+            (2, "Crafting_Magic_unrelated".into()),
+            (4, "base".into()),
+        ]);
+        let gems = HashMap::from([(3, "g".into())]);
+        let resolve =
+            |rows: &[(i32, u32)]| recipe_costs(rows, &names, &gems, |h| (h == 4).then_some("base"));
+        let costs = resolve(&[(1, 4), (3, 2), (4, 1), (1, 3), (3, 4), (4, 2)]).unwrap();
+        assert_eq!(costs.materials, [0, 7, 0, 0, 0]);
+        assert_eq!(costs.gems["g"], 6);
+        assert_eq!(costs.equipment["base"], 3);
+        for id in [1, 3, 4] {
+            assert!(resolve(&[(id, u32::MAX), (id, 1)]).is_none());
+            assert!(resolve(&[(id, 0)]).is_none());
+        }
+        assert!(resolve(&[(2, 1)]).is_none());
+        assert!(recipe_costs(&[(4, 1)], &names, &gems, |_| None).is_none());
+        assert!(!outside_campaign(&names[&2]));
+        assert!(outside_campaign("p2_ActBountyReagent_01"));
+    }
+
+    #[test]
+    fn exact_parameters_and_units_are_required() {
+        let parse = |attribute, param| {
+            effect(&AffixSpec {
+                attribute,
+                param,
+                range: Some((0.05, 0.15)),
+            })
+        };
+        for (a, p, k) in [
+            (240, 0, AffixKind::WeaponDamagePct),
+            (740, -1, AffixKind::ResourceCostReductionPct),
+            (1134, -1, AffixKind::EliteDamagePct),
+            (78, -1, AffixKind::ExperiencePct),
+        ] {
+            let m = parse(a, p).unwrap();
+            assert_eq!(m.kind, k);
+            assert!((m.max - 15.).abs() < 1e-4);
+            assert!(parse(a, p + 1).is_none());
+        }
+        assert_eq!(parse(239, 0).unwrap().kind, AffixKind::BonusDamage);
+        assert_eq!(parse(339, 0).unwrap().max, 0.15);
+        assert!(parse(1293, 247585).is_none());
+        assert!(parse(231, 7).is_none());
+        assert!(parse(1208, 0).is_none());
+        assert!(parse(152, 6).is_none());
+    }
+
+    #[test]
+    fn coverage_requires_every_effect_and_preserves_percent_units() {
+        let spec = |attribute| AffixSpec {
+            attribute,
+            param: -1,
+            range: Some((1.0, 2.0)),
+        };
+        let mut row = AffixRow {
+            name: "sample".into(),
+            hash: 9,
+            affix_type: 1,
+            affix_level: 1,
+            ilvl_min: 1,
+            ilvl_max: 6,
+            group: 42,
+            item_types: vec![1, 3],
+            specs: vec![spec(1208)],
+        };
+        row.specs.push(spec(1209));
+        row.specs.push(spec(1210));
+        assert_eq!(affix_data(&row, 3).unwrap().modifiers.len(), 3);
+        row.specs.push(spec(1211));
+        let a = affix_data(&row, 3).unwrap();
+        assert_eq!(a.modifiers.len(), 4);
+        assert_eq!(a.modifiers[3].kind, AffixKind::Vitality);
+        assert!(a.legendary_only);
+        assert_eq!(a.item_types, vec![1]);
+        row.specs[2].range = None;
+        assert!(affix_data(&row, 3).is_none());
+        let crit = effect(&spec(258)).unwrap();
+        assert_eq!(
+            (crit.kind, crit.min, crit.max),
+            (AffixKind::CritDamagePct, 100.0, 200.0)
+        );
+        for id in [71, 73, 197, 350, 351, 1133, 1293, 1321, 1356] {
+            assert_eq!(attribute_kind(id), None);
         }
     }
 }

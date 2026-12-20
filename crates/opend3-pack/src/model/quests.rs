@@ -4,7 +4,8 @@
 //! - `0x38` SerData: unassigned step (24-byte entries; word 0 = first step id)
 //! - `0x58` SerData: steps, 176 bytes each; words 2/3 = name offset/length, word 4 = id,
 //!   words 34/35 = objective-set SerData (24 bytes each: word 0 = next step, words 4/5 =
-//!   objectives SerData, 88 bytes each: id, type, ?, count, group1, sno1, group2, sno2, gbid)
+//!   objectives SerData, 88 bytes each. Word 8 is the item GBID, words 12/13 point to the trigger name.
+//! - `0x68` SerData: completion records, 24 bytes each, word 4 = terminal step id.
 //!
 //! `Conversation` (group 12) body: `0xA8` primary NPC actor, `0xAC..0xBC` alternate NPCs,
 //! `0xC8` SerData of 1184-byte tree nodes (word 0 type, word 2 line id, word 3 speaker,
@@ -36,8 +37,12 @@ pub mod objective_type {
     pub const ENTER_LEVEL_AREA: i32 = 4;
     pub const ENTER_SCENE: i32 = 5;
     pub const ENTER_WORLD: i32 = 6;
+    pub const TRIGGER: i32 = 7;
+    pub const TIMED_EVENT: i32 = 10;
     pub const KILL_GROUP: i32 = 11;
     pub const DESTROY_ACTOR: i32 = 12;
+    pub const CONDITION: i32 = 13;
+    pub const GROUP_EVENT: i32 = 14;
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +54,9 @@ pub struct ObjectivePlan {
     pub sno1: i32,
     pub group2: i32,
     pub sno2: i32,
+    /// Signed GameBalance ID. Only -1 is the empty sentinel.
+    pub gbid: i32,
+    pub trigger: String,
     pub text: String,
 }
 
@@ -75,6 +83,7 @@ pub struct QuestPlan {
     pub description: String,
     pub first_step: i32,
     pub steps: Vec<StepPlan>,
+    pub completions: Vec<i32>,
 }
 
 impl QuestPlan {
@@ -152,6 +161,52 @@ fn string_map(arc: &CascArchive, name: &str) -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
+fn objective_record(b: &[u8], at: usize, text: &HashMap<String, String>) -> Option<ObjectivePlan> {
+    b.get(at..at.checked_add(OBJECTIVE_STRIDE)?)?;
+    let o = words(b, at, 9);
+    let trigger = ser(b, at + 48)
+        .and_then(|(offset, size)| std::str::from_utf8(&b[offset..offset + size]).ok())
+        .unwrap_or_default()
+        .split('\0')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    Some(ObjectivePlan {
+        id: o[0],
+        kind: o[1],
+        count: o[3],
+        group1: o[4],
+        sno1: o[5],
+        group2: o[6],
+        sno2: o[7],
+        gbid: o[8],
+        trigger,
+        text: text
+            .get(&format!("objective{}desc", o[0]))
+            .map(|s| strip_markup(s))
+            .unwrap_or_default(),
+    })
+}
+
+/// BossEncounter's QuestRange uses a SerData of (quest, step, quest, step)
+/// tuples. The four header words preceding it are not the range endpoints.
+pub(super) fn encounter_ranges(raw: &[u8]) -> Vec<[i32; 4]> {
+    let b = body(raw);
+    let Some((off, len)) = ser(b, 0x18) else {
+        return Vec::new();
+    };
+    if len % 16 != 0 {
+        return Vec::new();
+    }
+    b[off..off + len]
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|row| std::array::from_fn(|i| read_i32(row, i * 4).unwrap_or(-1)))
+        .collect()
+}
+
 /// Strip `{c_yellow}`-style markup from localized text.
 pub fn strip_markup(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -167,6 +222,37 @@ pub fn strip_markup(s: &str) -> String {
     out.trim().to_string()
 }
 
+// The unassigned step and regular steps use the same objective-set layout.
+fn objective_sets(
+    b: &[u8],
+    at: usize,
+    text: &HashMap<String, String>,
+) -> Option<Vec<ObjectiveSetPlan>> {
+    let mut sets = Vec::new();
+    if let Some((eo, es)) = ser(b, at) {
+        if es % SET_STRIDE != 0 {
+            return None;
+        }
+        for j in 0..es / SET_STRIDE {
+            let e = words(b, eo + j * SET_STRIDE, SET_STRIDE / 4);
+            let mut objectives = Vec::new();
+            if let Some((oo, os)) = ser(b, eo + j * SET_STRIDE + 16) {
+                if os % OBJECTIVE_STRIDE != 0 {
+                    return None;
+                }
+                for i in 0..os / OBJECTIVE_STRIDE {
+                    objectives.push(objective_record(b, oo + i * OBJECTIVE_STRIDE, text)?);
+                }
+            }
+            sets.push(ObjectiveSetPlan {
+                next_step: e[0],
+                objectives,
+            });
+        }
+    }
+    Some(sets)
+}
+
 /// Decode a quest's steps and objectives.
 pub fn decode(arc: &CascArchive, quest_sno: i32) -> Option<QuestPlan> {
     let raw = arc.read_sno(quest_sno).ok()?;
@@ -174,6 +260,19 @@ pub fn decode(arc: &CascArchive, quest_sno: i32) -> Option<QuestPlan> {
     let name = arc.sno_name(quest_sno)?.to_string();
     let first_step = ser(b, 0x38).and_then(|(o, _)| read_i32(b, o).ok())?;
     let (soff, ssize) = ser(b, 0x58)?;
+    if ssize % STEP_STRIDE != 0 {
+        return None;
+    }
+    let completions = ser(b, 0x68)
+        .into_iter()
+        .flat_map(|(off, len)| {
+            b[off..off + len]
+                .as_chunks::<24>()
+                .0
+                .iter()
+                .filter_map(|row| read_i32(row, 16).ok())
+        })
+        .collect();
     let text = string_map(arc, &format!("Quest_{name}"));
     let mut steps = Vec::new();
     for k in 0..ssize / STEP_STRIDE {
@@ -187,35 +286,7 @@ pub fn decode(arc: &CascArchive, quest_sno: i32) -> Option<QuestPlan> {
             })
             .unwrap_or_default();
         let id = w[4];
-        let mut sets = Vec::new();
-        if let Some((eo, es)) = ser(b, soff + k * STEP_STRIDE + 34 * 4) {
-            for j in 0..es / SET_STRIDE {
-                let e = words(b, eo + j * SET_STRIDE, SET_STRIDE / 4);
-                let mut objectives = Vec::new();
-                if let Some((oo, os)) = ser(b, eo + j * SET_STRIDE + 16) {
-                    for i in 0..os / OBJECTIVE_STRIDE {
-                        let o = words(b, oo + i * OBJECTIVE_STRIDE, 8);
-                        objectives.push(ObjectivePlan {
-                            id: o[0],
-                            kind: o[1],
-                            count: o[3],
-                            group1: o[4],
-                            sno1: o[5],
-                            group2: o[6],
-                            sno2: o[7],
-                            text: text
-                                .get(&format!("objective{}desc", o[0]))
-                                .map(|s| strip_markup(s))
-                                .unwrap_or_default(),
-                        });
-                    }
-                }
-                sets.push(ObjectiveSetPlan {
-                    next_step: e[0],
-                    objectives,
-                });
-            }
-        }
+        let sets = objective_sets(b, soff + k * STEP_STRIDE + 34 * 4, &text)?;
         let title = ["splash", "header", "bnettext"]
             .iter()
             .filter_map(|k| text.get(&format!("step{id}{k}")))
@@ -245,6 +316,7 @@ pub fn decode(arc: &CascArchive, quest_sno: i32) -> Option<QuestPlan> {
             .unwrap_or_default(),
         name,
         first_step,
+        completions,
         steps,
     })
 }
@@ -287,6 +359,9 @@ fn collect_lines(b: &[u8], off: usize, size: usize, depth: u32, out: &mut Vec<(i
 
 /// Decode a conversation's lines, text variants and voice bank entries.
 pub fn decode_conversation(arc: &CascArchive, conv_sno: i32) -> Option<ConversationPlan> {
+    if arc.toc_entry(conv_sno)?.group != SnoGroup::Conversation as i32 {
+        return None;
+    }
     let raw = arc.read_sno(conv_sno).ok()?;
     let b = body(&raw);
     let name = arc.sno_name(conv_sno)?.to_string();
@@ -353,22 +428,113 @@ pub fn decode_conversation(arc: &CascArchive, conv_sno: i32) -> Option<Conversat
     })
 }
 
-/// Conversations referenced from an act's quest records.
-pub fn act_conversations(arc: &CascArchive, model: &DataModel, quests: &[i32]) -> Vec<i32> {
+/// Only objective SNO pairs are references. In particular, a step's word 34
+/// is a byte offset and can coincidentally be a valid conversation ID.
+fn conversation_refs(b: &[u8], mut named: impl FnMut(&str) -> Option<i32>) -> Vec<i32> {
+    let steps = ser(b, 0x58)
+        .filter(|(_, len)| len % STEP_STRIDE == 0)
+        .into_iter()
+        .flat_map(|(off, len)| (0..len / STEP_STRIDE).map(move |i| off + i * STEP_STRIDE + 34 * 4));
     let mut out = Vec::new();
-    for &q in quests {
-        let Ok(raw) = arc.read_sno(q) else {
+    let text = HashMap::new();
+    for at in std::iter::once(0x38).chain(steps) {
+        let Some(sets) = objective_sets(b, at, &text) else {
             continue;
         };
-        for off in (0x14..raw.len().saturating_sub(3)).step_by(4) {
-            let v = read_i32(&raw, off).unwrap_or(-1);
-            if v > 0
-                && model.group_of(v) == Some(SnoGroup::Conversation as i32)
-                && !out.contains(&v)
-            {
-                out.push(v);
+        for o in sets.into_iter().flat_map(|s| s.objectives) {
+            for (group, id) in [(o.group1, o.sno1), (o.group2, o.sno2)] {
+                if group == SnoGroup::Conversation as i32 && id > 0 {
+                    out.push(id);
+                }
+            }
+            if o.kind == objective_type::CONDITION && !o.trigger.is_empty() {
+                out.extend(named(&o.trigger));
             }
         }
     }
     out
+}
+
+/// Conversations referenced by entry, auxiliary and regular objective sets.
+pub fn act_conversations(arc: &CascArchive, model: &DataModel, quests: &[i32]) -> Vec<i32> {
+    let mut out = Vec::new();
+    for &q in quests {
+        let Ok(raw) = arc.read_sno(q) else { continue };
+        for id in conversation_refs(body(&raw), |name| {
+            arc.find_sno(SnoGroup::Conversation as i32, name)
+                .filter(|&id| model.group_of(id) == Some(SnoGroup::Conversation as i32))
+        }) {
+            // Keep even unreadable typed references visible to coverage.
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_item_and_bounded_event_name() {
+        let mut b = [0u8; 96];
+        b[32..36].copy_from_slice(&(-42i32).to_le_bytes());
+        b[48..52].copy_from_slice(&88i32.to_le_bytes());
+        b[52..56].copy_from_slice(&8i32.to_le_bytes());
+        b[88..].copy_from_slice(b"switch\0x");
+        let o = objective_record(&b, 0, &HashMap::new()).unwrap();
+        assert_eq!((o.gbid, o.trigger.as_str()), (-42, "switch"));
+        b[52] = 9;
+        assert!(objective_record(&b, 0, &HashMap::new())
+            .unwrap()
+            .trigger
+            .is_empty());
+        assert!(objective_record(&b[..87], 0, &HashMap::new()).is_none());
+    }
+
+    #[test]
+    fn range_reads_the_indirect_table() {
+        let mut raw = [0u8; 64];
+        for (i, value) in [32i32, 16, 20, 6, 20, 2].iter().enumerate() {
+            raw[40 + i * 4..44 + i * 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(encounter_ranges(&raw), [[20, 6, 20, 2]]);
+        assert!(encounter_ranges(&raw[..63]).is_empty());
+    }
+
+    #[test]
+    fn conversations_use_entry_and_step_fields_only() {
+        let mut b = [0u8; 640];
+        for (at, value) in [
+            (0x38, 128i32),
+            (0x3c, 24),
+            (144, 152),
+            (148, 88),
+            (168, 12),
+            (172, 1001),
+            (0x58, 240),
+            (0x5c, 176),
+            (376, 416),
+            (380, 24),
+            (432, 440),
+            (436, 176),
+            (456, 1),
+            (460, 1002),
+            (464, 12),
+            (468, 1003),
+            (532, 13),
+            (576, 616),
+            (580, 4),
+        ] {
+            b[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        b[616..620].copy_from_slice(b"cue\0");
+        assert_eq!(
+            conversation_refs(&b, |s| (s == "cue").then_some(1004)),
+            [1001, 1003, 1004]
+        );
+        assert_eq!(conversation_refs(&b[..615], |_| None), [1001]);
+    }
 }

@@ -1,10 +1,11 @@
-//! Turn decoded quests and conversations into the runtime story: every objective target is
-//! resolved to an area, NPC, gizmo, boss or monster of the packed world, and the NPCs and
-//! gizmos the story needs are placed where the scene markers put them.
+//! Resolve quest references to packed world targets. Missing script behavior can
+//! use a labeled substitute action. An unbound objective remains unsatisfied.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use opend3_formats::casc::CascArchive;
+use opend3_formats::gamebalance::{GameBalance, GameBalanceTable};
+use opend3_formats::SnoGroup;
 use opend3_sim::story::{
     ConvLine, Conversation, Objective, ObjectiveKind, ObjectiveSet, Quest, Step, Story,
 };
@@ -41,7 +42,9 @@ pub struct StoryStats {
     pub objectives: usize,
     /// Objectives bound to a concrete target in the packed world.
     pub concrete: usize,
-    /// Objectives left to the scripted fallback (server scripts, items).
+    /// Playable objectives with a substitute requirement or placement.
+    pub approximate: usize,
+    /// Objectives missing any usable event binding.
     pub scripted: usize,
     pub conversations: usize,
     pub lines: usize,
@@ -64,20 +67,63 @@ pub fn actor_id(model: &DataModel, actor_sno: i32) -> String {
 
 /// Where an actor stands: area id and, for fixed layouts, its position.
 type Placement = (String, Option<[f32; 3]>);
+type TriggerPlacement = (String, [f32; 3], i32);
 
 struct Places {
     /// actor sno → (area id, position when the area has a fixed layout).
     by_actor: HashMap<i32, Vec<Placement>>,
+    /// Fixed actor placements starting at an explicit (quest, step, actor).
+    by_step: HashMap<(i32, i32, i32), Vec<Placement>>,
     /// scene sno → area id.
-    by_scene: HashMap<i32, String>,
+    by_scene: HashMap<i32, Vec<String>>,
     /// area id → neighbour ids.
     links: HashMap<String, Vec<String>>,
+    triggers: HashMap<String, Vec<TriggerPlacement>>,
+    groups: HashMap<i32, BTreeMap<String, Vec<i32>>>,
+    enemies: std::collections::HashSet<i32>,
+}
+
+// Type 5 stores a group hash. A marker can belong to two groups, but
+// repeating a hash in both slots must not count the same spawn twice.
+fn group_tags(marker: &opend3_formats::markerset::Marker) -> impl Iterator<Item = i32> {
+    let tag = |key| {
+        marker
+            .tags
+            .iter()
+            .find(|&&(ty, id, _)| ty == 5 && id == key)
+            .map(|t| t.2 as i32)
+    };
+    let first = tag(0x8020e);
+    first
+        .into_iter()
+        .chain(tag(0x8020f).filter(move |v| Some(*v) != first))
 }
 
 impl Places {
-    fn build(model: &DataModel, graph: &AreaGraph) -> Self {
+    fn build(arc: &CascArchive, model: &DataModel, graph: &AreaGraph) -> Self {
+        use opend3_formats::markerset::MarkerSet;
+        let mut triggers: HashMap<String, Vec<TriggerPlacement>> = HashMap::new();
+        let mut groups: HashMap<i32, BTreeMap<String, Vec<i32>>> = HashMap::new();
+        let names: std::collections::HashSet<_> = model
+            .acts
+            .iter()
+            .filter(|a| graph.nodes.iter().any(|n| n.act == a.number))
+            .flat_map(|a| &a.quests)
+            .filter_map(|q| quests::decode(arc, *q))
+            .flat_map(|q| q.steps)
+            .flat_map(|s| s.sets)
+            .flat_map(|s| s.objectives)
+            .filter(|o| !o.trigger.is_empty())
+            .map(|o| o.trigger.to_ascii_lowercase())
+            .collect();
+        let hashes: std::collections::HashSet<_> = names
+            .iter()
+            .map(|key| opend3_formats::gamebalance::gbid_hash(key))
+            .collect();
         let mut by_actor: HashMap<i32, Vec<Placement>> = HashMap::new();
-        let mut by_scene = HashMap::new();
+        let mut by_scene: HashMap<i32, Vec<String>> = HashMap::new();
+        let mut by_step: HashMap<_, Vec<Placement>> = HashMap::new();
+        let mut ranges = HashMap::new();
         let mut links = HashMap::new();
         for n in &graph.nodes {
             links.insert(n.plan.id.clone(), n.links.clone());
@@ -97,10 +143,62 @@ impl Places {
                     .collect()
             };
             for (scene, origin) in tiles {
-                by_scene.entry(scene).or_insert_with(|| n.plan.id.clone());
+                by_scene.entry(scene).or_default().push(n.plan.id.clone());
                 let Some(s) = model.scenes.get(scene) else {
                     continue;
                 };
+                for &id in &s.marker_sets {
+                    let Ok(ms) = arc.read_sno(id).and_then(|b| MarkerSet::parse(&b)) else {
+                        continue;
+                    };
+                    for marker in &ms.markers {
+                        // A procedural tile pool cannot establish either a fixed
+                        // location or the number of live members of a group.
+                        if marker.marker_type != 0
+                            || marker.sno_group != SnoGroup::Actor as i32
+                            || marker.sno_id <= 0
+                            || stitched
+                        {
+                            continue;
+                        }
+                        let [x, y, z] = marker.pos;
+                        let pos = [x + origin[0], y + origin[1], z];
+                        let name = marker.name.to_ascii_lowercase();
+                        if names.contains(&name) {
+                            triggers.entry(name).or_default().push((
+                                n.plan.id.clone(),
+                                pos,
+                                marker.sno_id,
+                            ));
+                        }
+                        if let Some(id) = marker
+                            .tag_sno(opend3_formats::markerset::TAG_QUEST_RANGE)
+                            .filter(|&id| model.group_of(id) == Some(SnoGroup::QuestRange as i32))
+                        {
+                            let rows = ranges.entry(id).or_insert_with(|| {
+                                arc.read_sno(id)
+                                    .map(|raw| quests::encounter_ranges(&raw))
+                                    .unwrap_or_default()
+                            });
+                            for &[q, step, _, _] in rows.iter() {
+                                if q > 0 && step >= 0 {
+                                    by_step
+                                        .entry((q, step, marker.sno_id))
+                                        .or_default()
+                                        .push((n.plan.id.clone(), Some(pos)));
+                                }
+                            }
+                        }
+                        for hash in group_tags(marker).filter(|h| hashes.contains(h)) {
+                            groups
+                                .entry(hash)
+                                .or_default()
+                                .entry(n.plan.id.clone())
+                                .or_default()
+                                .push(marker.sno_id);
+                        }
+                    }
+                }
                 for p in s.placements.iter().filter(|p| !p.is_encounter) {
                     let pos =
                         (!stitched).then(|| [p.pos[0] + origin[0], p.pos[1] + origin[1], p.pos[2]]);
@@ -114,8 +212,21 @@ impl Places {
                 }
             }
         }
+        let ids = groups
+            .values()
+            .flat_map(|areas| areas.values().flatten().copied())
+            .collect();
+        let enemies = super::actors::monster_infos(arc, model, &ids)
+            .iter()
+            .filter(|m| super::content::is_enemy(arc, m))
+            .map(|m| m.actor_sno)
+            .collect();
         Self {
+            enemies,
+            triggers,
+            groups,
             by_actor,
+            by_step,
             by_scene,
             links,
         }
@@ -145,15 +256,6 @@ impl Places {
         }
         u32::MAX
     }
-
-    /// Where `actor` stands, nearest to `context` first.
-    fn nearest(&self, actor: i32, context: &str) -> Option<Placement> {
-        self.by_actor
-            .get(&actor)?
-            .iter()
-            .min_by_key(|(a, pos)| (self.distance(context, a), pos.is_none()))
-            .cloned()
-    }
 }
 
 struct Builder<'a> {
@@ -163,6 +265,9 @@ struct Builder<'a> {
     content: &'a WorldContent,
     places: Places,
     conv_cache: BTreeMap<i32, Option<ConversationPlan>>,
+    items: HashMap<i32, i32>,
+    /// Endpoints of the encounter's authored quest range, never a name substring.
+    fights: HashMap<(i32, i32), (String, String)>,
     out: StoryBuild,
 }
 
@@ -175,219 +280,511 @@ impl Builder<'_> {
             .clone()
     }
 
-    /// Place story actor `actor` for a step whose context is `context`; returns its area.
-    /// Gizmos get every marker of the chosen area (up to `copies`), NPCs one.
+    fn placement(&self, actor: i32, context: &str, step: (i32, i32)) -> Option<Placement> {
+        let act = self.graph.get(context)?.act;
+        let nearest = |spots: &Vec<Placement>| {
+            spots
+                .iter()
+                .filter(|(area, _)| self.graph.get(area).is_some_and(|n| n.act == act))
+                .filter_map(|p| {
+                    let d = self.places.distance(context, &p.0);
+                    (d != u32::MAX).then_some(((d, p.1.is_none()), p))
+                })
+                .min_by_key(|(rank, _)| *rank)
+                .map(|(_, p)| p.clone())
+        };
+        self.places
+            .by_step
+            .get(&(step.0, step.1, actor))
+            .and_then(nearest)
+            .or_else(|| self.places.by_actor.get(&actor).and_then(nearest))
+    }
+
     fn place(
         &mut self,
-        gizmo: bool,
+        obj: &mut Objective,
         actor: i32,
         context: &str,
         label: &str,
-        copies: usize,
-    ) -> String {
-        let id = actor_id(self.model, actor);
+        step: (i32, i32),
+    ) {
         let (area, pos) = self
-            .places
-            .nearest(actor, context)
-            .filter(|(a, _)| context.is_empty() || self.places.distance(context, a) <= 2)
-            .unwrap_or_else(|| (context.to_string(), None));
-        if area.is_empty() {
-            return area;
-        }
-        let mut spots: Vec<Option<[f32; 3]>> = vec![pos];
-        if gizmo {
-            for (a, p) in self.places.by_actor.get(&actor).into_iter().flatten() {
-                if *a == area && p.is_some() && !spots.contains(p) && spots.len() < copies {
-                    spots.push(*p);
-                }
+            .placement(actor, context, step)
+            .unwrap_or_else(|| (context.to_owned(), None));
+        obj.area = area.clone();
+        let npc = obj.kind == ObjectiveKind::Talk;
+        let list = if npc {
+            &mut self.out.npcs
+        } else {
+            &mut self.out.gizmos
+        };
+        let count = if npc { 1 } else { obj.needed };
+        let mut spots = vec![pos];
+        for (a, p) in self.places.by_actor.get(&actor).into_iter().flatten() {
+            if a == &area && p.is_some() && !spots.contains(p) {
+                spots.push(*p);
             }
         }
-        let list = if gizmo {
-            &mut self.out.gizmos
-        } else {
-            &mut self.out.npcs
-        };
-        let have = list
-            .iter()
-            .filter(|n| n.id == id && n.area_id == area)
-            .count();
-        for p in spots.into_iter().skip(have) {
-            list.push(StoryActor {
-                id: id.clone(),
-                actor_sno: actor,
-                area_id: area.clone(),
-                pos: p,
-                label: label.to_string(),
-                role: 0,
-            });
+        for i in 0..count.min(256) {
+            let id = if npc {
+                obj.target.clone()
+            } else {
+                obj.gizmo_id(i)
+            };
+            let pos = spots.get(i as usize).copied().flatten();
+            if pos.is_none() && obj.approximation.is_empty() {
+                obj.approximation = "unanchored placement".into();
+            }
+            if !area.is_empty() && !list.iter().any(|a| a.id == id && a.area_id == area) {
+                list.push(StoryActor {
+                    id,
+                    actor_sno: actor,
+                    area_id: area.clone(),
+                    pos,
+                    label: label.to_owned(),
+                    role: 0,
+                });
+            }
         }
-        area
     }
 
-    fn area_of_world(&self, world: i32) -> Option<String> {
-        self.graph
+    fn destination(
+        &self,
+        o: &quests::ObjectivePlan,
+        act: u8,
+        context: &str,
+    ) -> Option<(String, bool)> {
+        let id = o.sno1;
+        let candidates: Vec<_> = self
+            .graph
             .nodes
             .iter()
-            .filter(|n| n.plan.world_sno == world)
-            .min_by_key(|n| n.depth)
-            .map(|n| n.plan.id.clone())
-    }
-
-    fn boss_of(&self, actor: i32) -> Option<(String, String)> {
-        self.content
-            .bosses
+            .filter(|n| {
+                n.act == act
+                    && match o.kind {
+                        ot::ENTER_LEVEL_AREA => {
+                            n.plan.level_area_sno == id || n.aliases.contains(&id)
+                        }
+                        ot::ENTER_WORLD => n.plan.world_sno == id,
+                        ot::ENTER_SCENE => self
+                            .places
+                            .by_scene
+                            .get(&id)
+                            .is_some_and(|v| v.contains(&n.plan.id)),
+                        _ => false,
+                    }
+            })
+            .collect();
+        let n = candidates
             .iter()
-            .find(|b| b.monster.info.actor_sno == actor)
-            .map(|b| (b.monster.id.clone(), b.area_id.clone()))
+            .min_by_key(|n| self.places.distance(context, &n.plan.id))?;
+        Some((
+            n.plan.id.clone(),
+            candidates.len() > 1 || o.kind == ot::ENTER_SCENE || n.aliases.contains(&id),
+        ))
     }
 
-    fn monster_of(&self, actor: i32) -> Option<String> {
-        self.content
-            .monsters
-            .iter()
-            .find(|m| m.info.actor_sno == actor)
-            .map(|m| m.id.clone())
-    }
-
-    /// Resolve one data objective; returns it with the area it points at (if any).
+    /// A -2 set supplies hints such as the two containers for a pair of items.
+    /// It cannot bypass the actual objectives by completing a different branch.
+    #[allow(clippy::too_many_arguments)]
     fn objective(
         &mut self,
+        q: i32,
+        sp: &quests::StepPlan,
         o: &quests::ObjectivePlan,
-        lone: bool,
+        optional: bool,
         context: &str,
-    ) -> (Objective, Option<String>) {
-        let mut kind = ObjectiveKind::Scripted;
-        let mut target = String::new();
-        let mut conversation = -1;
-        let mut area = None;
-        let mut needed = o.count.max(0) as u32;
-        match o.kind {
-            ot::CONVERSATION => {
-                conversation = o.sno1;
-                let npc = self
-                    .conversation(o.sno1)
-                    .map(|c| c.npcs[0])
-                    .filter(|&a| a > 0);
-                if let Some(npc) = npc {
-                    let a = self.place(false, npc, context, "", 1);
-                    kind = ObjectiveKind::Talk;
-                    target = actor_id(self.model, npc);
-                    area = (!a.is_empty()).then_some(a);
+        act: u8,
+        hint: Option<i32>,
+    ) -> Objective {
+        let mut obj = Objective {
+            id: o.id,
+            kind: ObjectiveKind::Scripted,
+            needed: o.count.max(1) as u32,
+            optional,
+            target: String::new(),
+            area: context.to_owned(),
+            approximation: String::new(),
+            conversation: -1,
+            text: o.text.clone(),
+        };
+        let group = match o.kind {
+            ot::CONVERSATION => Some(SnoGroup::Conversation),
+            ot::KILL_ACTOR | ot::INTERACT_ACTOR => Some(SnoGroup::Actor),
+            ot::ENTER_LEVEL_AREA => Some(SnoGroup::LevelArea),
+            ot::ENTER_WORLD => Some(SnoGroup::Worlds),
+            ot::ENTER_SCENE => Some(SnoGroup::Scene),
+            _ => None,
+        };
+        if let Some(g) = group {
+            if o.group1 != g as i32 || self.model.group_of(o.sno1) != Some(o.group1) {
+                obj.target = format!("invalid reference {}:{}", o.group1, o.sno1);
+                return obj;
+            }
+        }
+        let trigger = o.trigger.to_ascii_lowercase();
+        let step = sp.name.to_ascii_lowercase();
+        let label = if o.text.is_empty() {
+            &sp.title
+        } else {
+            &o.text
+        };
+        let death = trigger.ends_with("dead") || trigger.ends_with("killed");
+        let fight = self.fights.get(&(q, sp.id));
+        let boss = self
+            .content
+            .bosses
+            .iter()
+            .find(|b| o.kind == ot::KILL_ACTOR && b.monster.info.actor_sno == o.sno1)
+            .map(|b| (b.monster.id.clone(), b.area_id.clone()));
+        if let Some((id, area)) = boss.or_else(|| {
+            fight
+                .filter(|_| o.kind == ot::KILL_ACTOR || (o.kind == ot::CONDITION && death))
+                .cloned()
+        }) {
+            obj.kind = ObjectiveKind::KillActor;
+            obj.target = id;
+            obj.area = area;
+            if o.kind != ot::KILL_ACTOR || actor_id(self.model, o.sno1) != obj.target {
+                obj.approximation = "encounter quest range".into();
+            }
+            return obj;
+        }
+        // The marker name or group hash belongs to the data. Do not infer a
+        // location from the text shown to a specific locale or hero class.
+        if o.kind == ot::TRIGGER && !trigger.is_empty() {
+            let best = self
+                .places
+                .triggers
+                .get(&trigger)
+                .into_iter()
+                .flatten()
+                .filter(|(a, _, _)| {
+                    self.graph.get(a).is_some_and(|n| n.act == act)
+                        && self.places.distance(context, a) != u32::MAX
+                })
+                .min_by_key(|(a, _, _)| self.places.distance(context, a));
+            if let Some((area, pos, actor)) = best.filter(|_| obj.needed == 1) {
+                obj.kind = ObjectiveKind::Trigger;
+                obj.target = o.trigger.clone();
+                obj.area = area.clone();
+                if !self
+                    .out
+                    .gizmos
+                    .iter()
+                    .any(|g| g.area_id == *area && g.id == obj.target)
+                {
+                    self.out.gizmos.push(StoryActor {
+                        id: obj.target.clone(),
+                        area_id: area.clone(),
+                        actor_sno: *actor,
+                        pos: Some(*pos),
+                        label: label.clone(),
+                        role: 0,
+                    });
+                }
+                return obj;
+            }
+        }
+        if o.kind == ot::CONDITION && !trigger.is_empty() {
+            if let Some(id) = self.arc.find_sno(SnoGroup::Conversation as i32, &o.trigger) {
+                if let Some(npc) = self
+                    .conversation(id)
+                    .filter(|c| !c.lines.is_empty())
+                    .and_then(|c| c.npcs.into_iter().find(|&v| v > 0))
+                    .filter(|&id| self.model.group_of(id) == Some(SnoGroup::Actor as i32))
+                {
+                    obj.kind = ObjectiveKind::Talk;
+                    obj.target = actor_id(self.model, npc);
+                    obj.conversation = id;
+                    self.place(&mut obj, npc, context, label, (q, sp.id));
+                    return obj;
                 }
             }
-            ot::KILL_ACTOR => {
-                if let Some((boss, a)) = self.boss_of(o.sno1) {
-                    kind = ObjectiveKind::KillActor;
-                    target = boss;
-                    area = Some(a);
-                } else if let Some(m) = self.monster_of(o.sno1) {
-                    kind = ObjectiveKind::KillActor;
-                    target = m;
-                    area = self
-                        .places
-                        .nearest(o.sno1, context)
-                        .map(|(a, _)| a)
-                        .filter(|a| self.places.distance(context, a) <= 2);
+        }
+        if o.kind == ot::KILL_GROUP && !trigger.is_empty() && obj.needed == 1 {
+            let hash = opend3_formats::gamebalance::gbid_hash(&trigger);
+            let mut found = self
+                .places
+                .groups
+                .get(&hash)
+                .into_iter()
+                .flatten()
+                .filter(|(a, _)| {
+                    self.graph.get(a).is_some_and(|n| n.act == act)
+                        && self.places.distance(context, a) != u32::MAX
+                });
+            // Shared scenes can be present in several worlds. Require the
+            // current area or a single reachable placement in this act.
+            let current = found.clone().find(|(a, _)| a.as_str() == context);
+            if let Some((area, members)) = current.or_else(|| {
+                let only = found.next()?;
+                found.next().is_none().then_some(only)
+            }) {
+                let first = members[0];
+                if self.places.enemies.contains(&first)
+                    && members.iter().all(|&s| s == first)
+                    && self
+                        .content
+                        .monsters
+                        .iter()
+                        .any(|m| m.info.actor_sno == first)
+                {
+                    obj.kind = ObjectiveKind::KillActor;
+                    obj.target = actor_id(self.model, first);
+                    obj.area = area.clone();
+                    obj.needed = members.len() as u32;
+                    return obj;
+                }
+                // A group of actual enemies establishes a count even if the
+                // packed roster lacks a member or cannot express mixed kills.
+                // Spawners and NPCs establish no such count.
+                obj.kind = ObjectiveKind::KillCount;
+                obj.area = area.clone();
+                obj.target = area.clone();
+                if members.iter().all(|id| self.places.enemies.contains(id)) {
+                    obj.needed = members.len() as u32;
+                    obj.approximation = format!("area kills for marked group {}", o.trigger);
                 } else {
-                    kind = ObjectiveKind::KillCount;
-                    needed = 1;
+                    obj.needed = WAVE_SIZE;
+                    obj.approximation = format!("local wave at marked group {}", o.trigger);
+                }
+                return obj;
+            }
+        }
+        match o.kind {
+            ot::CONVERSATION if o.sno1 > 0 => {
+                obj.conversation = o.sno1;
+                if let Some(npc) = self
+                    .conversation(o.sno1)
+                    .filter(|c| !c.lines.is_empty())
+                    .and_then(|c| c.npcs.into_iter().find(|&a| a > 0))
+                    .filter(|&id| self.model.group_of(id) == Some(SnoGroup::Actor as i32))
+                {
+                    obj.target = actor_id(self.model, npc);
+                    if !obj.target.is_empty() {
+                        obj.kind = ObjectiveKind::Talk;
+                        self.place(&mut obj, npc, context, label, (q, sp.id));
+                    }
+                }
+            }
+            ot::KILL_ACTOR if o.sno1 > 0 => {
+                if let Some((a, _)) = self.placement(o.sno1, context, (q, sp.id)) {
+                    obj.area = a;
+                } else {
+                    obj.approximation = "inferred arena".into();
+                }
+                if let Some(m) = self
+                    .content
+                    .monsters
+                    .iter()
+                    .find(|m| m.info.actor_sno == o.sno1)
+                {
+                    obj.kind = ObjectiveKind::KillActor;
+                    obj.target = m.id.clone();
+                } else if !context.is_empty()
+                    && self.model.group_of(o.sno1) == Some(SnoGroup::Actor as i32)
+                {
+                    obj.kind = ObjectiveKind::KillCount;
+                    obj.target = obj.area.clone();
+                    obj.approximation = format!("local wave for unpacked actor {}", o.sno1);
                 }
             }
             ot::INTERACT_ACTOR | ot::DESTROY_ACTOR if o.sno1 > 0 => {
-                let a = self.place(true, o.sno1, context, &o.text, o.count.clamp(1, 8) as usize);
-                kind = ObjectiveKind::Interact;
-                target = actor_id(self.model, o.sno1);
-                area = (!a.is_empty()).then_some(a);
-            }
-            ot::ENTER_LEVEL_AREA => {
-                if let Some(n) = self.graph.by_level_area(o.sno1) {
-                    kind = ObjectiveKind::EnterArea;
-                    target = n.plan.id.clone();
-                    area = Some(target.clone());
+                obj.target = actor_id(self.model, o.sno1);
+                if !obj.target.is_empty() {
+                    obj.kind = ObjectiveKind::Interact;
+                    self.place(&mut obj, o.sno1, context, label, (q, sp.id));
                 }
             }
-            ot::ENTER_SCENE => {
-                if let Some(a) = self.places.by_scene.get(&o.sno1).cloned() {
-                    kind = ObjectiveKind::EnterArea;
-                    target = a.clone();
-                    area = Some(a);
+            ot::ENTER_LEVEL_AREA | ot::ENTER_SCENE | ot::ENTER_WORLD if o.sno1 > 0 => {
+                if let Some((a, approx)) = self.destination(o, act, context) {
+                    obj.kind = ObjectiveKind::EnterArea;
+                    obj.target = a.clone();
+                    obj.area = a;
+                    if approx {
+                        obj.approximation = "mapped area".into();
+                    }
+                } else if !context.is_empty() && self.model.name(o.sno1).is_some() {
+                    // An unavailable map cannot be entered by standing in the previous map.
+                    obj.kind = ObjectiveKind::Trigger;
+                    obj.target = format!("passage:{}:{}", o.group1, o.sno1);
+                    obj.approximation = "passage marker for missing map".into();
+                    self.place(&mut obj, -1, context, label, (q, sp.id));
                 }
             }
-            ot::ENTER_WORLD => {
-                if let Some(a) = self.area_of_world(o.sno1) {
-                    kind = ObjectiveKind::EnterArea;
-                    target = a.clone();
-                    area = Some(a);
+            ot::ITEM if o.gbid != -1 => {
+                obj.kind = ObjectiveKind::CollectItem;
+                obj.target = format!("item:{}", o.gbid);
+                obj.approximation = "quest item pickup".into();
+                let actor = hint
+                    .or_else(|| self.items.get(&o.gbid).copied())
+                    .unwrap_or(-1);
+                self.place(&mut obj, actor, context, label, (q, sp.id));
+            }
+            ot::KILL_GROUP if !context.is_empty() => {
+                obj.kind = ObjectiveKind::KillCount;
+                obj.needed = obj.needed.saturating_mul(WAVE_SIZE);
+                obj.target = context.to_owned();
+                obj.approximation = format!("local wave for group {}", o.trigger);
+            }
+            ot::CONDITION
+                if !context.is_empty()
+                    && !trigger.is_empty()
+                    && (death
+                        || step.starts_with("kill")
+                        || step.starts_with("defeat")
+                        || step.starts_with("fight")) =>
+            {
+                obj.kind = ObjectiveKind::KillCount;
+                obj.target = context.to_owned();
+                obj.approximation = format!("local wave for {}", o.trigger);
+                if obj.needed == 1 {
+                    obj.needed = WAVE_SIZE;
                 }
             }
-            ot::KILL_GROUP => {
-                kind = ObjectiveKind::KillCount;
-                needed = needed.max(1) * WAVE_SIZE;
+            ot::TIMED_EVENT => {
+                // A timer SNO is not evidence that the underlying event succeeded.
+                obj.target = format!("event:{}:{}", o.group1, o.sno1);
             }
-            ot::ITEM => {}
-            _ => {}
+            ot::CONDITION | ot::TRIGGER | ot::DESTROY_ACTOR | ot::GROUP_EVENT
+                if !trigger.is_empty() && !context.is_empty() =>
+            {
+                obj.kind = ObjectiveKind::Trigger;
+                obj.target = o.trigger.clone();
+                obj.approximation = format!("interactive marker for {}", o.trigger);
+                self.place(&mut obj, hint.unwrap_or(-1), context, label, (q, sp.id));
+            }
+            _ => {
+                obj.target = format!("{}:{}:{}", o.kind, o.sno1, o.trigger);
+            }
         }
-        if kind == ObjectiveKind::KillCount && target.is_empty() {
-            target = context.to_string();
-        }
-        if kind == ObjectiveKind::Scripted {
-            target = context.to_string();
-        }
-        // A zero count is optional, unless the objective is all the set asks for.
-        let optional = needed == 0 && !lone;
-        let obj = Objective {
-            id: o.id,
-            kind,
-            needed: needed.max(1),
-            optional,
-            target,
-            conversation,
-            text: o.text.clone(),
-        };
-        (obj, area)
+        obj
     }
 
     fn quest(&mut self, plan: &QuestPlan, act: u8, context: &mut String) -> Quest {
+        // Some ranges include a post-fight conversation. Bind the immediately
+        // preceding death event only when the endpoint itself is not combat.
+        for end in plan.chain() {
+            let Some(boss) = self.fights.get(&(plan.sno, end.id)).cloned() else {
+                continue;
+            };
+            let is_death = |o: &quests::ObjectivePlan| {
+                let key = o.trigger.to_ascii_lowercase();
+                o.kind == ot::KILL_ACTOR
+                    || (o.kind == ot::CONDITION
+                        && (key.ends_with("dead") || key.ends_with("killed")))
+            };
+            if end.sets.iter().flat_map(|s| &s.objectives).any(is_death) {
+                continue;
+            }
+            let mut candidates = plan.steps.iter().filter(|step| {
+                step.sets
+                    .iter()
+                    .any(|s| s.next_step == end.id && s.objectives.iter().any(is_death))
+            });
+            if let Some(step) = candidates.next() {
+                if candidates.next().is_none() {
+                    self.fights.entry((plan.sno, step.id)).or_insert(boss);
+                }
+            }
+        }
         let mut steps = Vec::new();
+        let mut incoming = HashMap::new();
         for sp in plan.chain() {
-            let start_context = context.clone();
-            let mut step_area: Option<String> = None;
+            // Carry forward the predecessor's location, never an unrelated BFS sibling's.
+            let here = incoming.remove(&sp.id).unwrap_or_else(|| context.clone());
+            let hints: Vec<_> = sp
+                .sets
+                .iter()
+                .filter(|s| s.next_step == -2)
+                .flat_map(|s| &s.objectives)
+                .filter(|o| o.kind == ot::INTERACT_ACTOR && o.sno1 > 0)
+                .map(|o| o.sno1)
+                .collect();
             let mut sets = Vec::new();
-            for set in &sp.sets {
-                // Zero-count objectives are optional, unless nothing in the set is counted.
-                let lone = set.objectives.iter().all(|o| o.count <= 0);
+            for set in sp.sets.iter().filter(|set| set.next_step != -2) {
+                let counted = set.objectives.iter().any(|o| o.count > 0);
                 let mut objectives = Vec::new();
-                for o in &set.objectives {
-                    let (obj, area) = self.objective(o, lone, &start_context);
-                    self.out.stats.objectives += 1;
-                    if obj.kind.is_concrete() {
-                        self.out.stats.concrete += 1;
-                    } else {
-                        self.out.stats.scripted += 1;
-                    }
-                    if step_area.is_none() && !obj.optional {
-                        step_area = area;
-                    }
+                for (i, o) in set.objectives.iter().enumerate() {
+                    let obj = self.objective(
+                        plan.sno,
+                        sp,
+                        o,
+                        counted && o.count == 0,
+                        &here,
+                        act,
+                        hints.get(i).copied(),
+                    );
                     objectives.push(obj);
                 }
+                let next_step = if plan.completions.contains(&set.next_step) {
+                    -1
+                } else if set.next_step == -1 {
+                    -3
+                } else {
+                    set.next_step
+                };
                 sets.push(ObjectiveSet {
-                    next_step: set.next_step,
+                    next_step,
                     objectives,
                 });
             }
-            let area = step_area.unwrap_or_else(|| start_context.clone());
-            // Scripted / count objectives follow the step's area.
-            for set in &mut sets {
-                for o in &mut set.objectives {
-                    if matches!(o.kind, ObjectiveKind::Scripted | ObjectiveKind::KillCount)
-                        && o.target == start_context
-                    {
-                        o.target = area.clone();
-                    }
+            // Suppress a substitute trigger only when a playable alternative
+            // reaches the same step. Keep unsupported and authored branches visible.
+            let concrete: Vec<_> = sets
+                .iter()
+                .filter(|s| {
+                    s.objectives.iter().any(|o| !o.optional)
+                        && s.objectives.iter().all(|o| {
+                            o.optional
+                                || !matches!(
+                                    o.kind,
+                                    ObjectiveKind::Scripted | ObjectiveKind::Trigger
+                                )
+                        })
+                })
+                .map(|s| s.next_step)
+                .collect();
+            sets.retain(|s| {
+                !concrete.contains(&s.next_step)
+                    || s.objectives
+                        .iter()
+                        .any(|o| o.kind == ObjectiveKind::Scripted)
+                    || !s.objectives.iter().any(|o| {
+                        !o.optional
+                            && o.kind == ObjectiveKind::Trigger
+                            && !o.approximation.is_empty()
+                    })
+            });
+            for obj in sets.iter().flat_map(|s| &s.objectives) {
+                self.out.stats.objectives += 1;
+                if obj.kind.is_concrete() {
+                    self.out.stats.concrete += 1;
+                    self.out.stats.approximate += usize::from(!obj.approximation.is_empty());
+                } else {
+                    self.out.stats.scripted += 1;
                 }
             }
-            let area = self.bind_scripted_boss(sp, &mut sets, area, &steps, act);
-            *context = area.clone();
+            let area = sets
+                .iter()
+                .flat_map(|s| &s.objectives)
+                .find(|o| !o.optional && !o.area.is_empty())
+                .map_or(here, |o| o.area.clone());
+            for set in &sets {
+                let dest = set
+                    .objectives
+                    .iter()
+                    .find(|o| !o.optional)
+                    .map_or(&area, |o| &o.area);
+                if set.next_step == -1 {
+                    *context = dest.clone();
+                } else {
+                    incoming
+                        .entry(set.next_step)
+                        .or_insert_with(|| dest.clone());
+                }
+            }
             steps.push(Step {
                 id: sp.id,
                 title: sp.title.clone(),
@@ -405,57 +802,6 @@ impl Builder<'_> {
             first_step: plan.first_step,
             steps,
         }
-    }
-
-    /// A scripted step that names a boss of its act (`KillKing` ↔ `SkeletonKing`) is that
-    /// boss's fight: bind it as a kill objective in the boss's area (nearest match first).
-    fn bind_scripted_boss(
-        &mut self,
-        sp: &quests::StepPlan,
-        sets: &mut [ObjectiveSet],
-        area: String,
-        done: &[Step],
-        act: u8,
-    ) -> String {
-        let all_scripted = sets
-            .iter()
-            .flat_map(|s| s.objectives.iter())
-            .all(|o| o.kind == ObjectiveKind::Scripted);
-        if !all_scripted || sets.is_empty() || sets[0].objectives.is_empty() {
-            return area;
-        }
-        let step_tokens = super::resolve::identity_tokens(&sp.name);
-        let already = |id: &str| {
-            done.iter()
-                .flat_map(|s| s.sets.iter().flat_map(|x| x.objectives.iter()))
-                .any(|o| o.kind == ObjectiveKind::KillActor && o.target == id)
-        };
-        let best = self
-            .content
-            .bosses
-            .iter()
-            .filter(|b| {
-                let boss_tokens = super::resolve::identity_tokens(&b.monster.info.name);
-                let named = boss_tokens
-                    .iter()
-                    .any(|t| t.len() >= 4 && step_tokens.contains(t));
-                let same_act = self.graph.get(&b.area_id).is_some_and(|n| n.act == act);
-                named && same_act && !already(&b.monster.id)
-            })
-            .min_by_key(|b| self.places.distance(&area, &b.area_id));
-        if let Some(b) = best {
-            {
-                let o = &mut sets[0].objectives[0];
-                o.kind = ObjectiveKind::KillActor;
-                o.target = b.monster.id.clone();
-                o.needed = 1;
-                o.optional = false;
-                self.out.stats.scripted -= 1;
-                self.out.stats.concrete += 1;
-                return b.area_id.clone();
-            }
-        }
-        area
     }
 
     fn conversations(&mut self) {
@@ -533,12 +879,40 @@ pub fn build_story(
     content: &WorldContent,
     acts: &[u8],
 ) -> StoryBuild {
+    let mut items = HashMap::new();
+    if let Some(rows) = arc
+        .find_sno(SnoGroup::GameBalance as i32, "Items_Quests")
+        .and_then(|id| arc.read_sno_base(id).ok())
+        .and_then(|raw| GameBalance::parse(&raw).ok())
+    {
+        if let GameBalanceTable::Items(rows) = rows.table {
+            items.extend(
+                rows.into_iter()
+                    .filter(|r| r.actor_sno > 0)
+                    .map(|r| (r.hash, r.actor_sno)),
+            );
+        }
+    }
+    let mut fights = HashMap::new();
+    for boss in &content.bosses {
+        if let Ok(raw) = arc.read_sno(boss.quest_range_sno) {
+            for [q, _, end, step] in quests::encounter_ranges(&raw) {
+                if q > 0 && q == end && step >= 0 {
+                    fights
+                        .entry((q, step))
+                        .or_insert_with(|| (boss.monster.id.clone(), boss.area_id.clone()));
+                }
+            }
+        }
+    }
     let mut b = Builder {
+        items,
+        fights,
         arc,
         model,
         graph,
         content,
-        places: Places::build(model, graph),
+        places: Places::build(arc, model, graph),
         conv_cache: BTreeMap::new(),
         out: StoryBuild::default(),
     };
@@ -563,6 +937,51 @@ pub fn build_story(
             }
         }
     }
+    // A discarded server alternative must not leave a clickable dummy marker.
+    let used: std::collections::HashSet<_> = b
+        .out
+        .story
+        .quests
+        .iter()
+        .flat_map(|q| &q.steps)
+        .flat_map(|s| &s.sets)
+        .flat_map(|s| &s.objectives)
+        .filter(|o| {
+            matches!(
+                o.kind,
+                ObjectiveKind::Trigger | ObjectiveKind::CollectItem | ObjectiveKind::Interact
+            )
+        })
+        .flat_map(|o| (0..o.needed.min(256)).map(move |i| (o.area.as_str(), o.gizmo_id(i))))
+        .collect();
+    b.out
+        .gizmos
+        .retain(|g| used.contains(&(g.area_id.as_str(), g.id.clone())));
     b.conversations();
     b.out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opend3_formats::markerset::Marker;
+
+    #[test]
+    fn group_membership_is_typed_and_counted_once_per_marker() {
+        let mut marker = Marker {
+            name: String::new(),
+            marker_type: 0,
+            quat_xyzw: [0.; 4],
+            pos: [0.; 3],
+            sno_group: SnoGroup::Actor as i32,
+            sno_id: 1,
+            scale: 1.,
+            tags: vec![(5, 0x8020e, 0x80000001), (5, 0x8020f, 0x80000001)],
+        };
+        assert_eq!(group_tags(&marker).collect::<Vec<_>>(), [i32::MIN + 1]);
+        marker.tags[1].2 = 42;
+        assert_eq!(group_tags(&marker).collect::<Vec<_>>(), [i32::MIN + 1, 42]);
+        marker.tags[0].0 = 2;
+        assert_eq!(group_tags(&marker).collect::<Vec<_>>(), [42]);
+    }
 }

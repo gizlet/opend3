@@ -221,6 +221,78 @@ impl DataModel {
             .collect()
     }
 
+    // Start IDs are local to a world and are frequently reused. For a missing
+    // arrival, require both directions of the link and the exact source world.
+    fn reciprocal_arrival(&self, world: i32, la: i32) -> Option<&SceneEntry> {
+        let mut found = None;
+        for source in self
+            .scenes
+            .scenes
+            .iter()
+            .filter(|s| !s.variant && s.buildable())
+        {
+            for incoming in source.portals.iter().filter(|p| {
+                p.dest_world == world && p.dest_level_area == la && p.dest_start_id >= 0
+            }) {
+                for target in self.scenes.scenes.iter().filter(|s| {
+                    !s.variant
+                        && s.buildable()
+                        && s.grid.is_none()
+                        && s.starts.iter().any(|st| st.id == incoming.dest_start_id)
+                        && s.portals.iter().any(|back| {
+                            back.dest_start_id >= 0
+                                && self
+                                    .name(back.dest_world)
+                                    .is_some_and(|w| w.eq_ignore_ascii_case(&source.name))
+                                && source.starts.iter().any(|st| st.id == back.dest_start_id)
+                        })
+                }) {
+                    if found.is_some_and(|s: &SceneEntry| s.sno != target.sno) {
+                        return None;
+                    }
+                    found = Some(target);
+                }
+            }
+        }
+        found
+    }
+
+    fn parent_grid(&self, world: i32, la: i32) -> Option<String> {
+        let rec = self.level_areas.get(&la)?;
+        for parent in [rec.parent_sno, rec.parent2_sno] {
+            let Some(name) = self.name(parent) else {
+                continue;
+            };
+            let same_world = self
+                .acts
+                .iter()
+                .any(|act| act.areas.contains(&(world, parent)))
+                || self
+                    .scenes
+                    .portals()
+                    .any(|p| p.dest_world == world && p.dest_level_area == parent);
+            if !same_world {
+                continue;
+            }
+            // The act prefix is absent from scene families.
+            let Some((_, family)) = name.split_once('_') else {
+                continue;
+            };
+            let family = family.to_ascii_lowercase();
+            if self
+                .scenes
+                .family(&family)
+                .iter()
+                .filter(|s| s.grid.is_some() && s.buildable())
+                .count()
+                >= 2
+            {
+                return Some(family);
+            }
+        }
+        None
+    }
+
     /// Resolve a level area to a buildable plan, or `None` when no tileset matches.
     pub fn plan_area(&self, world: i32, la: i32) -> Option<AreaPlan> {
         let mut ranked = self.rank_themes(world, la);
@@ -252,8 +324,42 @@ impl DataModel {
                     .then(a.family.cmp(&b.family))
             });
         }
-        for theme in ranked.into_iter().take(6) {
-            if let Some((kind, tiles)) = self.layout_theme_for(&theme.family, &expected) {
+        // A parent may be reached only by portal. Resolve its exact family directly,
+        // since an unrelated ambient name can crowd it out of the shortlist.
+        if expected.is_empty()
+            && ranked.first().is_some_and(|t| {
+                identity_tokens(self.name(la).unwrap_or_default())
+                    .is_disjoint(&identity_tokens(&t.family))
+            })
+        {
+            if let Some(family) = self.parent_grid(world, la) {
+                ranked.insert(0, ThemeMatch { family, score: 0.0 });
+            }
+        }
+        for mut theme in ranked.into_iter().take(6) {
+            if let Some((mut kind, mut tiles)) = self.layout_theme_for(&theme.family, &expected) {
+                if !expected.is_empty()
+                    && !matches!(kind, AreaLayoutKind::Stitched { .. })
+                    && !tiles.iter().any(|tile| {
+                        self.scenes
+                            .get(tile.scene_sno)
+                            .is_some_and(|s| s.starts.iter().any(|st| expected.contains(&st.id)))
+                    })
+                {
+                    if let Some(scene) = self.reciprocal_arrival(world, la) {
+                        theme = ThemeMatch {
+                            family: scene.family.clone(),
+                            score: 0.0,
+                        };
+                        kind = AreaLayoutKind::Single;
+                        tiles = vec![PlanTile {
+                            scene_sno: scene.sno,
+                            origin: [0.0, 0.0],
+                            exits: scene.nav_exits,
+                            role: scene.role,
+                        }];
+                    }
+                }
                 let id = self
                     .name(la)
                     .unwrap_or("area")
@@ -295,7 +401,12 @@ impl DataModel {
         let grid: Vec<&SceneEntry> = own
             .iter()
             .copied()
-            .filter(|s| s.grid.is_some() && s.buildable())
+            // A narrow bridge can carry the only arrival marker. Keep such a tile
+            // alongside its grid when its walkable region reaches a real border.
+            .filter(|s| {
+                s.grid.is_some()
+                    && (s.buildable() || (has_start(s) && s.appearance_sno > 0 && s.nav_exits != 0))
+            })
             .collect();
         if grid.len() >= 2 {
             let min_e = grid.iter().map(|s| s.grid.unwrap().0).min().unwrap();
@@ -310,7 +421,7 @@ impl DataModel {
                 let (w, h) = s.world_size();
                 tiles.push(PlanTile {
                     scene_sno: s.sno,
-                    origin: [(so - min_s) as f32 * h, (e - min_e) as f32 * w],
+                    origin: [(so - min_s) as f32 * w, (e - min_e) as f32 * h],
                     exits: s.nav_exits,
                     role: s.role,
                 });
@@ -343,7 +454,7 @@ impl DataModel {
                     scene_sno: s.sno,
                     origin: [0.0, 0.0],
                     exits: if s.name_exits & s.nav_exits != 0 {
-                        s.name_exits
+                        s.name_exits & s.nav_exits
                     } else {
                         s.nav_exits
                     },

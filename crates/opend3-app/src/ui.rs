@@ -8,8 +8,8 @@ use opend3_render::hud::HudRenderer;
 use opend3_render::math::{project_to_screen, Mat4};
 use opend3_sim::combat::{CombatWorld, SoundEvent, WorldPropKind};
 use opend3_sim::items::{
-    roll_vendor_stock, CraftRecipe, DropKind, EquipSlot, ItemCompareDelta, ItemInstance,
-    BACKPACK_CAPACITY, EQUIP_SLOT_COUNT,
+    CraftRecipe, DropKind, EquipSlot, ItemCompareDelta, ItemInstance, BACKPACK_CAPACITY,
+    EQUIP_SLOT_COUNT,
 };
 use opend3_sim::quest::{LoreEntry, QuestLog};
 use opend3_sim::skills::{rune_modifier, HeroClass, PassiveSpec, ACTIVE_SKILL_SLOTS};
@@ -65,6 +65,7 @@ pub struct UiState {
     pub pending_area_teleport: Option<String>,
     pub pending_new_game_intro: Option<HeroClass>,
     pub world_nodes: Vec<PackedWorldNode>,
+    pub journal_lengths: [usize; 2],
     rng: u64,
 }
 
@@ -86,6 +87,7 @@ impl UiState {
             pending_area_teleport: None,
             pending_new_game_intro: None,
             world_nodes: Vec::new(),
+            journal_lengths: [0; 2],
             rng: 0x517C_C1B7_2722_0A95,
         }
     }
@@ -100,7 +102,7 @@ impl UiState {
         self.cursor = 0;
         self.confirm_new_game = false;
         if panel == UiPanel::Merchant && self.vendor_level != world.hero.level {
-            self.vendor_stock = roll_vendor_stock(
+            self.vendor_stock = world.drop_policy.roll_vendor_stock(
                 &mut self.rng,
                 world.hero.level,
                 &world.item_templates,
@@ -153,7 +155,7 @@ impl UiState {
         let cols: i32 = match (self.panel, self.tab) {
             (UiPanel::Blacksmith, 0) | (UiPanel::Merchant, 1) => 4,
             (UiPanel::Inventory, 2) => 2,
-            (UiPanel::WorldMap, _) if self.world_nodes.len() > 4 => 2,
+            (UiPanel::WorldMap, _) => 2,
             _ => 1,
         };
         let next = if self.panel == UiPanel::Title {
@@ -229,7 +231,11 @@ impl UiState {
                 let slot = WHEEL_SLOTS[self.wheel_slot % WHEEL_SLOTS.len()];
                 let matches = bag_indices_for_slot(world, slot);
                 if let Some(&bag_idx) = matches.get(self.cursor) {
-                    if let Some(name) = world.hero.inventory.equip_from_bag(bag_idx) {
+                    if let Some(name) = world
+                        .hero
+                        .inventory
+                        .equip_from_bag_at_level(bag_idx, world.hero.level)
+                    {
                         world.hero.recompute_stats(&world.exp_table);
                         world.sound_events.push(SoundEvent::ItemEquip);
                         world.push_toast(format!("已装备：{name}"), [0.95, 0.85, 0.45, 1.0]);
@@ -244,7 +250,11 @@ impl UiState {
                 }
             }
             (UiPanel::Inventory, 2) => {
-                if let Some(name) = world.hero.inventory.equip_from_bag(self.cursor) {
+                if let Some(name) = world
+                    .hero
+                    .inventory
+                    .equip_from_bag_at_level(self.cursor, world.hero.level)
+                {
                     world.hero.recompute_stats(&world.exp_table);
                     world.sound_events.push(SoundEvent::ItemEquip);
                     world.push_toast(format!("已装备：{name}"), [0.95, 0.85, 0.45, 1.0]);
@@ -396,10 +406,9 @@ impl UiState {
             (UiPanel::Skills, 0) => world.hero.skill_pool.len(),
             (UiPanel::Skills, 1) => world.hero.passive_pool.len(),
             (UiPanel::Skills, 2) => HeroClass::ALL.len(),
-            (UiPanel::Quests, 0) => 7,
-            (UiPanel::Quests, 1) => 5,
+            (UiPanel::Quests, 0 | 1) => self.journal_lengths[self.tab as usize],
             (UiPanel::Title, _) => HeroClass::ALL.len(),
-            (UiPanel::WorldMap, _) => self.world_nodes.len().max(4),
+            (UiPanel::WorldMap, _) => self.world_nodes.len(),
             _ => 0,
         }
     }
@@ -1319,8 +1328,14 @@ pub fn draw_modal_panel(
             right_w - 16.0 * scale,
             sc * 0.82,
             &format!(
-                "{}\n宝石: {}",
-                ui.recipes.get(ui.cursor).map_or("", |r| r.name.as_str()),
+                "{}\n宝石  {}",
+                ui.recipes
+                    .get(ui.cursor)
+                    .map_or_else(String::new, |r| format!(
+                        "{}\n{}",
+                        r.name,
+                        recipe_cost(r, world)
+                    )),
                 if gems.is_empty() {
                     "无".to_string()
                 } else {
@@ -1339,14 +1354,13 @@ pub fn draw_modal_panel(
                 rgba_u8(r.rarity.color_rgba()),
             );
             iy += 18.0 * scale;
-            hud.text(
+            draw_wrapped_text(
+                hud,
                 right_x + 8.0 * scale,
                 iy,
+                right_w - 16.0 * scale,
                 sc * 0.82,
-                &format!(
-                    "消耗: {} 金币 / {} 零件 / {} 奥尘 / {} 水晶",
-                    r.gold_cost, r.parts_cost, r.dust_cost, r.crystal_cost
-                ),
+                &recipe_cost(r, world),
                 [226, 208, 168, 255],
             );
         }
@@ -1885,8 +1899,11 @@ fn draw_recipe_list(
     sc: f32,
 ) {
     let rh = 28.0 * (sc / 0.72);
-    for (i, r) in recipes.iter().enumerate() {
-        let ry = y + i as f32 * (rh + 4.0);
+    let first = cursor
+        .saturating_sub(3)
+        .min(recipes.len().saturating_sub(7));
+    for (i, r) in recipes.iter().enumerate().skip(first).take(7) {
+        let ry = y + (i - first) as f32 * (rh + 4.0);
         let sel = i == cursor;
         let col = rgba_u8(r.rarity.color_rgba());
         hud.rect(
@@ -2635,25 +2652,31 @@ fn draw_world_map(
         mx + 12.0 * scale,
         my + 8.0 * scale,
         sc * 1.05,
-        "第一幕 · 崔斯特姆",
+        &ui.world_nodes
+            .get(ui.cursor)
+            .map(|n| {
+                format!(
+                    "第 {} 幕 · {} / {}",
+                    n.act,
+                    ui.cursor + 1,
+                    ui.world_nodes.len()
+                )
+            })
+            .unwrap_or_default(),
         [244, 208, 118, 255],
     );
     hud.text(
         mx + mw * 0.64,
         my + 8.0 * scale,
         sc * 0.88,
-        "后续扩展（M10 规划）",
+        "当前目标",
         [132, 128, 122, 210],
     );
     hud.rect(mx + mw * 0.60, my + 12.0, 1.0, mh - 24.0, [74, 62, 44, 160]);
 
-    let q_hint_title = qlog
-        .current_step()
-        .map(|s| area_title(&s.area))
-        .unwrap_or_default();
-    let q_hint = q_hint_title.as_str();
+    let q_hint = qlog.step_area();
     let has_dynamic = !ui.world_nodes.is_empty();
-    let cols = if has_dynamic { 2usize } else { 1usize };
+    let cols = 2usize;
     let left_pad = 12.0 * scale;
     let gap_x = 12.0 * scale;
     let gap_y = 10.0 * scale;
@@ -2661,18 +2684,33 @@ fn draw_world_map(
     let top_y = my + 34.0 * scale;
 
     if has_dynamic {
-        let rows = ui.world_nodes.len().div_ceil(cols).max(1);
+        let total_rows = ui.world_nodes.len().div_ceil(cols);
+        let rows = total_rows.min(
+            ((mh - 46.0 * scale + gap_y) / (34.0 * scale + gap_y))
+                .floor()
+                .max(1.0) as usize,
+        );
+        let first = (ui.cursor / cols)
+            .saturating_sub(rows / 2)
+            .min(total_rows - rows)
+            * cols;
         let bw = (left_w - gap_x * (cols as f32 - 1.0)) / cols as f32;
         let bh = ((mh - 46.0 * scale - gap_y * (rows as f32 - 1.0)) / rows as f32)
             .clamp(34.0 * scale, 52.0 * scale);
-        for (i, node) in ui.world_nodes.iter().enumerate() {
-            let r = i / cols;
+        for (i, node) in ui
+            .world_nodes
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(cols * rows)
+        {
+            let r = (i - first) / cols;
             let c = i % cols;
             let bx = mx + left_pad + c as f32 * (bw + gap_x);
             let by = top_y + r as f32 * (bh + gap_y);
             let sel = i == ui.cursor;
             let is_cur = world.area_id == node.id;
-            let has_q = !q_hint.is_empty() && node.title == q_hint;
+            let has_q = node.id == q_hint;
             let bg = if sel {
                 [68, 46, 22, 245]
             } else if is_cur {
@@ -2721,32 +2759,40 @@ fn draw_world_map(
         }
     }
 
-    let stubs = [
-        ("第二幕 · 卡尔蒂姆", "未解锁 (M10)", 0.24),
-        ("第三幕 · 戍卫要塞", "未解锁 (M10)", 0.42),
-        ("第四幕 · 至高天", "未解锁 (M10)", 0.60),
-        ("奈非天秘境", "未解锁 (M10)", 0.78),
-    ];
-    let sbw = (mw * 0.34).min(148.0 * scale);
-    let sbh = 36.0 * scale;
-    for &(name, desc, fy) in &stubs {
-        let bx = mx + mw * 0.80 - sbw * 0.5;
-        let by = my + mh * fy - sbh * 0.5;
-        hud.rect(bx, by, sbw, sbh, [18, 18, 20, 170]);
-        hud.rect_outline(bx, by, sbw, sbh, 1.0, [68, 66, 64, 150]);
-        hud.text(
-            bx + 7.0 * scale,
-            by + 5.0 * scale,
-            sc * 0.82,
-            name,
-            [124, 122, 118, 200],
+    if let Some(q) = qlog.active_quest() {
+        let body = format!("{}\n{}\n{}", q.title, area_title(q_hint), qlog.step_label());
+        draw_wrapped_text(
+            hud,
+            mx + mw * 0.64,
+            top_y,
+            mw * 0.32,
+            sc * 0.87,
+            &body,
+            [243, 208, 146, 255],
         );
-        hud.text(
-            bx + 7.0 * scale,
-            by + 20.0 * scale,
-            sc * 0.64,
-            desc,
-            [108, 106, 102, 190],
+    }
+    if let Some(n) = ui.world_nodes.get(ui.cursor) {
+        let details = format!(
+            "{}\n{}",
+            truncate_chars(&n.title, 14),
+            if n.is_hub {
+                "城镇中心"
+            } else if n.is_drlg {
+                "随机地牢"
+            } else if n.is_town {
+                "安全区域"
+            } else {
+                "野外"
+            }
+        );
+        draw_wrapped_text(
+            hud,
+            mx + mw * 0.64,
+            my + mh - 53.0 * scale,
+            mw * 0.32,
+            sc * 0.86,
+            &details,
+            [170, 209, 220, 255],
         );
     }
 
@@ -2774,8 +2820,11 @@ fn draw_quest_steps_list(
     let rh = 28.0 * unit;
     if let Some(q) = qlog.active_quest() {
         let cur_idx = qlog.step_index();
-        for (i, step) in q.steps.iter().enumerate() {
-            let ry = y + i as f32 * (rh + 4.0);
+        let first = cursor
+            .saturating_sub(3)
+            .min(q.steps.len().saturating_sub(7));
+        for (i, step) in q.steps.iter().enumerate().skip(first).take(7) {
+            let ry = y + (i - first) as f32 * (rh + 4.0);
             let sel = i == cursor;
             let done = i < cur_idx;
             let cur = i == cur_idx;
@@ -2842,8 +2891,9 @@ fn draw_lore_list(
 ) {
     let unit = sc / 0.72;
     let rh = 32.0 * unit;
-    for (i, l) in lore.iter().enumerate() {
-        let ry = y + i as f32 * (rh + 5.0);
+    let first = cursor.saturating_sub(2).min(lore.len().saturating_sub(6));
+    for (i, l) in lore.iter().enumerate().skip(first).take(6) {
+        let ry = y + (i - first) as f32 * (rh + 5.0);
         let sel = i == cursor;
         hud.rect(
             x,
@@ -4117,36 +4167,43 @@ fn area_title(id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
-/// Blacksmith recipes the hero can use: for each slot and rarity, the highest-level recipe
-/// unlocked at `hero_level` (the lowest one when none is unlocked yet).
+/// Preserve distinct recipes of the same slot and rarity. Locked rows are not actions.
 pub(crate) fn available_recipes(
     all: &[CraftRecipe],
     hero_level: u32,
     artisan: u8,
 ) -> Vec<CraftRecipe> {
-    let mut best: std::collections::BTreeMap<(u8, u8), &CraftRecipe> = Default::default();
-    for r in all.iter().filter(|r| r.artisan == artisan) {
-        let key = (r.slot as u8, r.rarity as u8);
-        let unlocked = r.level as u32 <= hero_level.max(1);
-        match best.get(&key) {
-            None => {
-                best.insert(key, r);
-            }
-            Some(b) => {
-                let b_unlocked = b.level as u32 <= hero_level.max(1);
-                let better = match (unlocked, b_unlocked) {
-                    (true, false) => true,
-                    (true, true) => r.level > b.level,
-                    (false, false) => r.level < b.level,
-                    (false, true) => false,
-                };
-                if better {
-                    best.insert(key, r);
-                }
-            }
-        }
-    }
-    best.into_values().cloned().collect()
+    let mut unlocked: Vec<_> = all
+        .iter()
+        .filter(|r| r.artisan == artisan && u32::from(r.level) <= hero_level)
+        .cloned()
+        .collect();
+    unlocked.sort_by_key(|r| (std::cmp::Reverse(r.level), r.slot as u8, r.rarity as u8));
+    unlocked
+}
+
+fn recipe_cost(r: &CraftRecipe, world: &CombatWorld) -> String {
+    [
+        (r.gold_cost, "金币"),
+        (r.parts_cost, "零件"),
+        (r.dust_cost, "奥尘"),
+        (r.crystal_cost, "水晶"),
+        (r.soul_cost, "遗忘之魂"),
+        (r.breath_cost, "死亡之息"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, label)| format!("{label}×{n}"))
+    .chain(r.equipment_cost.iter().map(|(id, n)| {
+        let name = world
+            .item_templates
+            .iter()
+            .find(|t| &t.id == id)
+            .map_or(id.as_str(), |t| t.name.as_str());
+        format!("消耗装备 {name}×{n}")
+    }))
+    .collect::<Vec<_>>()
+    .join(" / ")
 }
 
 /// Jeweler panel rows: tab 0 lists equipped items with open sockets (`socket:<slot>`),
@@ -4165,10 +4222,12 @@ pub(crate) fn jeweler_rows(world: &CombatWorld, tab: u8) -> Vec<CraftRecipe> {
         soul_cost: 0,
         breath_cost: 0,
         gem_cost: Vec::new(),
+        equipment_cost: Vec::new(),
         artisan: 1,
         level: 1,
         result: String::new(),
         fixed_affixes: Vec::new(),
+        random_affixes: 0,
     };
     let gem_name = |id: &str| {
         world
@@ -4199,15 +4258,18 @@ pub(crate) fn jeweler_rows(world: &CombatWorld, tab: u8) -> Vec<CraftRecipe> {
             .gem_recipes
             .iter()
             .enumerate()
-            .filter(|(_, r)| inv.gem_count(&r.from) > 0)
+            .filter(|(_, r)| inv.gem_count(&r.from) > 0 && u32::from(r.level) <= world.hero.level)
             .map(|(i, r)| {
-                row(
+                let mut display = row(
                     format!("combine:{i}"),
                     format!("{}×{} → {}", gem_name(&r.from), r.count, gem_name(&r.to)),
                     EquipSlot::Amulet,
                     opend3_sim::items::ItemRarity::Magic,
                     r.gold,
-                )
+                );
+                display.breath_cost = r.breath_cost;
+                display.level = r.level;
+                display
             })
             .collect();
         // Jewelry the jeweler crafts from data (rings / amulets with gem costs).
@@ -4239,26 +4301,26 @@ impl UiState {
         let res = if let Some(s) = r.id.strip_prefix("socket:") {
             let slot = s.parse().ok().and_then(EquipSlot::from_u8);
             match slot {
-                Some(slot) => {
-                    let (gems, tpls) = (world.gem_defs.clone(), world.item_templates.clone());
-                    world
-                        .hero
-                        .inventory
-                        .socket_best_gem(slot, &gems, &tpls)
-                        .map(|g| format!("镶嵌成功：{g}"))
-                }
+                Some(slot) => world
+                    .hero
+                    .inventory
+                    .socket_best_gem(slot, &world.gem_defs, &world.item_templates)
+                    .map(|g| format!("镶嵌成功：{g}")),
                 None => Err("无效部位"),
             }
         } else if let Some(id) = r.id.strip_prefix("craft:") {
             match world.craft_recipes.iter().find(|c| c.id == id).cloned() {
-                Some(rc) => {
-                    let (tpls, affixes) = (world.item_templates.clone(), world.affix_defs.clone());
-                    world
-                        .hero
-                        .inventory
-                        .craft(&rc, world.hero.level, &tpls, &affixes, &mut self.rng)
-                        .map(|it| format!("制作成功：{}", it.display_name()))
-                }
+                Some(rc) => world
+                    .hero
+                    .inventory
+                    .craft(
+                        &rc,
+                        world.hero.level,
+                        &world.item_templates,
+                        &world.affix_defs,
+                        &mut self.rng,
+                    )
+                    .map(|it| format!("制作成功：{}", it.display_name())),
                 None => Err("无效配方"),
             }
         } else if let Some(i) = r.id.strip_prefix("combine:") {
@@ -4270,7 +4332,7 @@ impl UiState {
                 Some(rc) => world
                     .hero
                     .inventory
-                    .combine_gems(&rc)
+                    .combine_gems_at_level(&rc, world.hero.level, rc.level)
                     .map(|_| format!("合成成功：{}", r.name)),
                 None => Err("无效配方"),
             }

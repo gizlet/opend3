@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use opend3_formats::scene::NavGridSquare;
 use opend3_formats::world_data::{
     exit_delta, opposite_exit, SceneRole, EXIT_E, EXIT_N, EXIT_S, EXIT_W,
 };
@@ -109,7 +110,7 @@ pub fn generate_dungeon(
     let want = target_rooms.clamp(1, 16);
     for attempt in 0..32u64 {
         let derived = seed.wrapping_add(attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        if let Some(layout) = try_generate(pool, derived, want) {
+        if let Some(layout) = try_generate(pool, derived, want, &[]) {
             if layout.placements.len() >= want.min(2) || pool.len() == 1 {
                 return Ok(layout);
             }
@@ -166,7 +167,190 @@ fn pick_entrance(pool: &[DrlgTileDef], rng: &mut Rng) -> usize {
     rng.usize(pool.len())
 }
 
-fn try_generate(pool: &[DrlgTileDef], seed: u64, want: usize) -> Option<DrlgLayout> {
+/// All portals and the spawn can use these walkable positions, indexed like `placements`.
+#[derive(Clone, Debug)]
+pub struct ConnectedDungeon {
+    pub layout: DrlgLayout,
+    pub centers: Vec<[f32; 3]>,
+}
+
+/// Only the outermost cells of one four-connected region may advertise exits.
+/// Offsets along opposite borders use the same axis, so no mirroring is needed.
+#[derive(Default)]
+pub struct TileConnectivity {
+    edges: [Vec<usize>; 4],
+    center: [f32; 3],
+}
+
+impl TileConnectivity {
+    pub fn from_squares(width: usize, height: usize, squares: &[NavGridSquare]) -> Self {
+        if width == 0 || height == 0 || width.checked_mul(height) != Some(squares.len()) {
+            return Self::default();
+        }
+        let mut seen = vec![false; squares.len()];
+        let mut region = Vec::new();
+        let mut largest = Vec::new();
+        for i in 0..squares.len() {
+            if seen[i] || !squares[i].is_walkable() {
+                continue;
+            }
+            seen[i] = true;
+            region.clear();
+            region.push(i);
+            let mut k = 0;
+            while k < region.len() {
+                let j = region[k];
+                k += 1;
+                let mut visit = |n: usize| {
+                    if !seen[n] && squares[n].is_walkable() {
+                        seen[n] = true;
+                        region.push(n);
+                    }
+                };
+                if j % width > 0 {
+                    visit(j - 1);
+                }
+                if j % width + 1 < width {
+                    visit(j + 1);
+                }
+                if j >= width {
+                    visit(j - width);
+                }
+                if j + width < squares.len() {
+                    visit(j + width);
+                }
+            }
+            if region.len() > largest.len() {
+                std::mem::swap(&mut region, &mut largest);
+            }
+        }
+        let mut out = Self::default();
+        let mut nearest = f32::INFINITY;
+        for j in largest {
+            let (x, y) = (j % width, j / width);
+            if x == 0 {
+                out.edges[0].push(y);
+            }
+            if y + 1 == height {
+                out.edges[1].push(x);
+            }
+            if x + 1 == width {
+                out.edges[2].push(y);
+            }
+            if y == 0 {
+                out.edges[3].push(x);
+            }
+            let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let d = (cx - width as f32 * 0.5).powi(2) + (cy - height as f32 * 0.5).powi(2);
+            if d < nearest {
+                nearest = d;
+                out.center = [cx * NAV_CELL_SIZE, cy * NAV_CELL_SIZE, squares[j].height];
+            }
+        }
+        for edge in &mut out.edges {
+            edge.sort_unstable();
+        }
+        out
+    }
+
+    pub fn exit_mask(&self) -> u8 {
+        self.edges.iter().enumerate().fold(0, |mask, (i, edge)| {
+            if edge.is_empty() {
+                mask
+            } else {
+                mask | CARDINALS[i]
+            }
+        })
+    }
+
+    fn joins(&self, bit: u8, other: &Self) -> bool {
+        let side = bit.trailing_zeros() as usize;
+        let opposite = &other.edges[(side + 2) % 4];
+        self.edges[side]
+            .iter()
+            .any(|offset| opposite.binary_search(offset).is_ok())
+    }
+}
+
+/// Build a layout using the actual NavGrid of each pool entry, including on older packs.
+/// The lookup returns `(width, height, squares)` in cells. Reject a disconnected pool
+/// instead of returning a single room for a multi-room request.
+pub fn generate_connected_dungeon<S: AsRef<[NavGridSquare]>>(
+    pool: &[DrlgTileDef],
+    seed: u64,
+    target_rooms: usize,
+    lookup: impl Fn(&DrlgTileDef) -> Result<(usize, usize, S), String>,
+) -> Result<ConnectedDungeon, String> {
+    let mut defs = pool.to_vec();
+    let mut profiles = Vec::with_capacity(pool.len());
+    let mut side = 0;
+    for t in &mut defs {
+        let (w, h, squares) = lookup(t)?;
+        let squares = squares.as_ref();
+        if w == 0 || w != h || (side != 0 && side != w) || w.checked_mul(h) != Some(squares.len()) {
+            return Err(format!(
+                "invalid or inconsistent nav dimensions for {}",
+                t.area_key
+            ));
+        }
+        side = w;
+        let profile = TileConnectivity::from_squares(w, h, squares);
+        t.exit_mask &= profile.exit_mask();
+        profiles.push(profile);
+    }
+    for (i, t) in defs.iter_mut().enumerate() {
+        for bit in CARDINALS {
+            let opp = opposite_exit(bit);
+            if t.exit_mask & bit != 0
+                && !pool.iter().enumerate().any(|(j, other)| {
+                    other.exit_mask & opp != 0 && profiles[i].joins(bit, &profiles[j])
+                })
+            {
+                t.exit_mask &= !bit;
+            }
+        }
+    }
+    if !defs.iter().any(|t| t.exit_mask != 0) {
+        return Err("no matching walkable DRLG borders".into());
+    }
+    let want = target_rooms.clamp(1, 16);
+    let mut best = None;
+    for attempt in 0..32u64 {
+        let derived = seed.wrapping_add(attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        if let Some(layout) = try_generate(&defs, derived, want, &profiles) {
+            let count = layout.placements.len();
+            if count >= want.min(2)
+                && best
+                    .as_ref()
+                    .is_none_or(|b: &DrlgLayout| count > b.placements.len())
+            {
+                best = Some(layout);
+                if count == want {
+                    break;
+                }
+            }
+        }
+    }
+    let layout = best
+        .ok_or("no connected multi-room DRLG layout")?
+        .with_tile_size(side as f32 * NAV_CELL_SIZE);
+    let centers = layout
+        .placements
+        .iter()
+        .map(|p| {
+            let [x, y, z] = profiles[p.pool_idx].center;
+            [p.origin_x + x, p.origin_y + y, z]
+        })
+        .collect();
+    Ok(ConnectedDungeon { layout, centers })
+}
+
+fn try_generate(
+    pool: &[DrlgTileDef],
+    seed: u64,
+    want: usize,
+    profiles: &[TileConnectivity],
+) -> Option<DrlgLayout> {
     let mut rng = Rng::new(seed);
     let mut grid: HashMap<(i32, i32), usize> = HashMap::new(); // (gx, gy) -> pool_idx
     let mut roles: HashMap<(i32, i32), SceneRole> = HashMap::new();
@@ -205,6 +389,17 @@ fn try_generate(pool: &[DrlgTileDef], seed: u64, want: usize) -> Option<DrlgLayo
             prefer_cap,
             &used_counts,
             &mut rng,
+            |i| {
+                profiles.is_empty()
+                    || CARDINALS.into_iter().all(|bit| {
+                        if req_open & bit == 0 {
+                            return true;
+                        }
+                        let (dx, dy) = exit_delta(bit);
+                        let j = grid[&(cx + dx, cy + dy)];
+                        profiles[i].joins(bit, &profiles[j])
+                    })
+            },
         ) else {
             continue;
         };
@@ -359,6 +554,7 @@ fn pick_tile(
     prefer_cap: bool,
     used: &HashMap<usize, usize>,
     rng: &mut Rng,
+    compatible: impl Fn(usize) -> bool,
 ) -> Option<usize> {
     let mut strict = Vec::new();
     let mut relaxed = Vec::new();
@@ -366,7 +562,7 @@ fn pick_tile(
         if t.role == SceneRole::Filler || t.role == SceneRole::Entrance {
             continue;
         }
-        if (t.exit_mask & req_open) != req_open {
+        if (t.exit_mask & req_open) != req_open || !compatible(i) {
             continue;
         }
         if (t.exit_mask & req_closed) == 0 {
@@ -383,7 +579,11 @@ fn pick_tile(
         // Fallback: allow Entrance tiles too if they satisfy req_open.
         pool.iter()
             .enumerate()
-            .filter(|(_, t)| t.role != SceneRole::Filler && (t.exit_mask & req_open) == req_open)
+            .filter(|(i, t)| {
+                t.role != SceneRole::Filler
+                    && (t.exit_mask & req_open) == req_open
+                    && compatible(*i)
+            })
             .map(|(i, _)| i)
             .collect()
     };
@@ -424,49 +624,32 @@ fn pick_tile(
 }
 
 /// Check whether `goal` is reachable from `start` over actual stitched `NavWorld` walkable cells.
-/// Uses a `step`-cell stride BFS (`step = 2` = 5.0 units) for speed and falls back to `step = 1`.
+/// Every edge traverses exactly one cardinal cell. A coarse stride can cross a wall,
+/// and a fixed visit limit can reject a perfectly valid large layout.
 pub fn verify_nav_connected(nav: &NavWorld, start: [f32; 2], goal: [f32; 2]) -> bool {
-    if nav.tiles.is_empty() {
+    if !start.into_iter().chain(goal).all(f32::is_finite)
+        || !nav.is_walkable(start[0], start[1])
+        || !nav.is_walkable(goal[0], goal[1])
+    {
         return false;
     }
-    bfs_nav(nav, start, goal, 2) || bfs_nav(nav, start, goal, 1)
-}
-
-fn bfs_nav(nav: &NavWorld, start: [f32; 2], goal: [f32; 2], step: i32) -> bool {
-    let cell = NAV_CELL_SIZE * step as f32;
-    let to_key = |p: [f32; 2]| -> (i32, i32) {
-        ((p[0] / cell).floor() as i32, (p[1] / cell).floor() as i32)
-    };
-    let to_world =
-        |k: (i32, i32)| -> [f32; 2] { [(k.0 as f32 + 0.5) * cell, (k.1 as f32 + 0.5) * cell] };
-    let s = to_key(start);
-    let g = to_key(goal);
-    if s == g {
-        return true;
-    }
-    let mut visited = HashSet::with_capacity(4096);
-    let mut q = VecDeque::with_capacity(1024);
-    visited.insert(s);
-    q.push_back(s);
-    let max_visits = if step == 1 { 45_000 } else { 15_000 };
-    while let Some((x, y)) = q.pop_front() {
-        if visited.len() > max_visits {
-            return false;
+    let key = |p: [f32; 2]| p.map(|v| (v / NAV_CELL_SIZE).floor() as i32);
+    let start = key(start);
+    let goal = key(goal);
+    let mut seen = HashSet::from([start]);
+    let mut queue = VecDeque::from([start]);
+    while let Some([x, y]) = queue.pop_front() {
+        if [x, y] == goal {
+            return true;
         }
         for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-            let nk = (x + dx, y + dy);
-            if nk == g
-                || ((nk.0 - g.0).abs() + (nk.1 - g.1).abs() <= 1
-                    && nav.is_walkable(to_world(nk)[0], to_world(nk)[1]))
-            {
-                return true;
-            }
-            if !visited.insert(nk) {
+            let next = [x + dx, y + dy];
+            if !seen.insert(next) {
                 continue;
             }
-            let wp = to_world(nk);
-            if nav.is_walkable(wp[0], wp[1]) {
-                q.push_back(nk);
+            let [wx, wy] = next.map(|v| (v as f32 + 0.5) * NAV_CELL_SIZE);
+            if nav.is_walkable(wx, wy) {
+                queue.push_back(next);
             }
         }
     }
@@ -476,6 +659,56 @@ fn bfs_nav(nav: &NavWorld, start: [f32; 2], goal: [f32; 2], step: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cells(rows: &[&str]) -> Vec<NavGridSquare> {
+        rows.iter()
+            .flat_map(|row| row.bytes())
+            .map(|b| NavGridSquare {
+                flags: u16::from(b == b'.'),
+                height: 0.0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rejects_thin_walls_and_blocked_endpoints() {
+        let nav = NavWorld {
+            tiles: vec![crate::NavTile {
+                origin_x: 0.,
+                origin_y: 0.,
+                squares_x: 5,
+                squares_y: 2,
+                squares: cells(&["..#..", "..#.."]),
+            }],
+        };
+        let (a, wall, b) = ([1., 1.], [6., 1.], [11., 1.]);
+        assert!(!verify_nav_connected(&nav, a, b));
+        assert!(!verify_nav_connected(&nav, wall, wall));
+        assert!(!verify_nav_connected(&nav, [4., 1.], wall));
+        assert!(!verify_nav_connected(&nav, wall, [4., 1.]));
+        assert!(verify_nav_connected(&nav, a, [4., 4.]));
+    }
+
+    #[test]
+    fn borders_need_aligned_cells_in_one_region() {
+        let mut pool = sample_pool();
+        pool.truncate(2);
+        pool[0].exit_mask = EXIT_S;
+        pool[1].exit_mask = EXIT_N;
+        let left = cells(&["####", "....", "####", "###."]);
+        let right = cells(&["####", "####", "####", "...."]);
+        let run = |second: &[NavGridSquare]| {
+            generate_connected_dungeon(&pool, 1, 2, |t| {
+                Ok((4, 4, if t.scene_sno == 1 { &left[..] } else { second }))
+            })
+        };
+        assert!(run(&right).is_err());
+        let d = run(&left).unwrap();
+        assert_eq!(d.layout.placements.len(), 2);
+        assert_eq!(d.layout.placements[1].origin_x, 4.0 * NAV_CELL_SIZE);
+        assert_eq!(d.centers[0][1], d.centers[1][1]);
+        assert!(d.centers[0][0] < d.centers[1][0]);
+    }
 
     fn sample_pool() -> Vec<DrlgTileDef> {
         vec![

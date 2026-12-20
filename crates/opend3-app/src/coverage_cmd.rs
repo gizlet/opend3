@@ -3,8 +3,12 @@
 use std::time::Instant;
 
 use opend3_formats::casc::CascArchive;
-use opend3_pack::model::coverage::{act_coverage, render_json, render_text, CoverageSpec};
+use opend3_pack::model::coverage::{
+    act_coverage, map_coverage, objective_categories, render_map_text, render_report_json,
+    render_text, CoverageSpec,
+};
 use opend3_pack::model::DataModel;
+use opend3_pack::{PackOptions, PackProfile};
 
 use crate::coverage_cmd_dump::dump_power;
 use crate::Opts;
@@ -16,7 +20,7 @@ pub(crate) fn run_coverage(arc: &CascArchive, opts: &Opts) -> Result<(), String>
     let t0 = Instant::now();
     let model = DataModel::build(arc);
     eprintln!(
-        "Indexed {} scenes, {} acts, {} worlds in {:.1}s",
+        "Indexed {} scenes, {} acts, {} act/portal worlds in {:.1}s",
         model.scenes.scenes.len(),
         model.acts.len(),
         model.worlds.len(),
@@ -27,14 +31,31 @@ pub(crate) fn run_coverage(arc: &CascArchive, opts: &Opts) -> Result<(), String>
         Some(a) => vec![a],
         None => model.acts.iter().map(|a| a.number).collect(),
     };
-    let rows: Vec<_> = acts
+    if acts
         .iter()
-        .map(|&a| act_coverage(arc, &model, a, &spec))
-        .collect();
-    if opts.verbose {
-        if let Some(a) = opts.act {
-            let g = model.area_graph(&[a]);
-            let c = opend3_pack::model::content::build_content(arc, &model, &g, 6);
+        .any(|n| !model.acts.iter().any(|a| a.number == *n))
+    {
+        return Err("unknown campaign act".into());
+    }
+    let selected = model.area_graph(&acts);
+    let map = map_coverage(arc, &model, &selected);
+    let cap = PackOptions::for_profile(PackProfile::Rk3326).monsters_per_area;
+    let mut rows = Vec::new();
+    for &a in &acts {
+        let mut row = act_coverage(arc, &model, a, &spec);
+        // Compile against the same per-act graph and content as pack --split-acts.
+        let per_act;
+        let g = if acts.len() == 1 {
+            &selected
+        } else {
+            per_act = model.area_graph(&[a]);
+            &per_act
+        };
+        let c = opend3_pack::model::content::build_content(arc, &model, g, cap);
+        let st = opend3_pack::model::story::build_story(arc, &model, g, &c, &[a]);
+        row.categories.extend(objective_categories(&st.story));
+        rows.push(row);
+        if opts.verbose && !opts.json && opts.act.is_some() {
             println!(
                 "== A{a} content: {} monster kinds, {} bosses",
                 c.monsters.len(),
@@ -98,23 +119,26 @@ pub(crate) fn run_coverage(arc: &CascArchive, opts: &Opts) -> Result<(), String>
     }
     let eco = opend3_pack::model::items::build_economy(arc);
     if opts.json {
-        println!("{}", render_json(&rows));
+        println!("{}", render_report_json(&rows, &map, &eco.coverage));
     } else {
+        print!("{}", render_map_text(&map, opts.verbose));
         print!("{}", render_text(&rows, opts.verbose));
         println!(
-            "economy (all acts): {} items, {} affixes, {} recipes",
+            "economy (all acts): {} items, {} affixes, {} recipes (equipment + gems), offline drop weights",
             eco.items.len(),
             eco.affixes.len(),
-            eco.recipes.len()
+            eco.recipes.len() + eco.gem_recipes.len()
         );
         for c in &eco.coverage {
             if c.name
                 .starts_with(opend3_pack::model::items::EXCLUDED_PREFIX)
             {
                 println!(
-                    "  {:<20} {:>5}       (outside the story campaign)",
+                    "  {:<20} {:>5}       (separate from supported rows)",
                     c.name, c.total
                 );
+            } else if c.total == 0 {
+                println!("  {:<20}     0/0     n/a", c.name);
             } else {
                 println!(
                     "  {:<20} {:>5}/{:<5} {:5.1}%",

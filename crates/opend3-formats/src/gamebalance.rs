@@ -136,46 +136,66 @@ pub struct AffixSpec {
 /// Evaluate a compiled affix formula into its `(min, max)` range. Ops: `6 f32` push,
 /// `1 4` call `Rand(a, b)`, `11..14` add / sub / mul / div, `0` end.
 pub fn eval_affix_formula(code: &[u8]) -> Option<(f32, f32)> {
-    let run = |high: bool| -> Option<f32> {
-        let mut st: Vec<f32> = Vec::new();
-        let mut i = 0;
-        while i + 4 <= code.len() {
-            let op = read_i32(code, i).ok()?;
-            i += 4;
-            match op {
-                0 => break,
-                6 => {
-                    st.push(read_f32(code, i).ok()?);
-                    i += 4;
-                }
-                1 => {
-                    let f = read_i32(code, i).ok()?;
-                    i += 4;
-                    if f != 4 {
-                        return None;
-                    }
-                    let b = st.pop()?;
-                    let a = st.pop()?;
-                    st.push(if high { a.max(b) } else { a.min(b) });
-                }
-                11..=14 => {
-                    let b = st.pop()?;
-                    let a = st.pop()?;
-                    st.push(match op {
-                        11 => a + b,
-                        12 => a - b,
-                        13 => a * b,
-                        _ if b != 0.0 => a / b,
-                        _ => return None,
-                    });
-                }
-                _ => return None,
+    // Each Rand is independent. Evaluating the whole expression twice with
+    // synchronized rolls loses extrema for subtraction and mixed-sign products.
+    let mut stack: Vec<(f32, f32)> = Vec::new();
+    let mut i = 0;
+    loop {
+        let op = read_i32(code, i).ok()?;
+        i += 4;
+        let range = match op {
+            0 if stack.len() == 1 && i == code.len() => return stack.pop(),
+            6 => {
+                let value = read_f32(code, i).ok()?;
+                i += 4;
+                (value, value)
             }
+            1 if read_i32(code, i).ok()? == 4 => {
+                i += 4;
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                (a.0.min(b.0), a.1.max(b.1))
+            }
+            11..=14 => {
+                let (lo, hi) = stack.pop()?;
+                let (a, b) = stack.pop()?;
+                match op {
+                    11 => (a + lo, b + hi),
+                    12 => (a - hi, b - lo),
+                    14 if lo <= 0.0 && hi >= 0.0 => return None,
+                    _ => {
+                        let f = |x: f32, y: f32| if op == 13 { x * y } else { x / y };
+                        let v = [f(a, lo), f(a, hi), f(b, lo), f(b, hi)];
+                        (
+                            v.into_iter().fold(f32::INFINITY, f32::min),
+                            v.into_iter().fold(f32::NEG_INFINITY, f32::max),
+                        )
+                    }
+                }
+            }
+            _ => return None,
+        };
+        if !range.0.is_finite() || !range.1.is_finite() {
+            return None;
         }
-        st.pop().filter(|v| v.is_finite())
-    };
-    let (a, b) = (run(false)?, run(true)?);
-    Some((a.min(b), a.max(b)))
+        stack.push(range);
+    }
+}
+
+fn read_spec(buf: &[u8], row: &[u8], base: usize) -> Result<AffixSpec> {
+    let offset = read_i32(row, base + 16)?;
+    let size = read_i32(row, base + 20)?;
+    let range = (offset > 0 && size > 0)
+        .then(|| {
+            let start = 0x10usize.checked_add(offset as usize)?;
+            eval_affix_formula(buf.get(start..start.checked_add(size as usize)?)?)
+        })
+        .flatten();
+    Ok(AffixSpec {
+        attribute: read_i32(row, base)?,
+        param: read_i32(row, base + 4)?,
+        range,
+    })
 }
 
 /// What a gem grants when socketed into an item type (`SocketedEffects`).
@@ -205,7 +225,7 @@ pub struct RecipeRecord {
     pub sno_id: i32,
     /// Result item GBID.
     pub item: i32,
-    /// Fixed affix GBIDs (`-1` empty).
+    /// Distinct fixed affix GBIDs in slot order (`-1` or `0` empty).
     pub fixed_affixes: Vec<i32>,
     /// Random affixes rolled on top.
     pub random_affixes: i32,
@@ -215,18 +235,28 @@ impl RecipeRecord {
     pub fn parse(buf: &[u8]) -> Result<Self> {
         let (_, sno_id) = read_sno_header(buf)?;
         let w = |i: usize| read_i32(buf, 0x10 + i * 4);
+        let item = w(3)?;
+        if matches!(item, 0 | -1) {
+            return Err(FormatError::Invalid("missing recipe result GBID".into()));
+        }
         let mut fixed = Vec::new();
         for i in 5..11 {
             let v = w(i)?;
+            // Several real records repeat the same GBID in adjacent slots.
+            // A fixed choice is unique and still excludes its group exactly once.
             if v != -1 && v != 0 && !fixed.contains(&v) {
                 fixed.push(v);
             }
         }
+        let random_affixes = w(11)?;
+        if random_affixes < 0 {
+            return Err(FormatError::Invalid("negative recipe affix count".into()));
+        }
         Ok(Self {
             sno_id,
-            item: w(3)?,
+            item,
             fixed_affixes: fixed,
-            random_affixes: w(11)?.max(0),
+            random_affixes,
         })
     }
 }
@@ -320,7 +350,9 @@ impl GameBalance {
                         flags: read_i32(chunk, 0x110)?,
                         item_level: read_i32(chunk, 0x11C)?.max(0),
                         base_gold: read_i32(chunk, 0x13C)?.max(0) as u32,
-                        required_level: read_i32(chunk, 0x144)?.max(0),
+                        // 0x144 scales past the hero level cap (often 2–3 times the
+                        // item level). The equip requirement belongs to the level pair.
+                        required_level: read_i32(chunk, 0x150)?.max(0),
                         weapon_dmg_min: finite_pos(read_f32(chunk, 0x1BC)?),
                         weapon_dmg_delta: finite_pos(read_f32(chunk, 0x1C0)?),
                         attacks_per_sec: finite_pos(read_f32(chunk, 0x1CC)?),
@@ -408,21 +440,24 @@ impl GameBalance {
                             item_types.push(v);
                         }
                     }
+                    // The second block holds the actual type restrictions for
+                    // LegendaryOnly. Do not promote it to the ordinary roll pool.
+                    if item_types.contains(&gbid_hash("LegendaryOnly")) {
+                        for k in 0..24 {
+                            let ty = read_i32(chunk, 0x1f4 + k * 4)?;
+                            if !matches!(ty, -1 | 0) && !item_types.contains(&ty) {
+                                item_types.push(ty);
+                            }
+                        }
+                    }
                     let mut specs = Vec::new();
                     for k in 0..4 {
-                        let base = 0x260 + k * 24;
-                        let attribute = read_i32(chunk, base)?;
-                        let fo = read_i32(chunk, base + 16)?;
-                        let fs = read_i32(chunk, base + 20)?;
-                        if attribute < 0 || fs <= 0 || fo <= 0 {
-                            continue;
+                        let spec = read_spec(buf, chunk, 0x260 + k * 24)?;
+                        // A populated slot with a missing formula invalidates the
+                        // entire affix. Keep it visible for coverage.
+                        if spec.attribute != -1 {
+                            specs.push(spec);
                         }
-                        let code = buf.get(0x10 + fo as usize..0x10 + fo as usize + fs as usize);
-                        specs.push(AffixSpec {
-                            attribute,
-                            param: read_i32(chunk, base + 4)?,
-                            range: code.and_then(eval_affix_formula),
-                        });
                     }
                     rows.push(AffixRow {
                         hash: gbid_hash(&name),
@@ -471,12 +506,17 @@ impl GameBalance {
                     if name.is_empty() {
                         continue;
                     }
-                    let n = read_i32(chunk, 0x11C)?.clamp(0, 6) as usize;
-                    let mut ingredients = Vec::with_capacity(n);
-                    for k in 0..n {
-                        let g = read_i32(chunk, 0x120 + k * 8)?;
-                        let c = read_i32(chunk, 0x124 + k * 8)?;
-                        if g != 0 && g != -1 && c > 0 {
+                    let n = read_i32(chunk, 0x11C)?;
+                    let mut ingredients = Vec::new();
+                    // Invalid costs invalidate this row, never just the affected debit.
+                    if (1..=6).contains(&n) && read_i32(chunk, 0x118)? >= 0 {
+                        for k in 0..n as usize {
+                            let g = read_i32(chunk, 0x120 + k * 8)?;
+                            let c = read_i32(chunk, 0x124 + k * 8)?;
+                            if matches!(g, 0 | -1) || c <= 0 {
+                                ingredients.clear();
+                                break;
+                            }
                             ingredients.push((g, c as u32));
                         }
                     }
@@ -496,19 +536,10 @@ impl GameBalance {
                 let data = read_slot(buf, 0xF8)?;
                 let mut rows = Vec::with_capacity(data.len() / SOCKETED_EFFECT_STRIDE);
                 for chunk in data.as_chunks::<SOCKETED_EFFECT_STRIDE>().0 {
-                    let fo = read_i32(chunk, 0x120)?;
-                    let fs = read_i32(chunk, 0x124)?;
-                    let code = (fo > 0 && fs > 0)
-                        .then(|| buf.get(0x10 + fo as usize..0x10 + fo as usize + fs as usize))
-                        .flatten();
                     rows.push(SocketedEffectRow {
                         gem: read_i32(chunk, 0x108)?,
                         item_type: read_i32(chunk, 0x10C)?,
-                        spec: AffixSpec {
-                            attribute: read_i32(chunk, 0x110)?,
-                            param: read_i32(chunk, 0x114)?,
-                            range: code.and_then(eval_affix_formula),
-                        },
+                        spec: read_spec(buf, chunk, 0x110)?,
                     });
                 }
                 GameBalanceTable::SocketedEffects(rows)
@@ -563,6 +594,60 @@ fn finite_pos(v: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::SNO_MAGIC;
+
+    #[test]
+    fn formula_bounds_respect_independent_rolls_and_invalid_code() {
+        let eval = |words: &[i32]| {
+            eval_affix_formula(
+                &words
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let f = |v: f32| v.to_bits() as i32;
+        assert_eq!(
+            eval(&[6, f(1.), 6, f(4.), 1, 4, 6, f(2.), 6, f(3.), 1, 4, 12, 0]),
+            Some((-2., 2.))
+        );
+        assert_eq!(eval(&[6, f(1.), 6, f(-2.), 6, f(2.), 1, 4, 14, 0]), None);
+        assert_eq!(eval(&[6, f(2.), 6, f(3.), 0]), None);
+        assert_eq!(eval(&[6, f(2.)]), None);
+        assert_eq!(eval(&[6, f(f32::INFINITY), 0]), None);
+    }
+
+    #[test]
+    fn recipe_keeps_distinct_signed_ids_and_the_authored_random_count() {
+        let mut buf = vec![0u8; 88];
+        buf[..4].copy_from_slice(&SNO_MAGIC.to_le_bytes());
+        buf[4..8].copy_from_slice(&35u32.to_le_bytes());
+        let put = |buf: &mut [u8], i: usize, value: i32| {
+            buf[16 + i * 4..20 + i * 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put(&mut buf, 0, 31);
+        put(&mut buf, 3, -77);
+        for (i, id) in [-23, -23, 0, -1, 19, -24].into_iter().enumerate() {
+            put(&mut buf, 5 + i, id);
+        }
+        put(&mut buf, 11, 4);
+        assert_eq!(
+            RecipeRecord::parse(&buf).unwrap(),
+            RecipeRecord {
+                sno_id: 31,
+                item: -77,
+                fixed_affixes: vec![-23, 19, -24],
+                random_affixes: 4,
+            }
+        );
+        assert!(RecipeRecord::parse(&buf[..63]).is_err());
+        put(&mut buf, 11, -1);
+        assert!(RecipeRecord::parse(&buf).is_err());
+        put(&mut buf, 11, 0);
+        for id in [0, -1] {
+            put(&mut buf, 3, id);
+            assert!(RecipeRecord::parse(&buf).is_err());
+        }
+    }
 
     #[test]
     fn gbid_hash_matches_known_values() {

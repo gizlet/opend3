@@ -5,7 +5,7 @@ use opend3_sim::story::{
     ConvLine, Conversation, Objective, ObjectiveKind, ObjectiveSet, Quest, Step, Story,
 };
 
-const STORY_VERSION: u32 = 1;
+const STORY_VERSION: u32 = 2;
 
 fn write_pairs(w: &mut BinWriter, v: &[(String, String)]) {
     w.write_u32(v.len() as u32);
@@ -25,8 +25,12 @@ fn read_pairs(r: &mut BinReader) -> Option<Vec<(String, String)>> {
 }
 
 pub fn encode_story(s: &Story) -> Vec<u8> {
+    encode_version(s, STORY_VERSION)
+}
+
+fn encode_version(s: &Story, version: u32) -> Vec<u8> {
     let mut w = BinWriter::with_capacity(64 * 1024);
-    w.write_u32(STORY_VERSION);
+    w.write_u32(version);
     w.write_u32(s.quests.len() as u32);
     for q in &s.quests {
         w.write_i32(q.sno);
@@ -52,6 +56,10 @@ pub fn encode_story(s: &Story) -> Vec<u8> {
                     w.write_str(&o.target);
                     w.write_i32(o.conversation);
                     w.write_str(&o.text);
+                    if version >= 2 {
+                        w.write_str(&o.area);
+                        w.write_str(&o.approximation);
+                    }
                 }
             }
         }
@@ -77,7 +85,8 @@ pub fn encode_story(s: &Story) -> Vec<u8> {
 
 pub fn decode_story(buf: &[u8]) -> Option<Story> {
     let mut r = BinReader::new(buf);
-    if r.read_u32().ok()? != STORY_VERSION {
+    let version = r.read_u32().ok()?;
+    if !(1..=STORY_VERSION).contains(&version) {
         return None;
     }
     let nq = r.read_u32().ok()?;
@@ -110,6 +119,16 @@ pub fn decode_story(buf: &[u8]) -> Option<Story> {
                         target: r.read_str().ok()?,
                         conversation: r.read_i32().ok()?,
                         text: r.read_str().ok()?,
+                        area: if version >= 2 {
+                            r.read_str().ok()?
+                        } else {
+                            String::new()
+                        },
+                        approximation: if version >= 2 {
+                            r.read_str().ok()?
+                        } else {
+                            "legacy binding".into()
+                        },
                     });
                 }
                 sets.push(ObjectiveSet {
@@ -123,6 +142,18 @@ pub fn decode_story(buf: &[u8]) -> Option<Story> {
                 area,
                 sets,
             });
+        }
+        if version == 1 {
+            // V1 discarded the completion table. Preserve only the old final
+            // step convention; an unknown link midway must not grant rewards.
+            let ids: Vec<_> = steps.iter().map(|s| s.id).collect();
+            if let Some(last) = steps.last_mut() {
+                for set in &mut last.sets {
+                    if set.next_step >= 0 && !ids.contains(&set.next_step) {
+                        set.next_step = -1;
+                    }
+                }
+            }
         }
         quests.push(Quest {
             sno,
@@ -193,6 +224,8 @@ mod tests {
                             needed: 5,
                             optional: false,
                             target: "a".into(),
+                            area: "a".into(),
+                            approximation: "group size".into(),
                             conversation: -1,
                             text: "x".into(),
                         }],
@@ -211,6 +244,11 @@ mod tests {
                 }],
             }],
         };
-        assert_eq!(decode_story(&encode_story(&s)), Some(s));
+        assert_eq!(decode_story(&encode_story(&s)), Some(s.clone()));
+        let legacy = decode_story(&encode_version(&s, 1)).unwrap();
+        let obj = &legacy.quests[0].steps[0].sets[0].objectives[0];
+        assert_eq!(obj.kind, ObjectiveKind::KillCount);
+        assert!(obj.area.is_empty());
+        assert!(!obj.approximation.is_empty());
     }
 }

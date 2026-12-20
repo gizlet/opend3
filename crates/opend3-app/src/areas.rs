@@ -35,6 +35,8 @@ fn skill_kind(v: u8) -> Option<SkillKind> {
         3 => SkillKind::Hazard,
         4 => SkillKind::Volley,
         5 => SkillKind::Buff,
+        6 => SkillKind::DeathBurst,
+        7 => SkillKind::Basic,
         _ => return None,
     })
 }
@@ -56,6 +58,7 @@ impl AreaDirectory {
                 .filter_map(|s| {
                     Some(MonsterSkill {
                         kind: skill_kind(s.kind)?,
+                        params: s.params,
                         range: s.range,
                         cooldown: s.cooldown,
                     })
@@ -101,13 +104,24 @@ impl AreaDirectory {
         wanted.iter().find_map(|b| all.iter().find(|x| &x.id == b))
     }
 
+    pub fn loadouts(&self, pack: &PackRuntime) -> Vec<Vec<MonsterSkill>> {
+        pack.world
+            .monsters()
+            .iter()
+            .map(|m| self.skills(&m.id).to_vec())
+            .collect()
+    }
+
     pub fn skills(&self, monster_id: &str) -> &[MonsterSkill] {
         self.skills.get(monster_id).map_or(&[], Vec::as_slice)
     }
 
     /// Where a new game begins: the first act's hub, else the first area.
     pub fn start_area(&self) -> Option<&str> {
-        let min_act = self.nodes.iter().map(|n| n.act).min()?;
+        self.hub(self.nodes.iter().map(|n| n.act).min()?)
+    }
+
+    pub fn hub(&self, min_act: u8) -> Option<&str> {
         self.nodes
             .iter()
             .filter(|n| n.act == min_act)
@@ -122,17 +136,29 @@ impl AreaDirectory {
     }
 }
 
-static DIRECTORY: std::sync::OnceLock<AreaDirectory> = std::sync::OnceLock::new();
-
-/// Install the directory for this run (first call wins).
-pub fn install(dir: AreaDirectory) {
-    let _ = DIRECTORY.set(dir);
+// Gameplay and the UI share a directory on the world thread. A reader can keep
+// its snapshot across a transition without pinning older acts for the process.
+thread_local! {
+    static DIRECTORY: std::cell::RefCell<std::rc::Rc<AreaDirectory>> = Default::default();
 }
 
-/// The installed directory (empty before [`install`]).
-pub fn dir() -> &'static AreaDirectory {
-    static EMPTY: std::sync::OnceLock<AreaDirectory> = std::sync::OnceLock::new();
-    DIRECTORY
-        .get()
-        .unwrap_or_else(|| EMPTY.get_or_init(AreaDirectory::default))
+pub fn install(dir: AreaDirectory) {
+    DIRECTORY.with(|d| d.replace(std::rc::Rc::new(dir)));
+}
+
+pub fn dir() -> std::rc::Rc<AreaDirectory> {
+    DIRECTORY.with(|d| d.borrow().clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_act_releases_previous_directory() {
+        install(AreaDirectory::default());
+        let old = std::rc::Rc::downgrade(&dir());
+        install(AreaDirectory::default());
+        assert!(old.upgrade().is_none());
+    }
 }

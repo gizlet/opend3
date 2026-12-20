@@ -24,8 +24,9 @@ pub struct SaveData {
     pub kills: u32,
     pub muted: bool,
     pub inventory: Inventory,
-    /// Optional quest/flag payload reserved for M4+.
     pub completed_quests: Vec<String>,
+    /// Absent in earlier version 1 saves and after the last quest.
+    pub quest_checkpoint: Option<crate::story::QuestCheckpoint>,
     /// Optional equipped active skill `Power` SNOs (4 slots) & rune indices (`0..=5`).
     pub skill_snos: Vec<u32>,
     pub skill_runes: Vec<u8>,
@@ -42,11 +43,10 @@ impl SaveData {
             )
             .collect();
         let bag: Vec<String> = self.inventory.bag.iter().map(item_to_json).collect();
-        let quests: Vec<String> = self
-            .completed_quests
-            .iter()
-            .map(|q| format!("\"{}\"", esc(q)))
-            .collect();
+        let checkpoint = self
+            .quest_checkpoint
+            .as_ref()
+            .map_or_else(|| "null".into(), checkpoint_to_json);
         let snos: Vec<String> = self.skill_snos.iter().map(|v| v.to_string()).collect();
         let runes: Vec<String> = self.skill_runes.iter().map(|v| v.to_string()).collect();
         let m = self.inventory.materials;
@@ -57,7 +57,7 @@ impl SaveData {
             .map(|(g, n)| format!("\"{}:{n}\"", esc(g)))
             .collect();
         format!(
-            "{{\n  \"version\": {},\n  \"hero_class\": \"{}\",\n  \"area_id\": \"{}\",\n  \"level\": {},\n  \"xp\": {},\n  \"kills\": {},\n  \"muted\": {},\n  \"gold\": {},\n  \"next_uid\": {},\n  \"materials\": [{}, {}, {}, {}, {}],\n  \"gems\": [{}],\n  \"completed_quests\": [{}],\n  \"skill_snos\": [{}],\n  \"skill_runes\": [{}],\n  \"equipped\": [{}],\n  \"bag\": [{}]\n}}\n",
+            "{{\n  \"version\": {},\n  \"hero_class\": \"{}\",\n  \"area_id\": \"{}\",\n  \"level\": {},\n  \"xp\": {},\n  \"kills\": {},\n  \"muted\": {},\n  \"gold\": {},\n  \"next_uid\": {},\n  \"materials\": [{}, {}, {}, {}, {}],\n  \"gems\": [{}],\n  \"completed_quests\": [{}],\n  \"quest_checkpoint\": {},\n  \"skill_snos\": [{}],\n  \"skill_runes\": [{}],\n  \"equipped\": [{}],\n  \"bag\": [{}]\n}}\n",
             self.version,
             esc(&self.hero_class),
             esc(&self.area_id),
@@ -73,7 +73,8 @@ impl SaveData {
             m.forgotten_soul,
             m.deaths_breath,
             gems.join(", "),
-            quests.join(", "),
+            quoted_strings(&self.completed_quests),
+            checkpoint,
             snos.join(", "),
             runes.join(", "),
             eq.join(", "),
@@ -146,6 +147,7 @@ impl SaveData {
                 gems,
             },
             completed_quests,
+            quest_checkpoint: p.find_checkpoint(),
             skill_snos,
             skill_runes,
         })
@@ -172,14 +174,43 @@ impl SaveData {
     }
 }
 
+fn quoted_strings(values: &[String]) -> String {
+    values
+        .iter()
+        .map(|v| format!("\"{}\"", esc(v)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn checkpoint_to_json(checkpoint: &crate::story::QuestCheckpoint) -> String {
+    let sets = checkpoint
+        .objectives
+        .iter()
+        .map(|set| {
+            let pairs = set
+                .iter()
+                .map(|(id, done)| format!("[{id},{done}]"))
+                .collect::<Vec<_>>();
+            format!("[{}]", pairs.join(","))
+        })
+        .collect::<Vec<_>>();
+    format!(
+        r#"{{"quest_id":"{}","step_id":{},"objectives":[{}],"activated_gizmos":[{}]}}"#,
+        esc(&checkpoint.quest_id),
+        checkpoint.step_id,
+        sets.join(","),
+        quoted_strings(&checkpoint.activated_gizmos),
+    )
+}
+
 fn item_to_json(it: &ItemInstance) -> String {
     let aff: Vec<String> = it
         .affixes
         .iter()
-        .map(|a| format!("[{},{:.2}]", a.kind as u8, a.value))
+        .map(|a| format!("[{},{}]", a.kind as u8, a.value))
         .collect();
     format!(
-        "{{\"uid\":{},\"tid\":\"{}\",\"n\":\"{}\",\"s\":{},\"r\":{},\"il\":{},\"rl\":{},\"app\":{},\"d0\":{:.2},\"d1\":{:.2},\"aps\":{:.2},\"arm\":{:.2},\"sv\":{},\"af\":[{}],\"gm\":[{}]}}",
+        "{{\"uid\":{},\"tid\":\"{}\",\"n\":\"{}\",\"s\":{},\"r\":{},\"il\":{},\"rl\":{},\"app\":{},\"d0\":{},\"d1\":{},\"aps\":{},\"arm\":{},\"sv\":{},\"af\":[{}],\"gm\":[{}]}}",
         it.uid,
         esc(&it.template_id),
         esc(&it.name),
@@ -295,16 +326,34 @@ impl<'a> Parser<'a> {
     }
 
     fn find_str_array(&self, key: &str) -> Option<Vec<String>> {
-        let (arr, _) = extract_bracketed(self.key_slice(key)?, '[', ']')?;
-        let mut s = arr[1..arr.len() - 1].trim_start();
-        let mut out = Vec::new();
-        while !s.is_empty() {
-            let (val, rest) = read_string(s).ok()?;
-            out.push(val);
-            s = rest.trim_start();
-            s = s.strip_prefix(',').unwrap_or(s).trim_start();
-        }
-        Some(out)
+        let (values, _) = read_array(self.key_slice(key)?, |s| read_string(s).ok())?;
+        Some(values)
+    }
+
+    /// A malformed optional checkpoint must not cost the player the rest of the save.
+    fn find_checkpoint(&self) -> Option<crate::story::QuestCheckpoint> {
+        let (object, _) = extract_bracketed(self.key_slice("quest_checkpoint")?, '{', '}')?;
+        let p = Parser::new(object);
+        let step_id = p
+            .key_slice("step_id")?
+            .split([',', '}'])
+            .next()?
+            .trim()
+            .parse()
+            .ok()?;
+        let (objectives, _) = read_array(p.key_slice("objectives")?, |set| {
+            read_array(set, |pair| {
+                let (row, rest) = extract_bracketed(pair, '[', ']')?;
+                let (id, done) = row[1..row.len() - 1].split_once(',')?;
+                Some(((id.trim().parse().ok()?, done.trim().parse().ok()?), rest))
+            })
+        })?;
+        Some(crate::story::QuestCheckpoint {
+            quest_id: p.find_str("quest_id")?,
+            step_id,
+            objectives,
+            activated_gizmos: p.find_str_array("activated_gizmos")?,
+        })
     }
 
     fn find_item_array(
@@ -385,6 +434,25 @@ fn parse_item_obj(obj: &str) -> Result<ItemInstance, String> {
     })
 }
 
+fn read_array<'a, T>(
+    src: &'a str,
+    read: impl Fn(&'a str) -> Option<(T, &'a str)>,
+) -> Option<(Vec<T>, &'a str)> {
+    let mut s = src.strip_prefix('[')?.trim_start();
+    let mut out = Vec::new();
+    if let Some(rest) = s.strip_prefix(']') {
+        return Some((out, rest));
+    }
+    loop {
+        let (value, rest) = read(s)?;
+        out.push(value);
+        if let Some(rest) = rest.trim_start().strip_prefix(']') {
+            return Some((out, rest));
+        }
+        s = rest.trim_start().strip_prefix(',')?.trim_start();
+    }
+}
+
 fn read_string(v: &str) -> Result<(String, &str), String> {
     if !v.starts_with('"') {
         return Err("expected string".into());
@@ -447,6 +515,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_and_invalid_checkpoints_keep_completed_quests() {
+        let legacy = r#"{"version":1,"completed_quests":["q1"],"level":8}"#;
+        let save = SaveData::from_json(legacy).unwrap();
+        assert_eq!(save.completed_quests, ["q1"]);
+        assert!(save.quest_checkpoint.is_none());
+        assert_eq!(SaveData::from_json(&save.to_json()).unwrap(), save);
+        for objectives in [
+            "[[[1,-1]]]",
+            "[[[1,4294967296]]]",
+            "[[[1,2],[3]]]",
+            "[null]",
+        ] {
+            let json = format!(
+                r#"{{"level":8,"completed_quests":["q1"],"quest_checkpoint":{{"quest_id":"q2","step_id":5,"objectives":{objectives},"activated_gizmos":[]}}}}"#
+            );
+            assert_eq!(SaveData::from_json(&json).unwrap(), save);
+        }
+    }
+
+    #[test]
     fn save_data_roundtrips_with_items_and_cjk() {
         let mut inv = Inventory::new();
         inv.gold = 1234;
@@ -496,6 +584,12 @@ mod tests {
             muted: true,
             inventory: inv,
             completed_quests: vec!["q_fallen_star".into()],
+            quest_checkpoint: Some(crate::story::QuestCheckpoint {
+                quest_id: "任务\"二\"".into(),
+                step_id: -7,
+                objectives: vec![vec![(-1, 2), (5, 0)], vec![], vec![(5, u32::MAX)]],
+                activated_gizmos: vec!["门\\闩#2".into(), "钥匙]}\"".into()],
+            }),
             skill_snos: vec![80263, 96296, 97435, 79446],
             skill_runes: vec![0, 2, 1, 5],
         };
