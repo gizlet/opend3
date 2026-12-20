@@ -5,7 +5,7 @@ use crate::CatalogPack;
 use opend3_formats::{
     casc::CascArchive,
     gamebalance::AffixRow,
-    power::{Power, EXPECTED_POWER_VERSION},
+    power::{Power, TagValue, EXPECTED_POWER_VERSION},
     stringlist::{StringList, EXPECTED_STRINGLIST_VERSION},
     SnoGroup,
 };
@@ -27,6 +27,47 @@ fn source_power(arc: &CascArchive, id: i32) -> Option<Power> {
     (p.sno_id == id && p.version == EXPECTED_POWER_VERSION).then_some(p)
 }
 
+// Passive ownership supplies a positive skill rank, not the hero level.
+// Fold only an explicit presence test with a literal reward and zero off
+// value. Numeric rank scaling and formulas in either arm are unresolved.
+fn when_enabled(text: &str) -> Option<&str> {
+    if text.len() > 1024 {
+        return None;
+    }
+    let (gate, arms) = text.split_once('?')?;
+    let (yes, no) = arms.split_once(':')?;
+    let amount = yes.trim();
+    if gate.trim() != "sLevel"
+        || no.trim() != "0"
+        || !amount.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+    {
+        return None;
+    }
+    let value = amount.parse::<f32>().ok()?;
+    (value.is_finite() && value > 0.).then_some(amount)
+}
+
+fn passive_value(power: &Power, index: u8) -> Option<f32> {
+    let tag = super::casts::script_tag(u32::from(index))?;
+    let mut active;
+    let power = if let Some(literal) = power.find_formula(tag).and_then(when_enabled) {
+        active = power.clone();
+        let TagValue::Formula { text, .. } =
+            &mut active.general_tags.iter_mut().find(|t| t.id == tag)?.value
+        else {
+            return None;
+        };
+        *text = literal.to_owned();
+        &active
+    } else {
+        power
+    };
+    let value = casts::script_value(power, index, 0)?;
+    (1..=5)
+        .all(|r| casts::script_value(power, index, r) == Some(value))
+        .then_some(value)
+}
+
 // Require the entire template, including units and secondary clauses. Formula
 // indices come from each term. The same text may refer to different slots.
 fn rule(text: &str, class: HeroClass, lookup: impl Fn(u8) -> Option<f32>) -> Option<Rule> {
@@ -35,18 +76,32 @@ fn rule(text: &str, class: HeroClass, lookup: impl Fn(u8) -> Option<f32>) -> Opt
     let mut shape = String::new();
     let mut params = Vec::new();
     while let Some((before, tail)) = rest.split_once("{c_green}") {
-        if params.len() >= 2 || before.contains(['@', '%']) {
+        if params.len() >= 2 || before.contains(['@', '%', '~']) {
             return None;
         }
         shape.push_str(before);
-        let (term, next) = tail.split_once("{/c_green}")?;
+        let (term, close) = tail.split_once("{/c")?;
+        let next = close
+            .strip_prefix("_green}")
+            .or_else(|| close.strip_prefix('}'))?;
         let (field, unit) = if let Some(raw) = term
             .strip_prefix('[')
             .and_then(|t| t.strip_suffix("*100]%"))
         {
             (raw, '%')
+        } else if let Some(raw) = term
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix("*100|1|]%"))
+        {
+            // Explicit one-decimal presentation. Keep the unrounded fraction.
+            (raw, '~')
         } else {
-            (term, '@')
+            (
+                term.strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(term),
+                '@',
+            )
         };
         let number = field.strip_prefix("{ScriptFormula")?.strip_suffix('}')?;
         if !number.bytes().all(|b| b.is_ascii_digit()) {
@@ -57,7 +112,7 @@ fn rule(text: &str, class: HeroClass, lookup: impl Fn(u8) -> Option<f32>) -> Opt
         shape.push(unit);
         rest = next;
     }
-    if rest.contains(['@', '%']) {
+    if rest.contains(['@', '%', '~']) {
         return None;
     }
     shape.push_str(rest);
@@ -82,6 +137,21 @@ fn rule(text: &str, class: HeroClass, lookup: impl Fn(u8) -> Option<f32>) -> Opt
         }
         ("当目标周围@码范围内没有其他敌人时，对其造成暴击的几率提高%。", &[s, v]) => {
             (Kind::IsolatedCrit, v, s)
+        }
+        ("持盾时，受到的所有伤害减少%，并且怒气消耗降低%。", &[v, s]) => {
+            (Kind::ShieldGuard, v, s)
+        }
+        ("在寒冷或冰冻持续期间，陷入寒冷或被冰冻的敌人受到的所有伤害提高%。", &[v]) => {
+            (Kind::ColdTarget, v, 0.)
+        }
+        ("你对被致盲、冰冻或陷入昏迷状态的敌人造成的伤害提高%。", &[v]) => {
+            (Kind::DisabledTarget, v, 0.)
+        }
+        ("周围@码范围内每个敌人都可以使你的生命恢复速度提高%。", &[s, v]) => {
+            (Kind::NearbyRegen, v, s)
+        }
+        ("你在装备上每镶嵌一颗宝石，可获得~点力量。", &[v]) => {
+            (Kind::GemStrength, v, 0.)
         }
         _ => return None,
     };
@@ -158,10 +228,7 @@ pub(super) fn compile(
                 return None;
             }
             rule(text.get(&format!("{key}_var_stats"))?, class, |index| {
-                let value = casts::script_value(&power, index, 0)?;
-                (1..=5)
-                    .all(|r| casts::script_value(&power, index, r) == Some(value))
-                    .then_some(value)
+                passive_value(&power, index)
             })
         })();
         numeric.add(value.is_some(), || id.to_string());
@@ -272,6 +339,91 @@ fn decode(bytes: &[u8]) -> Option<Rules> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn active_rank_accepts_only_a_literal_on_off_switch() {
+        use opend3_formats::power::TagEntry;
+        let make = |text: &str| Power {
+            version: EXPECTED_POWER_VERSION,
+            sno_id: 15,
+            name: "test".into(),
+            icon_normal: 0,
+            icon_mouseover: 0,
+            icon_inactive: 0,
+            secondary_resource: None,
+            general_tags: vec![TagEntry {
+                id: 0x41120,
+                value: TagValue::Formula {
+                    text: text.into(),
+                    bytecode_len: 8,
+                },
+            }],
+            rune_tags: Default::default(),
+            extra_tag_count: 0,
+        };
+        let mut p = make("sLevel ? 0.20 : 0");
+        assert_eq!(passive_value(&p, 2), Some(0.2));
+        assert_eq!(casts::script_value(&p, 2, 0), None);
+        assert_eq!(passive_value(&p, 3), None);
+        p.rune_tags[3].push(p.general_tags[0].clone());
+        assert_eq!(passive_value(&p, 2), None);
+        p.rune_tags[3].clear();
+        p.general_tags.push(p.general_tags[0].clone());
+        assert_eq!(passive_value(&p, 2), None);
+        for expr in [
+            "sLevel ? .20 : 1",
+            "Level ? .25 : 0",
+            "sLevel ? 0.2 * sLevel : 0",
+            "sLevel?2:0+1",
+            "sLevel ? 0 .3 : 0",
+            "sLevel ? NaN : 0",
+            "sLevel ? -1 : 0",
+            "sLevel*0.05",
+        ] {
+            assert!(when_enabled(expr).is_none());
+            assert!(passive_value(&make(expr), 2).is_none(), "{expr}");
+        }
+    }
+    #[test]
+    fn conditional_shapes_require_matching_class_and_complete_units() {
+        let text="持盾时，受到的所有伤害减少{c_green}[{Script Formula 1} * 100]%{/c}，并且怒气消耗降低{c_green}[{Script Formula 3}*100]%{/c}。";
+        let parse = |s: &str, class| {
+            rule(s, class, |i| match i {
+                1 => Some(0.34),
+                3 => Some(0.12),
+                _ => None,
+            })
+        };
+        let r = parse(text, HeroClass::Barbarian).unwrap();
+        assert_eq!(
+            (r.kind, r.value, r.secondary),
+            (Kind::ShieldGuard, 0.34, 0.12)
+        );
+        assert!(parse(text, HeroClass::Wizard).is_none());
+        for bad in [
+            text.replace("*100", "*10"),
+            text.replace("{/c}", "{/c_red}"),
+            text.replace("持盾时，", ""),
+            text.replace("3}", "4}"),
+        ] {
+            assert!(parse(&bad, HeroClass::Barbarian).is_none());
+        }
+        let radius="周围{c_green}[{Script Formula 0}]{/c_green}码范围内每个敌人都可以使你的生命恢复速度提高{c_green}[{Script Formula 1}*100]%{/c_green}。";
+        let check = |s: &str| {
+            rule(s, HeroClass::Necromancer, |i| {
+                if i == 0 {
+                    Some(25.)
+                } else {
+                    Some(0.1)
+                }
+            })
+        };
+        let r = check(radius).unwrap();
+        assert_eq!(
+            (r.kind, r.value, r.secondary),
+            (Kind::NearbyRegen, 0.1, 25.)
+        );
+        assert!(check(&radius.replace("]{/c_green}", "]%{/c_green}")).is_none());
+    }
     #[test]
     fn exact_passive_names_exclude_substrings_and_ambiguous_keys() {
         let names = HashMap::from([

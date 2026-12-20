@@ -2179,9 +2179,9 @@ impl DerivedStats {
             inv,
             default_weapon_app_sno,
             primary_attr_idx,
-            base,
-            growth,
+            (base, growth),
             &[],
+            0.,
         )
     }
 
@@ -2190,9 +2190,9 @@ impl DerivedStats {
         inv: &Inventory,
         default_weapon_app_sno: i32,
         primary_attr_idx: u8,
-        base: [f32; 4],
-        growth: [f32; 4],
+        (base, growth): ([f32; 4], [f32; 4]),
         set_affixes: &[ItemAffix],
+        strength_per_gem: f32,
     ) -> Self {
         let lv = level.max(1) as f32;
         let mut s = Self {
@@ -2413,6 +2413,29 @@ impl DerivedStats {
             bonus_dmg += element_min.iter().sum::<f32>();
             s.damage_min += (lo + bonus_dmg) * factor;
             s.damage_max += (hi + bonus_dmg + element_delta.iter().sum::<f32>()) * factor;
+        }
+        if strength_per_gem > 0. {
+            // Effects are stored with the item. Only an occupied socket on
+            // active gear counts. Reject overfilled or incomplete save rows.
+            let gems: usize = inv
+                .active_items(level)
+                .filter_map(|it| {
+                    let slots = it
+                        .affixes
+                        .iter()
+                        .filter(|a| a.kind == AffixKind::Sockets)
+                        .try_fold(0usize, |n, a| {
+                            let v = a.value;
+                            if !v.is_finite() || v.fract() != 0. || v <= 0. || a.power_sno != -1 {
+                                return None;
+                            }
+                            n.checked_add(v as usize)
+                        })?;
+                    (it.gems.len() <= slots && it.gems.iter().all(|id| !id.trim().is_empty()))
+                        .then_some(it.gems.len())
+                })
+                .sum();
+            s.strength *= 1. + strength_per_gem * gems as f32;
         }
         s.armor += (s.strength - base[0]).max(0.0) * 0.15 + (s.dexterity - base[1]).max(0.0) * 0.10;
         let primary_val = match primary_attr_idx {

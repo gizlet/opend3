@@ -28,7 +28,7 @@ type Formulas<'a> = BTreeMap<u32, &'a TagValue>;
 
 // Script Formula 0..63 are decimal digits embedded in the 0x41xyz tags.
 // For instance SF_9, SF_10 and SF_35 map to 0x41190, 0x41200, 0x41450.
-fn script_tag(index: u32) -> Option<u32> {
+pub(super) fn script_tag(index: u32) -> Option<u32> {
     (index < 64).then(|| 0x41100 + (index / 10) * 0x100 + (index % 10) * 0x10)
 }
 
