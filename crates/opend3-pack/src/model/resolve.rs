@@ -72,6 +72,10 @@ pub struct AreaPlan {
     pub kind: AreaLayoutKind,
     /// Grid / single tiles at fixed origins, or the stitching pool (origins zero).
     pub tiles: Vec<PlanTile>,
+    /// No combat (towns, inns, houses).
+    pub is_safe: bool,
+    /// Act hub (vendors, waypoint home).
+    pub is_hub: bool,
 }
 
 impl AreaPlan {
@@ -255,6 +259,7 @@ impl DataModel {
                     .unwrap_or("area")
                     .to_ascii_lowercase()
                     .replace(['\'', ' '], "");
+                let rec = self.level_areas.get(&la);
                 return Some(AreaPlan {
                     world_sno: world,
                     level_area_sno: la,
@@ -263,6 +268,8 @@ impl DataModel {
                     theme,
                     kind,
                     tiles,
+                    is_safe: rec.is_some_and(|r| r.is_safe()),
+                    is_hub: rec.is_some_and(|r| r.is_hub()),
                 });
             }
         }

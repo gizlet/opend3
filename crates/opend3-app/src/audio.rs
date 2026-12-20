@@ -457,19 +457,10 @@ impl GameAudio {
         self.mixer.is_muted()
     }
 
-    pub fn set_area_bgm(&mut self, area_id: &str, pack: Option<&AudioPack>) {
+    pub fn set_area_bgm(&mut self, is_outdoor: bool, pack: Option<&AudioPack>) {
         if !self.mixer.is_active() {
             return;
         }
-        let is_outdoor = matches!(
-            area_id,
-            "town_attack"
-                | "tristram"
-                | "old_ruins"
-                | "weeping_hollow"
-                | "festering_woods"
-                | "highlands"
-        );
         let (key, amb_key, amb_gain) = if is_outdoor {
             ("bgm_tristram", "amb_tristram", 0.36f32)
         } else {

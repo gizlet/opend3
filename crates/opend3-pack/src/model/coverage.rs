@@ -102,7 +102,7 @@ fn check_monster_powers(arc: &CascArchive, model: &DataModel, act: u8, c: &mut C
     for m in super::actors::act_monsters(arc, model, act) {
         for p in m.powers() {
             if seen.insert(p) {
-                let ok = super::powers::classify(arc, p).is_some();
+                let ok = super::powers::resolve(arc, p).is_ok();
                 c.add(ok, || model.name(p).unwrap_or("?").to_string());
             }
         }

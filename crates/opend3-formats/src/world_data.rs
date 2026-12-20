@@ -333,6 +333,44 @@ impl ShakeRecord {
     }
 }
 
+/// `LevelArea` flag: no combat (town, inn, house interiors).
+pub const LEVEL_AREA_SAFE: i32 = 0x2;
+/// `LevelArea` flag: act hub (vendors, stash, waypoint home).
+pub const LEVEL_AREA_HUB: i32 = 0x10;
+
+/// Parsed `LevelArea` (group 22) record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LevelAreaRecord {
+    pub sno_id: i32,
+    pub flags: i32,
+    /// Enclosing level area (`-1` when none).
+    pub parent_sno: i32,
+    pub parent2_sno: i32,
+}
+
+impl LevelAreaRecord {
+    pub fn parse(buf: &[u8]) -> Result<Self> {
+        let (_, sno_id) = read_sno_header(buf)?;
+        if buf.len() < 0x28 {
+            return Err(FormatError::Invalid("LevelArea SNO too short".into()));
+        }
+        Ok(Self {
+            sno_id,
+            flags: read_i32(buf, 0x1C)?,
+            parent_sno: read_i32(buf, 0x20)?,
+            parent2_sno: read_i32(buf, 0x24)?,
+        })
+    }
+
+    pub fn is_safe(&self) -> bool {
+        self.flags & LEVEL_AREA_SAFE != 0
+    }
+
+    pub fn is_hub(&self) -> bool {
+        self.flags & LEVEL_AREA_HUB != 0
+    }
+}
+
 pub fn parse_level_area(buf: &[u8]) -> Result<WorldDataRecord> {
     parse_generic(buf, 0x20, "LevelArea")
 }
@@ -402,6 +440,11 @@ mod tests {
         assert_eq!(WorldRecord::parse(&buf).unwrap().sno_id, 50579);
         assert!(ActRecord::parse(&buf).is_ok());
         assert!(parse_level_area(&buf).is_ok());
+        buf[0x1C..0x20].copy_from_slice(&18i32.to_le_bytes());
+        buf[0x20..0x24].copy_from_slice(&(-1i32).to_le_bytes());
+        let la = LevelAreaRecord::parse(&buf).unwrap();
+        assert!(la.is_safe() && la.is_hub());
+        assert_eq!(la.parent_sno, -1);
         assert!(parse_scene_group(&buf).is_ok());
         assert!(parse_condition(&buf).is_ok());
         assert!(parse_adventure(&buf).is_ok());

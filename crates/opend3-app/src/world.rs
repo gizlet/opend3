@@ -9,12 +9,9 @@ use game_kit_gfx::{GfxDevice, RenderTargetId, TextureId};
 use game_kit_host::input::{Button, InputHost};
 use game_kit_host::sdl::{SdlEvent, WindowConfig};
 use opend3_formats::appearance::Appearance;
-use opend3_formats::scene::Scene;
 use opend3_formats::world_data::SceneRole;
 use opend3_formats::NAV_CELL_SIZE;
-use opend3_pack::preset::{
-    collect_scene_props, load_area_preset, resolve_area_title, resolve_hero_appearance_sno,
-};
+use opend3_pack::preset::resolve_hero_appearance_sno;
 use opend3_pack::{
     npc_role, portal_kind, PackRuntime, PackedAnimClip, PackedAreaLight, PackedAreaWeather,
     PackedBossDef, PackedDialogue, PackedDrlgPoolTile, PackedGizmo, PackedHeroAnims,
@@ -81,21 +78,6 @@ const SCANCODE_SPACE: usize = 44;
 const SCANCODE_F5: usize = 62;
 const SCANCODE_LSHIFT: usize = 225;
 
-const AREA_CYCLE: &[&str] = &[
-    "town_attack",
-    "tristram",
-    "cain",
-    "inn",
-    "old_ruins",
-    "weeping_hollow",
-    "festering_woods",
-    "highlands",
-    "cathedral",
-    "cath_l1",
-    "cath_l2",
-    "crypt",
-    "halls_of_agony",
-];
 const WAVE_MONSTER_COUNT: usize = 12;
 
 pub enum WorldSource {
@@ -127,19 +109,7 @@ struct AreaMeta {
 }
 
 fn canonical_area(name: &str) -> String {
-    match name {
-        "town_attack" | "townattack" | "gate" => "town_attack".into(),
-        "tristram" | "newtristram" => "tristram".into(),
-        "cathedral" | "cath" => "cathedral".into(),
-        "cain" | "cainshouse" => "cain".into(),
-        "inn" => "inn".into(),
-        "old_ruins" | "oldruins" => "old_ruins".into(),
-        "weeping_hollow" | "weepinghollow" => "weeping_hollow".into(),
-        "festering_woods" | "festeringwoods" => "festering_woods".into(),
-        "highlands" | "leoric_manor" => "highlands".into(),
-        "halls_of_agony" | "leor" => "halls_of_agony".into(),
-        other => other.to_ascii_lowercase(),
-    }
+    name.to_ascii_lowercase()
 }
 
 fn class_intro_clip_id(cls: HeroClass) -> &'static str {
@@ -172,52 +142,9 @@ fn prepare_area_with_seed(
     seed_override: Option<u64>,
 ) -> Result<AreaMeta, String> {
     match source {
-        WorldSource::Casc(arc) => {
-            let preset = load_area_preset(arc, area_name)?;
-            let area_title = resolve_area_title(arc, preset.display_key, preset.fallback_title);
-            let mut nav = NavWorld::default();
-            let mut scenes = Vec::new();
-            let mut tile_apps_meta = Vec::new();
-            for spec in &preset.tiles {
-                let raw = arc.read_sno(spec.scene_sno).map_err(|e| e.to_string())?;
-                let sc = Scene::parse(&raw).map_err(|e| e.to_string())?;
-                if sc.walkable_count() == 0 && preset.tiles.len() > 1 {
-                    continue;
-                }
-                nav.push_tile(NavTile::from_scene(&sc, spec.origin_x, spec.origin_y));
-                tile_apps_meta.push((sc.appearance_sno, spec.origin_x, spec.origin_y));
-                scenes.push((sc, spec.origin_x, spec.origin_y));
-            }
-            let props = if no_props {
-                Vec::new()
-            } else {
-                collect_scene_props(arc, &scenes)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, p)| PropInstance {
-                        app_sno: p.app_sno,
-                        model: from_quat_pos_scale(p.quat_xyzw, p.pos, p.scale),
-                        pos: p.pos,
-                        has_shadow: p.has_shadow,
-                        idle_anim_sno: -1, // raw CASC runs static; packed `.opend3/` has baked clips
-                        phase_offset: (i as f32) * 0.43,
-                    })
-                    .collect()
-            };
-            Ok(AreaMeta {
-                area_id: preset.id.to_string(),
-                area_title,
-                spawn_hint: preset.spawn_hint,
-                default_yaw: preset.default_yaw,
-                default_pitch: preset.default_pitch,
-                default_dist: preset.default_dist,
-                clear_rgba: preset.clear_rgba,
-                tile_apps_meta,
-                props,
-                portals: Vec::new(),
-                nav,
-            })
-        }
+        WorldSource::Casc(_) => Err(format!(
+            "area `{area_name}`: `opend3 world` runs from a packed dataset; run `opend3 pack` first"
+        )),
         WorldSource::Pack(pack) => {
             let nodes = pack.catalog.world_nodes();
             if let Some(node) = nodes.iter().find(|n| n.id == area_name && n.is_drlg) {
@@ -304,6 +231,18 @@ fn prepare_area_with_seed(
     }
 }
 
+/// World size of a stitched pool's tiles, from its first packed tile's NavMesh.
+fn pool_tile_size(pack: &PackRuntime, pool: &[DrlgTileDef]) -> f32 {
+    pool.first()
+        .and_then(|t| pack.world.area(&t.area_key))
+        .and_then(|a| {
+            a.tiles
+                .first()
+                .map(|t| t.squares_x as f32 * opend3_formats::NAV_CELL_SIZE)
+        })
+        .unwrap_or(opend3_sim::drlg::DRLG_TILE_SIZE)
+}
+
 fn build_drlg_defs(tiles: &[PackedDrlgPoolTile], pool_id: &str) -> Vec<DrlgTileDef> {
     tiles
         .iter()
@@ -327,7 +266,8 @@ fn prepare_drlg_area(
     let raw_pool = pack.catalog.drlg_pools();
     let pool = build_drlg_defs(&raw_pool, &node.pool_id);
     let seed = seed_override.unwrap_or(node.seed);
-    let layout = generate_dungeon(&pool, seed, (node.rooms as usize).max(2))?;
+    let layout = generate_dungeon(&pool, seed, (node.rooms as usize).max(2))?
+        .with_tile_size(pool_tile_size(pack, &pool));
 
     let mut nav = NavWorld::default();
     let mut tile_apps_meta = Vec::with_capacity(layout.placements.len());
@@ -406,7 +346,8 @@ fn prepare_drlg_area(
             .unwrap_or_else(|| id.to_string())
     };
     let mut portals = Vec::new();
-    let back_id = node.links.first().map(String::as_str).unwrap_or("tristram");
+    let home = crate::areas::dir().start_area().unwrap_or_default();
+    let back_id = node.links.first().map(String::as_str).unwrap_or(home);
     portals.push(PackedPortal {
         from_area: node.id.clone(),
         to_area: back_id.to_string(),
@@ -425,9 +366,9 @@ fn prepare_drlg_area(
     } else {
         portals.push(PackedPortal {
             from_area: node.id.clone(),
-            to_area: "tristram".to_string(),
+            to_area: home.to_string(),
             pos: exit_pos,
-            label: "传送 新崔斯特姆".to_string(),
+            label: format!("传送 {}", title_of(home)),
             kind: portal_kind::PORTAL,
         });
     }
@@ -626,17 +567,12 @@ fn load_area_from_meta(
         .find_spawn(meta.spawn_hint)
         .ok_or_else(|| "no walkable spawn square".to_string())?;
     let mut world = CombatWorld::new(meta.nav, meta.area_id.clone(), spawn, existing_hero);
+    let flags = crate::areas::dir().flags(&world.area_id);
+    world.set_safe(flags.safe);
+    world.area_outdoor = flags.outdoor;
     if !world.is_town && !monster_stats.is_empty() {
         world.spawn_wave_filtered(monster_stats, allowed_monsters, WAVE_MONSTER_COUNT);
-        if matches!(
-            world.area_id.as_str(),
-            "old_ruins"
-                | "weeping_hollow"
-                | "festering_woods"
-                | "highlands"
-                | "halls_of_agony"
-                | "cathedral"
-        ) {
+        if flags.outdoor || flags.dungeon {
             if let Some(gidx) = monster_stats
                 .iter()
                 .position(|m| m.behavior == MonsterBehavior::Goblin)
@@ -647,16 +583,7 @@ fn load_area_from_meta(
     }
     if !world.is_town && !prop_templates.is_empty() {
         let pseed = area_prop_seed(&world.area_id, opts.drlg_seed);
-        let is_outdoor = matches!(
-            world.area_id.as_str(),
-            "town_attack" | "old_ruins" | "weeping_hollow" | "festering_woods" | "highlands"
-        );
-        world.spawn_interact_props(
-            prop_templates,
-            pseed,
-            is_outdoor,
-            world.area_id == "crypt" || world.area_id == "halls_of_agony",
-        );
+        world.spawn_interact_props(prop_templates, pseed, flags.outdoor, flags.dungeon);
     }
 
     let view_max_tex = opts.max_tex.unwrap_or(1024);
@@ -698,11 +625,7 @@ fn load_area_from_meta(
         }
     }
 
-    let waypoint_pos = if meta.area_id == "tristram" {
-        Some([161.7, 75.0, 24.7])
-    } else {
-        None
-    };
+    let waypoint_pos = flags.hub.then_some(spawn);
 
     let mut area_gpu = LoadedAreaGpu {
         tile_apps,
@@ -802,13 +725,25 @@ fn pick_clip<'a>(
 }
 
 pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
+    if let WorldSource::Pack(pack) = &source {
+        crate::areas::install(crate::areas::AreaDirectory::from_pack(pack));
+    }
+    // `--area` overrides; otherwise a new game starts where the data says the story begins.
+    let start_area: String = if opts.area.is_empty() {
+        crate::areas::dir()
+            .start_area()
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        opts.area.clone()
+    };
     let initial_meta = prepare_area_with_seed(
         &source,
-        &canonical_area(&opts.area),
+        &canonical_area(&start_area),
         opts.no_props,
         opts.drlg_seed,
     )?;
-    let (monster_stats, monster_area_masks): (Vec<MonsterStats>, Vec<u8>) = match &source {
+    let (monster_stats, _monster_masks): (Vec<MonsterStats>, Vec<u8>) = match &source {
         WorldSource::Pack(pack) => {
             let meta_map: HashMap<String, (u8, bool, u8)> = pack
                 .catalog
@@ -917,7 +852,9 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             Vec::new(),
         ),
     };
-    let mut boss_def = boss_for_area(&all_bosses, &canonical_area(&opts.area)).cloned();
+    let mut boss_def = crate::areas::dir()
+        .boss(&all_bosses, &canonical_area(&start_area))
+        .cloned();
 
     if opts.test_audio {
         let WorldSource::Pack(pack) = &source else {
@@ -937,7 +874,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         };
         let raw_pool = pack.catalog.drlg_pools();
         let mut total_runs = 0usize;
-        for pool_id in ["cath", "crypt"] {
+        let mut pool_ids: Vec<String> = raw_pool.iter().map(|t| t.pool_id.clone()).collect();
+        pool_ids.sort();
+        pool_ids.dedup();
+        for pool_id in pool_ids.iter().map(String::as_str) {
             let defs = build_drlg_defs(&raw_pool, pool_id);
             if defs.is_empty() {
                 return Err(format!("DRLG pool `{pool_id}` is empty"));
@@ -945,7 +885,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             let mut sigs = HashSet::new();
             let mut nav_ok = 0usize;
             for seed in 1u64..=10 {
-                let layout = generate_dungeon(&defs, seed * 7919 + 13, 4)?;
+                let layout = generate_dungeon(&defs, seed * 7919 + 13, 4)?
+                    .with_tile_size(pool_tile_size(pack, &defs));
                 if layout.placements.is_empty() {
                     return Err(format!("pool `{pool_id}` seed {seed} produced 0 tiles"));
                 }
@@ -1171,7 +1112,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         let r = world.run_loot_smoke(&monster_stats)?;
         println!(
             "PASS --test-loot area=`{}` | kills={} drops={} picked={} equipped={} salvaged={} crafted=`{}` dps={:.1}->{:.1} save={}B sfx_events={}",
-            opts.area,
+            start_area,
             r.kills,
             r.drops_seen,
             r.picked,
@@ -1191,7 +1132,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             initial_meta.nav.run_walk_smoke(initial_meta.spawn_hint)?;
         println!(
             "PASS --test-walk area=`{}` ({}) | tiles={} walkable={} | spawn=({:.1},{:.1},{:.1}) end=({:.1},{:.1},{:.1}) moved={:.1} wall_blocks={}",
-            opts.area,
+            start_area,
             initial_meta.area_title,
             initial_meta.nav.tiles.len(),
             initial_meta.nav.walkable_count(),
@@ -1207,6 +1148,56 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         return Ok(());
     }
 
+    if opts.test_boss {
+        let dir = crate::areas::dir();
+        let mut fights = 0usize;
+        let mut wins = 0usize;
+        for node in &dir.nodes {
+            let Some(bd) = dir.boss(&all_bosses, &node.id) else {
+                continue;
+            };
+            let meta = prepare_area_with_seed(&source, &node.id, true, opts.drlg_seed)?;
+            let spawn = meta
+                .nav
+                .find_spawn(meta.spawn_hint)
+                .ok_or_else(|| format!("{}: no walkable spawn", node.id))?;
+            let mut world = CombatWorld::new(meta.nav, node.id.clone(), spawn, None);
+            world.hero.level = 12;
+            world.hero.recompute_stats(&exp_table);
+            spawn_configured_boss(&mut world, Some(bd));
+            let skills = dir.skills(&bd.id);
+            let (kinds, killed, ticks) = world.run_boss_smoke(30 * 240)?;
+            let used: Vec<&str> = (0..6)
+                .filter(|k| kinds & (1 << k) != 0)
+                .map(|k| ["burst", "summon", "movement", "hazard", "volley", "buff"][k])
+                .collect();
+            println!(
+                "  boss `{}` ({}) in `{}` | data_skills={} used=[{}] killed={} t={:.0}s",
+                bd.id,
+                bd.name,
+                node.id,
+                skills.len(),
+                used.join(","),
+                killed,
+                ticks as f32 / 30.0
+            );
+            fights += 1;
+            if killed && (skills.is_empty() || kinds != 0) {
+                wins += 1;
+            }
+        }
+        if fights == 0 {
+            return Err("--test-boss: pack stages no bosses".into());
+        }
+        if wins < fights {
+            return Err(format!(
+                "--test-boss: {wins}/{fights} bosses fought and used their skills"
+            ));
+        }
+        println!("PASS --test-boss | {wins}/{fights} data bosses fought with their data skills");
+        return Ok(());
+    }
+
     if opts.test_combat {
         if monster_stats.is_empty() {
             return Err(
@@ -1218,10 +1209,13 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             .find_spawn(initial_meta.spawn_hint)
             .ok_or_else(|| "no walkable spawn square".to_string())?;
         let mut world = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
+        // Spawn what the data places in this area (the whole table only if it places nothing).
+        let allowed = crate::areas::dir().allowed_monsters(&start_area);
+        world.spawn_wave_filtered(&monster_stats, &allowed, 10);
         let (spawned, kills, dmg) = world.run_combat_smoke(&monster_stats)?;
         println!(
             "PASS --test-combat area=`{}` ({}) | spawned={} kills={} max_dmg={:.0} hero_lv={} xp={} hp={:.0}/{:.0}",
-            opts.area,
+            start_area,
             initial_meta.area_title,
             spawned,
             kills,
@@ -1349,10 +1343,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 weapon_apps.insert(hero_weapon_sno, ga);
             }
         }
-        let start_canon = canonical_area(&opts.area);
-        let start_is_town = matches!(start_canon.as_str(), "tristram" | "cain" | "inn");
+        let start_canon = canonical_area(&start_area);
+        let start_is_town = crate::areas::dir().flags(&start_canon).safe;
         if !start_is_town || opts.spawn_boss {
-            let allowed = allowed_monsters_for_area(&monster_area_masks, &start_canon);
+            let allowed = crate::areas::dir().allowed_monsters(&start_canon);
             let subset = filter_archetypes(pack.world.monsters(), &allowed);
             ensure_combat_skins_loaded(
                 pack,
@@ -1379,13 +1373,13 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         )?);
     }
 
-    let start_allowed = allowed_monsters_for_area(&monster_area_masks, &canonical_area(&opts.area));
+    let start_allowed = crate::areas::dir().allowed_monsters(&canonical_area(&start_area));
     let (mut world, mut area_gpu) = load_area_state(
         &source,
         &mut renderer,
         &mut gpu,
         opts,
-        &opts.area,
+        &start_area,
         None,
         &mut skin_templates,
         &mut clips,
@@ -1678,27 +1672,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     max_age: 0.8,
                 });
             }
-        } else if world.area_id == "town_attack" {
-            world.show_voice_banner(
-                "拉姆福德队长",
-                "menu:npc_blacksmith",
-                "先把这波活死人摆平了再给你开门吧！新崔斯特姆的大门绝不能失守！",
-                8.0,
-            );
-        } else if world.area_id == "weeping_hollow" {
-            world.show_voice_banner(
-                "莉亚",
-                "menu:npc_leah",
-                "悲泣荒原浓雾弥漫，听说还有盗宝地精在墓园间出没！",
-                8.0,
-            );
         } else {
-            world.show_voice_banner(
-                "莉亚",
-                "menu:npc_leah",
-                "坠星击中了大教堂！凯恩叔叔一定还在下面，快随我前去。",
-                8.0,
-            );
+            world.show_voice_banner("", "", &area_gpu.area_title, 8.0);
         }
         if let Some(vb) = world.voice_banner.as_mut() {
             vb.age = 0.6;
@@ -1795,8 +1770,6 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             if p == UiPanel::Dialogue {
                 let cid = if opts.spawn_boss {
                     "sk_taunt"
-                } else if world.area_id == "cain" {
-                    "cain_intro"
                 } else {
                     "leah_intro"
                 };
@@ -1810,7 +1783,9 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         if opts.play_intro {
             if let WorldSource::Pack(pack) = &source {
                 if let Some(vp) = pack.video.as_ref() {
-                    let clip_id = if canonical_area(&opts.area) == "town_attack" {
+                    let clip_id = if crate::areas::dir().start_area()
+                        == Some(canonical_area(&start_area).as_str())
+                    {
                         let cid = class_intro_clip_id(world.hero.class);
                         if vp.clip(cid).is_some() {
                             cid
@@ -1969,10 +1944,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     }
 
     if let WorldSource::Pack(pack) = &source {
-        audio.set_area_bgm(&world.area_id, pack.audio.as_ref());
+        audio.set_area_bgm(world.area_outdoor, pack.audio.as_ref());
     }
     if ui.panel == UiPanel::None {
-        trigger_area_voice_banner(&mut world);
+        announce_area(&mut world, &area_gpu.area_title);
     }
 
     let mut input = InputHost::new();
@@ -2116,10 +2091,22 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                                     );
                                 }
                                 SCANCODE_F5 => quick_save = true,
-                                SCANCODE_1 => switch_area = Some("tristram".into()),
-                                SCANCODE_2 => switch_area = Some("cathedral".into()),
-                                SCANCODE_3 => switch_area = Some("cain".into()),
-                                SCANCODE_4 => switch_area = Some("inn".into()),
+                                SCANCODE_1 => {
+                                    switch_area =
+                                        crate::areas::dir().ids().first().map(|s| s.to_string())
+                                }
+                                SCANCODE_2 => {
+                                    switch_area =
+                                        crate::areas::dir().ids().get(1).map(|s| s.to_string())
+                                }
+                                SCANCODE_3 => {
+                                    switch_area =
+                                        crate::areas::dir().ids().get(2).map(|s| s.to_string())
+                                }
+                                SCANCODE_4 => {
+                                    switch_area =
+                                        crate::areas::dir().ids().get(3).map(|s| s.to_string())
+                                }
                                 _ => {}
                             }
                         }
@@ -2539,9 +2526,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 }
             }
             // Start authentic Act I campaign at New Tristram Gate (`town_attack`) when present.
-            let has_gate = ui.world_nodes.iter().any(|n| n.id == "town_attack");
-            if has_gate {
-                switch_area = Some("town_attack".into());
+            if let Some(start) = crate::areas::dir().start_area() {
+                switch_area = Some(start.to_string());
                 force_reload_area = true;
             }
         }
@@ -2642,12 +2628,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                             &mut clips,
                             &mut weapon_apps,
                         );
-                        let next_is_town =
-                            matches!(next_canon.as_str(), "tristram" | "cain" | "inn");
-                        boss_def = boss_for_area(&all_bosses, &next_canon).cloned();
+                        let next_is_town = crate::areas::dir().flags(&next_canon).safe;
+                        boss_def = crate::areas::dir().boss(&all_bosses, &next_canon).cloned();
                         let need_boss = qlog.wants_boss_in_area(&next_canon).is_some();
-                        let next_allowed =
-                            allowed_monsters_for_area(&monster_area_masks, &next_canon);
+                        let next_allowed = crate::areas::dir().allowed_monsters(&next_canon);
                         if let WorldSource::Pack(pack) = &source {
                             if !next_is_town || need_boss {
                                 let subset =
@@ -2699,7 +2683,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                                 };
                                 last_mm_tick = u32::MAX;
                                 if let WorldSource::Pack(pack) = &source {
-                                    audio.set_area_bgm(&world.area_id, pack.audio.as_ref());
+                                    audio.set_area_bgm(world.area_outdoor, pack.audio.as_ref());
                                 }
                                 if let Some(ref sp) = save_path {
                                     let _ = write_hero_save(sp, &world, &qlog, audio.is_muted());
@@ -2707,7 +2691,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                                 if need_boss {
                                     spawn_configured_boss(&mut world, boss_def.as_ref());
                                 }
-                                trigger_area_voice_banner(&mut world);
+                                announce_area(&mut world, &area_gpu.area_title);
                                 particles.clear();
                                 prewarm_particles(
                                     &mut particles,
@@ -2733,7 +2717,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         }
 
         if respawn_pressed {
-            let allowed = allowed_monsters_for_area(&monster_area_masks, &world.area_id);
+            let allowed = crate::areas::dir().allowed_monsters(&world.area_id);
             if !world.hero.is_alive() {
                 world.hero.respawn(area_gpu.spawn);
                 if !world.is_town && !monster_stats.is_empty() && world.alive_monsters() == 0 {
@@ -2909,7 +2893,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         if is_packed {
             if !world.summons.is_empty() && skin_templates.len() <= 1 {
                 if let WorldSource::Pack(pack) = &source {
-                    let allowed = allowed_monsters_for_area(&monster_area_masks, &world.area_id);
+                    let allowed = crate::areas::dir().allowed_monsters(&world.area_id);
                     let subset = filter_archetypes(pack.world.monsters(), &allowed);
                     ensure_combat_skins_loaded(
                         pack,
@@ -3206,13 +3190,13 @@ fn render_frame(
             wt.fog_start,
         ];
         frame.fog_params[0] = 1.0 / wt.fog_range.max(10.0);
-    } else if world.area_id == "old_ruins" {
+    } else if world.area_outdoor {
         frame.sun_color = [0.76, 0.56, 0.40, 0.0];
         frame.hemi_sky = [0.34, 0.36, 0.46, 0.0];
         frame.hemi_ground = [0.16, 0.12, 0.09, 0.0];
         frame.fog_color = [0.14, 0.11, 0.10, 78.0];
         frame.fog_params[0] = 1.0 / 165.0;
-    } else if world.area_id.starts_with("cath") || world.area_id == "crypt" {
+    } else {
         frame.sun_color = [0.58, 0.62, 0.78, 0.0];
         frame.hemi_sky = [0.22, 0.28, 0.42, 0.0];
         frame.hemi_ground = [0.09, 0.08, 0.11, 0.0];
@@ -5575,9 +5559,9 @@ fn emit_combat_particles(
 ) {
     if let Some(w) = weathers.iter().find(|w| w.area_id == world.area_id) {
         ps.emit_weather(world.hero.pos, w.rain_rate, w.mote_rate, w.mote_color, dt);
-    } else if world.area_id == "old_ruins" {
+    } else if world.area_outdoor {
         ps.emit_weather(world.hero.pos, 0.0, 26.0, [0.95, 0.62, 0.28], dt);
-    } else if world.area_id.starts_with("cath") || world.area_id == "crypt" {
+    } else if !world.is_town {
         ps.emit_weather(world.hero.pos, 0.0, 22.0, [0.58, 0.72, 0.96], dt);
     }
     let hpos = world.hero.pos;
@@ -5705,76 +5689,19 @@ fn build_dialogue_lines(
     }]
 }
 
-fn trigger_area_voice_banner(world: &mut CombatWorld) {
-    let entry: Option<(&str, &str, &str, &str)> = match world.area_id.as_str() {
-        "town_attack" => Some((
-            "拉姆福德队长",
-            "menu:npc_blacksmith",
-            "先把这波活死人摆平了再给你开门吧！新崔斯特姆的大门绝不能失守！",
-            "voice_rumford_gate",
-        )),
-        "tristram" => Some((
-            "莉亚",
-            "menu:npc_leah",
-            "陨星击中了老教堂，迪卡德叔叔还在里面……请先到新崔斯特姆与我交谈。",
-            "voice_leah_intro_0",
-        )),
-        "cathedral" => Some((
-            "迪卡·凯恩",
-            "menu:npc_cain",
-            "大教堂深处弥漫着亡灵的气息，小心那些复苏的骸骨！",
-            "voice_cain_greet",
-        )),
-        "old_ruins" => Some((
-            "拉姆福德队长",
-            "menu:npc_blacksmith",
-            "它砸在了老教堂的房顶上。沿着旧路往北就是大教堂废址。",
-            "voice_rumford_star",
-        )),
-        "weeping_hollow" => Some((
-            "莉亚",
-            "menu:npc_leah",
-            "悲泣荒原浓雾弥漫，听说还有盗宝地精在墓园间出没！",
-            "voice_leah_cainsroom",
-        )),
-        "festering_woods" => Some((
-            "迪卡·凯恩",
-            "menu:npc_cain",
-            "腐溃之林埋藏着古代奈非天的遗迹，务必谨慎前行。",
-            "voice_cain_sk_quest",
-        )),
-        "highlands" => Some((
-            "铁匠海德格",
-            "menu:npc_blacksmith",
-            "穿过这片高地便是李奥瑞克庄园，苦痛刑牢就在前方！",
-            "voice_blacksmith_intro",
-        )),
-        "crypt" => Some((
-            "铁匠海德格",
-            "menu:npc_blacksmith",
-            "地窖下藏着被诅咒的亵渎者，务必握紧手中的利刃！",
-            "voice_blacksmith_tristram",
-        )),
-        "cath_l2" | "halls_of_agony" => Some((
-            "骷髅王李奥瑞克",
-            "menu:npc_sking",
-            "你们永远也无法打败我！再往前一步，便是你们的葬身之地！",
-            "voice_sk_throne",
-        )),
-        _ => None,
-    };
-    if let Some((speaker, portrait, line, vk)) = entry {
-        world.show_voice_banner_voiced(speaker, portrait, line, vk, 5.8);
+/// Area-entry banner with the area's localized title from data.
+fn announce_area(world: &mut CombatWorld, title: &str) {
+    if !title.is_empty() {
+        world.push_toast(format!("进入：{title}"), [0.96, 0.86, 0.62, 1.0]);
     }
 }
 
 fn spawn_configured_boss(world: &mut CombatWorld, boss_def: Option<&PackedBossDef>) {
     if let Some(bd) = boss_def {
-        world.spawn_boss(
+        let id = world.spawn_boss(
             &bd.id, &bd.name, bd.max_hp, bd.damage, bd.radius, bd.scale, bd.xp, None,
         );
-    } else {
-        world.spawn_boss("skeleton_king", "骷髅王", 920.0, 24.0, 3.4, 1.38, 480, None);
+        world.set_monster_skills(id, crate::areas::dir().skills(&bd.id));
     }
 }
 
@@ -5850,7 +5777,7 @@ fn world_map_cursor(ui: &UiState, area_id: &str) -> usize {
     if !ui.world_nodes.is_empty() {
         ui.world_nodes.iter().position(|n| n.id == cur).unwrap_or(0)
     } else {
-        AREA_CYCLE.iter().position(|&a| a == cur).unwrap_or(0)
+        0
     }
 }
 
@@ -6058,38 +5985,11 @@ fn apply_hero_skill_pools(
     }
 }
 
-fn allowed_monsters_for_area(masks: &[u8], area_id: &str) -> Vec<usize> {
-    if masks.is_empty() {
-        return Vec::new();
-    }
-    let bit: u8 = if matches!(
-        area_id,
-        "town_attack" | "old_ruins" | "weeping_hollow" | "festering_woods" | "highlands"
-    ) {
-        0b001
-    } else if area_id == "crypt" {
-        0b100
-    } else {
-        0b010
-    };
-    let mut out: Vec<usize> = masks
-        .iter()
-        .enumerate()
-        .filter(|(_, &m)| (m & bit) != 0)
-        .map(|(i, _)| i)
-        .take(6)
-        .collect();
-    if masks.len() > 2 && !out.contains(&2) {
-        out.push(2);
-    }
-    out
-}
-
 fn filter_archetypes(
     all: &[PackedMonsterArchetype],
     allowed: &[usize],
 ) -> Vec<PackedMonsterArchetype> {
-    let mut out: Vec<PackedMonsterArchetype> = if allowed.is_empty() {
+    let out: Vec<PackedMonsterArchetype> = if allowed.is_empty() {
         all.iter().take(6).cloned().collect()
     } else {
         allowed
@@ -6097,25 +5997,7 @@ fn filter_archetypes(
             .filter_map(|&i| all.get(i).cloned())
             .collect()
     };
-    if let Some(gob) = all.iter().find(|a| a.id == "treasure_goblin") {
-        if !out.iter().any(|a| a.id == "treasure_goblin") {
-            out.push(gob.clone());
-        }
-    }
     out
-}
-
-fn boss_for_area<'a>(bosses: &'a [PackedBossDef], area_id: &str) -> Option<&'a PackedBossDef> {
-    let pref = match area_id {
-        "crypt" => "captain_daltyn",
-        "cath_l2" | "halls_of_agony" => "butcher",
-        _ => "skeleton_king",
-    };
-    bosses
-        .iter()
-        .find(|b| b.id == pref)
-        .or_else(|| bosses.iter().find(|b| b.id == "skeleton_king"))
-        .or_else(|| bosses.first())
 }
 
 fn area_prop_seed(area_id: &str, seed_override: Option<u64>) -> u64 {
