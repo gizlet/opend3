@@ -210,6 +210,16 @@ pub struct MonsterStats {
     pub is_skeleton: bool,
 }
 
+/// Optional data from the hero row and its active power headers. Older
+/// catalogs have no second pool and keep the previous one-pool behavior.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Discipline {
+    pub hatred_regen: f32,
+    pub base_max: f32,
+    pub regen: f32,
+    pub powers: std::collections::BTreeSet<i32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct HeroSim {
     pub class: HeroClass,
@@ -230,6 +240,8 @@ pub struct HeroSim {
     pub max_fury: f32,
     /// Base primary resource capacity in HeroClass::ALL order, before gear.
     resource_limits: [f32; 7],
+    discipline_rules: Option<Discipline>,
+    pub discipline: f32,
     pub level: u32,
     pub xp: u32,
     pub xp_next: u32,
@@ -306,6 +318,8 @@ impl HeroSim {
             fury: class.resource_start(),
             max_fury: class.resource_max(),
             resource_limits: HeroClass::ALL.map(HeroClass::resource_max),
+            discipline_rules: None,
+            discipline: 0.,
             level: 1,
             xp: 0,
             xp_next: 140,
@@ -378,6 +392,35 @@ impl HeroSim {
         self.state_time = 0.0;
         self.recompute_stats(exp_table);
         self.fury = self.starting_resource();
+        self.discipline = self.discipline_max();
+    }
+
+    pub fn set_discipline(&mut self, rules: Option<Discipline>) {
+        let initial = self.discipline_rules.is_none();
+        self.discipline_rules = rules;
+        let limit = self.discipline_max();
+        self.discipline = if initial {
+            limit
+        } else {
+            self.discipline.min(limit)
+        };
+    }
+
+    pub fn discipline_max(&self) -> f32 {
+        if self.class != HeroClass::DemonHunter {
+            return 0.;
+        }
+        self.discipline_rules
+            .as_ref()
+            .map_or(0., |d| d.base_max + self.stats.resources[6].max.max(0.))
+    }
+
+    pub fn uses_discipline(&self, skill: &SkillSpec) -> bool {
+        self.class == HeroClass::DemonHunter
+            && self
+                .discipline_rules
+                .as_ref()
+                .is_some_and(|d| d.powers.contains(&skill.power_sno))
     }
 
     /// Installing a new catalog can resize a full starting pool. Reinstalling
@@ -412,6 +455,7 @@ impl HeroSim {
             + self.stats.resource_bonus.max(0.)
             + self.stats.resource_for(self.class).max;
         self.fury = self.fury.min(self.max_fury);
+        self.discipline = self.discipline.min(self.discipline_max());
     }
 
     pub fn refresh_skill_names(&mut self, power_names: &HashMap<i32, String>) {
@@ -719,7 +763,12 @@ impl HeroSim {
         } else {
             0.
         };
-        if self.fury < self.stats.resource_cost(base) {
+        let available = if self.uses_discipline(spec) {
+            self.discipline
+        } else {
+            self.fury
+        };
+        if available < self.stats.resource_cost(base) {
             return None;
         }
         // Source cooldowns already include the selected rune. The primary has
@@ -795,6 +844,7 @@ impl HeroSim {
         self.hp = self.max_hp;
         self.refresh_resource_limit();
         self.fury = self.starting_resource().max(self.max_fury * 0.5);
+        self.discipline = self.discipline_max();
         self.shield_hp = 0.0;
         self.state = AnimState::Idle;
         self.state_time = 0.0;
@@ -2615,9 +2665,18 @@ impl CombatWorld {
                 self.hero.hp = (self.hero.hp + self.hero.max_hp * 0.25 * dt).min(self.hero.max_hp);
                 self.hero.fury = (self.hero.fury + 30.0 * dt).min(self.hero.max_fury);
             } else {
-                let regen = self.hero.class.resource_regen()
-                    + self.hero.stats.resource_for(self.hero.class).regen;
+                let base = match (&self.hero.discipline_rules, self.hero.class) {
+                    (Some(d), HeroClass::DemonHunter) => d.hatred_regen,
+                    _ => self.hero.class.resource_regen(),
+                };
+                let regen = base + self.hero.stats.resource_for(self.hero.class).regen;
                 self.hero.fury = (self.hero.fury + regen * dt).clamp(0.0, self.hero.max_fury);
+            }
+            if self.hero.class == HeroClass::DemonHunter {
+                if let Some(d) = &self.hero.discipline_rules {
+                    self.hero.discipline =
+                        (self.hero.discipline + d.regen * dt).min(self.hero.discipline_max());
+                }
             }
             self.step_hero(input, dt);
         }
@@ -2953,7 +3012,12 @@ impl CombatWorld {
             self.hero.end_dash();
         }
         if base_cost > 0. {
-            self.hero.spend(base_cost);
+            if self.hero.uses_discipline(&self.hero.skills[slot]) {
+                let paid = self.hero.stats.resource_cost(base_cost);
+                self.hero.discipline = (self.hero.discipline - paid).max(0.);
+            } else {
+                self.hero.spend(base_cost);
+            }
         }
         self.hero.skill_cds[slot] = cooldown;
         self.hero.skill_cd_max[slot] = cooldown;
@@ -3003,7 +3067,7 @@ impl CombatWorld {
     fn resolve_cast(&mut self, spec: &SkillSpec, rune: u8, primary: bool) {
         let hit = self.fire_skill_effect(spec, rune);
         let gain = spec.cast_delta(rune);
-        if gain <= 0. {
+        if gain <= 0. || self.hero.uses_discipline(spec) {
             return;
         }
         // Melee and crowd control resolve at once. A dash reports launch here
@@ -5982,6 +6046,60 @@ mod damage_tests {
         hero.stats.resources[0].max = 10.;
         hero.set_resource_limits(limits);
         assert_eq!((hero.max_fury, hero.fury), (610., 600.));
+    }
+
+    #[test]
+    fn discipline_is_charged_instead_of_hatred_for_both_input_paths() {
+        let mut w = encounter();
+        w.monsters.clear();
+        let class = HeroClass::DemonHunter;
+        w.hero.set_class(class, &HashMap::new(), &[]);
+        let skill = w.hero.skills[2].clone();
+        let rules = Discipline {
+            hatred_regen: 4.,
+            base_max: 30.,
+            regen: 1.,
+            powers: [skill.power_sno].into_iter().collect(),
+        };
+        w.hero.set_discipline(Some(rules.clone()));
+        assert_eq!(w.hero.discipline, 30.);
+        let main = w.hero.max_fury;
+        w.hero.stats.resources[6].max = 4.;
+        w.hero.refresh_resource_limit();
+        assert_eq!(w.hero.discipline_max(), 34.);
+        assert_eq!(w.hero.max_fury, main);
+        for slot in [0, 2] {
+            w.hero.skills[slot] = skill.clone();
+            w.hero.skills[slot].casts[4].cost = Some(8.);
+            w.hero.skill_runes[slot] = 4;
+            w.hero.stats.resource_cost_reduction = 25.;
+            w.hero.fury = main;
+            w.hero.discipline = 5.9;
+            assert!(w.begin_cast(slot).is_none());
+            assert_eq!(w.hero.discipline, 5.9);
+            assert_eq!(w.hero.skill_cds[slot], 0.);
+            w.hero.fury = 0.;
+            w.hero.discipline = 7.;
+            assert!(w.begin_cast(slot).is_some());
+            assert_eq!((w.hero.fury, w.hero.discipline), (0., 1.));
+            w.hero.set_discipline(Some(rules.clone()));
+            assert_eq!(w.hero.discipline, 1.);
+        }
+        for _ in 0..30 {
+            w.step(CombatInput {
+                dt: 1. / 30.,
+                ..Default::default()
+            });
+        }
+        assert!((w.hero.discipline - 2.).abs() < 0.001);
+        assert!((w.hero.fury - 4.).abs() < 0.001);
+        w.hero.discipline = 34.;
+        w.hero.stats.resources[6].max = 0.;
+        w.hero.refresh_resource_limit();
+        assert_eq!(w.hero.discipline, 30.);
+        w.hero.set_class(HeroClass::Wizard, &HashMap::new(), &[]);
+        assert_eq!(w.hero.discipline_max(), 0.);
+        assert!(!w.hero.uses_discipline(&skill));
     }
 
     #[test]

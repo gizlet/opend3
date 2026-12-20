@@ -1435,7 +1435,13 @@ pub fn draw_modal_panel(
                     .skill_damage_mult(sk, active_rune, sk.effect.base_dmg_mult());
             let delta = sk.cast_delta(active_rune);
             let cast = sk.cast(active_rune);
-            let cost_str = if sk.resource_per_sec > 0.0 {
+            let cost_str = if world.hero.uses_discipline(sk) {
+                if cast.cost.is_some() {
+                    format!("戒律{:.0}", -delta)
+                } else {
+                    format!("戒律≈{:.0}", -delta)
+                }
+            } else if sk.resource_per_sec > 0.0 {
                 format!("耗{:.0}/s", sk.resource_per_sec)
             } else if delta < 0.0 {
                 format!("耗{:.0}", -delta)

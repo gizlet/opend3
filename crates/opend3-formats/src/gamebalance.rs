@@ -289,6 +289,8 @@ pub struct CharacterRow {
     pub base_life: f32,
     pub life_per_level: f32,
     pub primary_resource_max: f32,
+    /// Only the known primary/secondary pair with a level-independent cap.
+    pub hunter_resources: Option<HunterResources>,
 }
 
 #[derive(Clone, Debug)]
@@ -509,6 +511,39 @@ pub struct GameBalance {
     pub table: GameBalanceTable,
 }
 
+/// Hero resource slots at 0x130/0x134 index the same resources as the
+/// attribute parameters. A default cap alone is also present on single-pool heroes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HunterResources {
+    pub hatred_regen: f32,
+    pub discipline_max: f32,
+    pub discipline_regen: f32,
+}
+
+fn discipline_fields(row: &[u8]) -> Option<HunterResources> {
+    if read_i32(row, 0x130).ok()? != 5
+        || read_i32(row, 0x134).ok()? != 6
+        || read_f32(row, 0x16c).ok()? != 0.
+        || read_f32(row, 0x178).ok()? != 0.
+    {
+        return None;
+    }
+    let limit = read_f32(row, 0x174).ok()?;
+    let regen = read_f32(row, 0x17c).ok()?;
+    let hatred_regen = read_f32(row, 0x170).ok()?;
+    (limit.is_finite()
+        && limit > 0.
+        && regen.is_finite()
+        && regen >= 0.
+        && hatred_regen.is_finite()
+        && hatred_regen >= 0.)
+        .then_some(HunterResources {
+            hatred_regen,
+            discipline_max: limit,
+            discipline_regen: regen,
+        })
+}
+
 impl GameBalance {
     pub fn parse(buf: &[u8]) -> Result<Self> {
         let (version, sno_id) = read_sno_header(buf)?;
@@ -664,6 +699,7 @@ impl GameBalance {
                     let hash = gbid_hash(&name);
                     let primary_res = finite_pos(read_f32(chunk, 0x168)?);
                     rows.push(CharacterRow {
+                        hunter_resources: discipline_fields(chunk),
                         name,
                         hash,
                         actor_male_sno: read_i32(chunk, 0x108)?,
@@ -1372,6 +1408,36 @@ mod tests {
         assert_eq!(gbid_hash("Axe"), 109_694);
         assert_eq!(gbid_hash("axe"), gbid_hash("AXE"));
         assert_eq!(gbid_hash("Axe_1H_001"), 1_661_412_390);
+    }
+
+    #[test]
+    fn secondary_resource_needs_both_indices_and_valid_static_values() {
+        let mut row = [0u8; HERO_STRIDE];
+        put(&mut row, 0x130, 5);
+        put(&mut row, 0x174, 30f32.to_bits() as i32);
+        put(&mut row, 0x17c, 1f32.to_bits() as i32);
+        assert_eq!(discipline_fields(&row), None);
+        put(&mut row, 0x134, 6);
+        put(&mut row, 0x170, 4f32.to_bits() as i32);
+        assert_eq!(
+            discipline_fields(&row),
+            Some(HunterResources {
+                hatred_regen: 4.,
+                discipline_max: 30.,
+                discipline_regen: 1.
+            })
+        );
+        for (at, val) in [
+            (0x130, 4),
+            (0x178, 1),
+            (0x174, 0),
+            (0x174, f32::NAN.to_bits() as i32),
+            (0x17c, (-1f32).to_bits() as i32),
+        ] {
+            let mut invalid = row;
+            put(&mut invalid, at, val);
+            assert_eq!(discipline_fields(&invalid), None);
+        }
     }
 
     #[test]

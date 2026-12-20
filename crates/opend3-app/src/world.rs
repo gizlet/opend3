@@ -853,7 +853,7 @@ pub(crate) fn run_session(
         opts.drlg_seed,
     )?;
     let monster_stats = monster_table(pack);
-    let cast_inputs = pack.catalog.cast_inputs()?;
+    let (cast_inputs, discipline) = pack.catalog.cast_data()?;
     let mut resource_limits = [0.; 7];
     if !cast_inputs.is_empty() {
         for h in pack.catalog.heroes() {
@@ -886,6 +886,22 @@ pub(crate) fn run_session(
                 .map(|p| (p.sno_id, p.display_name))
                 .collect();
             let pools = build_hero_skill_pools(pack, &pnames, &cast_inputs);
+            if let Some(d) = &discipline {
+                let valid = pools
+                    .get(&HeroClass::DemonHunter)
+                    .is_some_and(|(skills, _)| {
+                        d.powers.iter().all(|id| {
+                            skills.iter().any(|s| {
+                                s.power_sno == *id
+                                    && s.category == 11
+                                    && !matches!(s.effect, SkillEffect::ChannelAoe { .. })
+                            })
+                        })
+                    });
+                if !valid {
+                    return Err("CAST references a missing or incompatible secondary skill".into());
+                }
+            }
             if !cast_inputs.is_empty() {
                 let installed = pools
                     .values()
@@ -1239,6 +1255,7 @@ pub(crate) fn run_session(
         let mut world = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
         world.exp_table = exp_table;
         world.hero.set_resource_limits(resource_limits);
+        world.hero.set_discipline(discipline.clone());
         let pools_vec: Vec<(HeroClass, Vec<SkillSpec>, Vec<PassiveSpec>)> = HeroClass::ALL
             .iter()
             .map(|&cls| {
@@ -1257,11 +1274,12 @@ pub(crate) fn run_session(
             .filter(|s| !s.dmg_formula.is_empty())
             .count();
         println!(
-            "PASS --test-skills-all | classes=7 active_skills={skills_tested} passives={passives_seen} rune_swaps={rune_swaps} formulas={formulas_present} max_dmg={max_dmg:.0} cast_inputs={} costs={} first_hits={} cooldowns={}",
+            "PASS --test-skills-all | classes=7 active_skills={skills_tested} passives={passives_seen} rune_swaps={rune_swaps} formulas={formulas_present} max_dmg={max_dmg:.0} cast_inputs={} costs={} first_hits={} cooldowns={} secondary_skills={}",
             cast_inputs.len(),
             cast_inputs.values().filter(|v| v[0].cost.is_some()).count(),
             cast_inputs.values().filter(|v| v[0].first_hit.is_some()).count(),
             cast_inputs.values().filter(|v| v[0].cooldown.is_some()).count(),
+            discipline.as_ref().map_or(0,|d|d.powers.len()),
         );
         return Ok(());
     }
@@ -1303,6 +1321,7 @@ pub(crate) fn run_session(
         campaign.item_templates = item_templates;
         campaign.hero.set_catalog = set_catalog.clone();
         campaign.hero.set_resource_limits(resource_limits);
+        campaign.hero.set_discipline(discipline.clone());
         campaign.affix_defs = affix_defs;
         campaign.gem_defs = gem_defs;
         campaign.drop_policy = drop_policy;
@@ -1718,6 +1737,7 @@ pub(crate) fn run_session(
     world.exp_table = exp_table.clone();
     world.hero.default_weapon_app_sno = hero_weapon_sno;
     world.hero.set_resource_limits(resource_limits);
+    world.hero.set_discipline(discipline);
     let desired_class = restore_hero(
         &mut world,
         opts,
@@ -5588,6 +5608,18 @@ fn build_hud(
         &f_str,
         [255, 248, 236, 245],
     );
+    if world.hero.discipline_max() > 0. {
+        let amount = format!(
+            "{:.0}/{:.0}",
+            world.hero.discipline,
+            world.hero.discipline_max()
+        );
+        let fs = scale * 0.54;
+        let x = orb_cx - hud.measure_text(&amount, fs) * 0.5;
+        let y = orb_cy + 6. * scale;
+        hud.text(x, y + 1., fs, &amount, [5, 8, 15, 245]);
+        hud.text(x, y, fs, &amount, [133, 218, 255, 255]);
+    }
     // Cyan/gold level badge tucked at bottom-right of orb (matching Switch paragon/level badge)
     let lv_str = format!("{}", world.hero.level);
     let lv_sc = scale * 0.78;

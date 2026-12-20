@@ -117,6 +117,7 @@ pub struct Economy {
     pub sets: SetCatalog,
     /// Identical cast inputs are used for modifier eligibility and gameplay.
     pub cast_inputs: super::casts::CastTable,
+    pub discipline: Option<opend3_sim::combat::Discipline>,
     pub affixes: Vec<AffixData>,
     pub recipes: Vec<RecipeData>,
     pub gems: Vec<GemData>,
@@ -516,6 +517,8 @@ pub fn build_economy_with_recipe_rules(
     let mut item_rows: Vec<(ItemRow, u8)> = Vec::new();
     let mut affix_rows: Vec<AffixRow> = Vec::new();
     let mut active_skills = HashMap::new();
+    let mut discipline: Option<opend3_sim::combat::Discipline> = None;
+    let mut seen_hunter = false;
     let mut active_refs = BTreeSet::new();
     let power_strings = arc
         .read_sno(crate::catalog::POWERS_STRINGLIST_SNO)
@@ -569,6 +572,27 @@ pub fn build_economy_with_recipe_rules(
                     else {
                         continue;
                     };
+                    if cls == HeroClass::DemonHunter {
+                        if seen_hunter {
+                            // Remove previous selectors together with their costs if
+                            // a duplicate class row makes the resource limits ambiguous.
+                            if let Some(old) = discipline.take() {
+                                for id in old.powers {
+                                    active_skills.remove(&id);
+                                }
+                            }
+                        } else {
+                            discipline =
+                                hero.hunter_resources
+                                    .map(|rules| opend3_sim::combat::Discipline {
+                                        hatred_regen: rules.hatred_regen,
+                                        base_max: rules.discipline_max,
+                                        regen: rules.discipline_regen,
+                                        powers: BTreeSet::new(),
+                                    });
+                        }
+                        seen_hunter = true;
+                    }
                     let starters = cls.build_skills(&HashMap::new());
                     for a in kit.actives {
                         if !active_refs.insert(a.power_sno) {
@@ -607,6 +631,23 @@ pub fn build_economy_with_recipe_rules(
                             Default::default(),
                         );
                         let key = format!("{}_desc", e.name.to_ascii_lowercase());
+                        if power.sno_id == a.power_sno
+                            && power.version == opend3_formats::power::EXPECTED_POWER_VERSION
+                            && cls == HeroClass::DemonHunter
+                            && a.category == 11
+                            && power.secondary_resource == Some(true)
+                            && !matches!(spec.effect, SkillEffect::ChannelAoe { .. })
+                        {
+                            if let Some(d) = &mut discipline {
+                                d.powers.insert(a.power_sno);
+                            }
+                        }
+                        if power.secondary_resource == Some(true)
+                            && cls == HeroClass::DemonHunter
+                            && discipline.is_none()
+                        {
+                            continue;
+                        }
                         spec.casts = super::casts::compile(
                             &power,
                             cls,
@@ -1143,6 +1184,10 @@ pub fn build_economy_with_recipe_rules(
             .is_some_and(|v| v.iter().any(|t| i32::from(t.pieces) == row.pieces));
         base_stats.add(complete, || row.name.clone());
     }
+    if let Some(d) = &mut discipline {
+        d.powers.retain(|id| active_skills.contains_key(id));
+    }
+    let discipline = discipline.filter(|d| !d.powers.is_empty());
     let [casts, costs, gains, cooldowns] = super::casts::coverage(&active_refs, &active_skills);
     let cast_inputs = active_skills
         .iter()
@@ -1153,6 +1198,7 @@ pub fn build_economy_with_recipe_rules(
         items,
         sets,
         cast_inputs,
+        discipline,
         affixes,
         recipes,
         gems,
@@ -1493,7 +1539,12 @@ mod tests {
         assert!(parse(1293, 247585).is_none());
         assert!(parse(231, 7).is_none());
         assert!(parse(1208, 0).is_none());
-        assert!(parse(152, 6).is_none());
+        let discipline = parse(152, 6).unwrap();
+        assert_eq!(
+            (discipline.kind, discipline.min, discipline.max),
+            (AffixKind::DisciplineMax, 0.05, 0.15)
+        );
+        assert!(parse(152, 5).is_none());
     }
 
     #[test]

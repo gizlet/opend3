@@ -311,10 +311,11 @@ pub enum AffixKind {
     FuryRegen = 133,
     FireThorns = 134,
     HolyThorns = 135,
+    DisciplineMax = 136,
 }
 
 impl AffixKind {
-    pub const ALL: [Self; 136] = [
+    pub const ALL: [Self; 137] = [
         Self::Strength,
         Self::Dexterity,
         Self::Intelligence,
@@ -451,6 +452,7 @@ impl AffixKind {
         Self::FuryRegen,
         Self::FireThorns,
         Self::HolyThorns,
+        Self::DisciplineMax,
     ];
 
     pub const fn from_u8(v: u8) -> Option<Self> {
@@ -531,6 +533,7 @@ impl AffixKind {
             Self::SpiritMax => format!("{value:+.1} 内力上限"),
             Self::WrathMax => format!("{value:+.1} 圣怒上限"),
             Self::EssenceMax => format!("{value:+.1} 精华上限"),
+            Self::DisciplineMax => format!("{value:+.1} 戒律上限"),
             Self::ManaRegen => format!("{value:+.1} 法力每秒回复"),
             Self::ArcanePowerRegen => format!("{value:+.1} 奥能每秒回复"),
             Self::SpiritRegen => format!("{value:+.1} 内力每秒回复"),
@@ -818,6 +821,7 @@ impl AffixModifier {
             (152, 1) => K::ArcanePowerMax,
             (152, 2) => K::FuryMax,
             (152, 3) => K::SpiritMax,
+            (152, 6) => K::DisciplineMax,
             (152, 7) => K::WrathMax,
             (152, 8) => K::EssenceMax,
             (158, 0) => K::ManaRegen,
@@ -925,6 +929,7 @@ impl AffixModifier {
                     | K::ArcanePowerMax
                     | K::FuryMax
                     | K::SpiritMax
+                    | K::DisciplineMax
                     | K::WrathMax
                     | K::EssenceMax
                     | K::ManaRegen
@@ -2261,6 +2266,7 @@ impl DerivedStats {
                     AffixKind::ArcanePowerMax => s.resources[1].max += af.value,
                     AffixKind::FuryMax => s.resources[2].max += af.value,
                     AffixKind::SpiritMax => s.resources[3].max += af.value,
+                    AffixKind::DisciplineMax => s.resources[6].max += af.value,
                     AffixKind::WrathMax => s.resources[7].max += af.value,
                     AffixKind::EssenceMax => s.resources[8].max += af.value,
                     AffixKind::ManaRegen => s.resources[0].regen += af.value,
