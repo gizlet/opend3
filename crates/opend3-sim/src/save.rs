@@ -30,6 +30,8 @@ pub struct SaveData {
     /// Optional equipped active skill `Power` SNOs (4 slots) & rune indices (`0..=5`).
     pub skill_snos: Vec<u32>,
     pub skill_runes: Vec<u8>,
+    /// Manual selections only. None is an older save, Some([]) deliberately clears all slots.
+    pub passive_snos: Option<Vec<i32>>,
 }
 
 impl SaveData {
@@ -50,6 +52,15 @@ impl SaveData {
         let snos: Vec<String> = self.skill_snos.iter().map(|v| v.to_string()).collect();
         let runes: Vec<String> = self.skill_runes.iter().map(|v| v.to_string()).collect();
         let m = self.inventory.materials;
+        let passives = self.passive_snos.as_ref().map_or_else(String::new, |ids| {
+            format!(
+                "  \"passive_snos\": [{}],\n",
+                ids.iter()
+                    .map(i32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
         let gems: Vec<String> = self
             .inventory
             .gems
@@ -57,7 +68,7 @@ impl SaveData {
             .map(|(g, n)| format!("\"{}:{n}\"", esc(g)))
             .collect();
         format!(
-            "{{\n  \"version\": {},\n  \"hero_class\": \"{}\",\n  \"area_id\": \"{}\",\n  \"level\": {},\n  \"xp\": {},\n  \"kills\": {},\n  \"muted\": {},\n  \"gold\": {},\n  \"next_uid\": {},\n  \"materials\": [{}, {}, {}, {}, {}],\n  \"gems\": [{}],\n  \"completed_quests\": [{}],\n  \"quest_checkpoint\": {},\n  \"skill_snos\": [{}],\n  \"skill_runes\": [{}],\n  \"equipped\": [{}],\n  \"bag\": [{}]\n}}\n",
+            "{{\n  \"version\": {},\n  \"hero_class\": \"{}\",\n  \"area_id\": \"{}\",\n  \"level\": {},\n  \"xp\": {},\n  \"kills\": {},\n  \"muted\": {},\n  \"gold\": {},\n  \"next_uid\": {},\n  \"materials\": [{}, {}, {}, {}, {}],\n  \"gems\": [{}],\n  \"completed_quests\": [{}],\n  \"quest_checkpoint\": {},\n  \"skill_snos\": [{}],\n  \"skill_runes\": [{}],\n{passives}  \"equipped\": [{}],\n  \"bag\": [{}]\n}}\n",
             self.version,
             esc(&self.hero_class),
             esc(&self.area_id),
@@ -123,6 +134,20 @@ impl SaveData {
             .into_iter()
             .map(|v| v.min(5) as u8)
             .collect();
+        let passive_snos = p.find_u32_array("passive_snos").and_then(|ids| {
+            if ids.len() > 4 {
+                return None;
+            }
+            let mut result = Vec::new();
+            for id in ids {
+                let v = i32::try_from(id).ok()?;
+                if v <= 0 || result.contains(&v) {
+                    return None;
+                }
+                result.push(v);
+            }
+            Some(result)
+        });
         let mut equipped = p.find_item_array("equipped", true)?;
         equipped.resize(EQUIP_SLOT_COUNT, None);
         let bag: Vec<ItemInstance> = p
@@ -150,6 +175,7 @@ impl SaveData {
             quest_checkpoint: p.find_checkpoint(),
             skill_snos,
             skill_runes,
+            passive_snos,
         })
     }
 
@@ -415,6 +441,9 @@ fn parse_item_obj(obj: &str) -> Result<ItemInstance, String> {
                         .and_then(|v| v.parse::<f32>().ok())
                         .filter(|v| v.is_finite());
                     if let (Some(kind), Some(value)) = (kind, value) {
+                        if kind == AffixKind::PassiveGrant && value != 1. {
+                            return Err("invalid passive grant amount".into());
+                        }
                         let power_sno = if kind.targets_power() {
                             values
                                 .next()
@@ -558,6 +587,24 @@ mod tests {
     }
 
     #[test]
+    fn manual_passive_loadout_distinguishes_empty_legacy_and_malformed_fields() {
+        for json in [
+            "{}",
+            r#"{"passive_snos":[0]}"#,
+            r#"{"passive_snos":[34,34]}"#,
+            r#"{"passive_snos":[1,2,3,4,5]}"#,
+            r#"{"passive_snos":[2147483648]}"#,
+        ] {
+            assert_eq!(SaveData::from_json(json).unwrap().passive_snos, None);
+        }
+        for json in [r#"{"passive_snos":[]}"#, r#"{"passive_snos":[4,2,6,1]}"#] {
+            let save = SaveData::from_json(json).unwrap();
+            assert!(save.passive_snos.is_some());
+            assert_eq!(SaveData::from_json(&save.to_json()).unwrap(), save);
+        }
+    }
+
+    #[test]
     fn save_data_roundtrips_with_items_and_cjk() {
         let mut inv = Inventory::new();
         inv.gold = 1234;
@@ -622,6 +669,7 @@ mod tests {
             }),
             skill_snos: vec![80263, 96296, 97435, 79446],
             skill_runes: vec![0, 2, 1, 5],
+            passive_snos: Some(vec![23, 67]),
         };
         let json = save.to_json();
         let got = SaveData::from_json(&json).unwrap();

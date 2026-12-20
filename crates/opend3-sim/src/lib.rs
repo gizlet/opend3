@@ -4,6 +4,7 @@ pub mod combat;
 pub mod drlg;
 pub mod formula;
 pub mod items;
+pub mod passives;
 pub mod quest;
 mod reach;
 pub use reach::NavComponent;

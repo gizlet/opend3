@@ -529,6 +529,7 @@ pub fn refresh_story<P: AsRef<Path>>(
     catalog.set_rune_data(&economy.runes);
     catalog.set_weapon_hits(&economy.hits);
     catalog.set_affix_groups(&economy.groups);
+    catalog.set_passive_rules(&economy.passives);
     catalog.set_affixes(&affixes);
     catalog.set_recipes(&recipes);
     catalog.set_gems(&gems, &gem_recipes);

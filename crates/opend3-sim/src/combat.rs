@@ -549,6 +549,23 @@ impl HeroSim {
         next
     }
 
+    /// Restore a whole manual selection only when the current kit recognizes
+    /// it. Gear grants are recomputed separately and never use a slot.
+    pub fn restore_passives(&mut self, ids: &[i32]) -> bool {
+        if ids.len() > 4
+            || ids.iter().enumerate().any(|(i, id)| {
+                *id <= 0
+                    || ids[..i].contains(id)
+                    || !self.passive_pool.iter().any(|p| p.power_sno == *id)
+            })
+        {
+            return false;
+        }
+        self.equipped_passives.clear();
+        self.equipped_passives.extend_from_slice(ids);
+        true
+    }
+
     pub fn toggle_passive(&mut self, power_sno: i32) -> Option<bool> {
         if !self.passive_pool.iter().any(|p| p.power_sno == power_sno) {
             return None;
@@ -660,9 +677,21 @@ impl HeroSim {
             }
             _ => {}
         }
-        // Apply equipped catalog passive bonuses (up to 4).
-        for &psno in &self.equipped_passives {
-            if let Some(p) = self.passive_pool.iter().find(|p| p.power_sno == psno) {
+        // A passive is evaluated once even when both an item and a selected
+        // skill grant it. Only the current hero kit can activate a grant.
+        for p in &self.passive_pool {
+            let selected = self.equipped_passives.contains(&p.power_sno);
+            if let Some(rule) = p.rule {
+                if rule.valid()
+                    && rule.class == self.class
+                    && (selected
+                        || rule
+                            .grant
+                            .is_some_and(|id| gear.grants_passive(self.level, id)))
+                {
+                    rule.apply(&mut s);
+                }
+            } else if selected {
                 match p.kind {
                     1 => s.armor *= 1.10,
                     2 => {
@@ -2666,7 +2695,12 @@ impl CombatWorld {
             } else {
                 let base = match (&self.hero.discipline_rules, self.hero.class) {
                     (Some(d), HeroClass::DemonHunter) => d.hatred_regen,
-                    _ => self.hero.class.resource_regen(),
+                    _ => self
+                        .hero
+                        .stats
+                        .passives
+                        .fury_per_second
+                        .unwrap_or_else(|| self.hero.class.resource_regen()),
                 };
                 let regen = base + self.hero.stats.resource_for(self.hero.class).regen;
                 self.hero.fury = (self.hero.fury + regen * dt).clamp(0.0, self.hero.max_fury);
@@ -3754,14 +3788,40 @@ impl CombatWorld {
             .copied()
             .unwrap_or_default();
         let type_multiplier = (1.0 + versus * 0.01).max(0.);
+        let distance = dist2_xy(
+            [self.hero.pos[0], self.hero.pos[1]],
+            [target.pos[0], target.pos[1]],
+        );
+        let passive = self
+            .hero
+            .stats
+            .passives
+            .damage(distance, target.hp, target.max_hp);
         let elite_multiplier = self
             .hero
             .stats
             .damage_multiplier(target.is_elite || target.is_boss, None);
-        let is_crit =
-            self.next_f32() < (self.hero.crit_chance.clamp(0.05, 0.75) + crit_bonus).clamp(0., 1.);
+        // Only scan for neighbours when this specific rule is equipped.
+        let isolated = self
+            .hero
+            .stats
+            .passives
+            .isolated_crit
+            .map_or(0., |(radius2, bonus)| {
+                let pos = [target.pos[0], target.pos[1]];
+                if self.monsters.iter().enumerate().any(|(i, m)| {
+                    i != idx && m.is_alive() && dist2_xy(pos, [m.pos[0], m.pos[1]]) <= radius2
+                }) {
+                    0.
+                } else {
+                    bonus
+                }
+            });
+        let is_crit = self.next_f32()
+            < (self.hero.crit_chance.clamp(0.05, 0.75) + crit_bonus + isolated).clamp(0., 1.);
         let jitter = 0.90 + self.next_f32() * 0.20;
         let dmg = (raw_dmg
+            * passive
             * type_multiplier
             * elite_multiplier
             * jitter
@@ -3813,7 +3873,10 @@ impl CombatWorld {
         };
         self.resolve_monster_damage(idx, dmg, Some(hit));
         if !self.in_proc && self.hero.is_alive() && self.monsters[idx].is_alive() && raw_dmg > 0. {
-            self.roll_bleeds(self.monsters[idx].id, type_multiplier * elite_multiplier);
+            self.roll_bleeds(
+                self.monsters[idx].id,
+                type_multiplier * elite_multiplier * passive,
+            );
         }
     }
 
@@ -5061,6 +5124,10 @@ impl CombatWorld {
         if self.hero.stats.block_chance > 0.0
             && self.next_f32() < self.hero.stats.block_chance * 0.01
         {
+            let gain = self.hero.stats.passives.wrath_on_block;
+            if gain > 0. {
+                self.hero.fury = (self.hero.fury + gain).min(self.hero.max_fury);
+            }
             if let Some(block) = self.hero.stats.shield_block {
                 let amount = block.min + self.next_f32() * block.delta;
                 dmg = (dmg - amount).max(0.);
@@ -5476,6 +5543,7 @@ impl CombatWorld {
             quest_checkpoint: None,
             skill_snos: Vec::new(),
             skill_runes: Vec::new(),
+            passive_snos: Some(self.hero.equipped_passives.clone()),
         };
         let json = save.to_json();
         let loaded = SaveData::from_json(&json)?;
@@ -6726,6 +6794,134 @@ mod damage_tests {
         w.step_bleeds(1.);
         assert_eq!(w.monsters[0].hp, hp);
         assert!(w.bleeds.is_empty());
+    }
+
+    #[test]
+    fn item_and_skill_passives_share_one_stat_and_require_current_class_and_level() {
+        use crate::{
+            items::{roll_item_for_slot, AffixKind},
+            passives::{Kind, Rule},
+        };
+        let mut hero = HeroSim::new([0.; 3]);
+        hero.set_class(HeroClass::Necromancer, &HashMap::new(), &[]);
+        let mut p = PassiveSpec::from_catalog(67, "", "test", 1);
+        p.rule = Some(Rule {
+            class: hero.class,
+            kind: Kind::MaxEssence,
+            value: 40.,
+            secondary: 0.,
+            grant: Some(405),
+        });
+        let base = hero.max_fury;
+        hero.passive_pool = vec![p.clone()];
+        let mut item = roll_item_for_slot(
+            &mut 3,
+            1,
+            1,
+            EquipSlot::Amulet,
+            ItemRarity::Common,
+            &[],
+            &[],
+        );
+        item.rarity = ItemRarity::Legendary;
+        item.req_level = 2;
+        item.affixes = vec![ItemAffix {
+            kind: AffixKind::PassiveGrant,
+            power_sno: 405,
+            value: 1.,
+        }];
+        hero.inventory.equipped[EquipSlot::Amulet as usize] = Some(item);
+        hero.recompute_stats(&[]);
+        assert_eq!(hero.max_fury, base);
+        hero.level = 2;
+        hero.recompute_stats(&[]);
+        assert_eq!(hero.max_fury, base + 40.);
+        assert!(hero.equipped_passives.is_empty());
+        assert!(hero.restore_passives(&[67]));
+        assert!(!hero.restore_passives(&[67, 68]));
+        assert_eq!(hero.equipped_passives, [67]);
+        assert!(hero.restore_passives(&[]));
+        assert_eq!(hero.toggle_passive(67), Some(true));
+        hero.recompute_stats(&[]);
+        assert_eq!(hero.max_fury, base + 40.);
+        hero.fury = base + 40.;
+        hero.inventory.equipped[EquipSlot::Amulet as usize] = None;
+        hero.recompute_stats(&[]);
+        assert_eq!(hero.max_fury, base + 40.);
+        assert_eq!(hero.toggle_passive(67), Some(false));
+        hero.recompute_stats(&[]);
+        assert_eq!((hero.max_fury, hero.fury), (base, base));
+        hero.set_class(HeroClass::Monk, &HashMap::new(), &[]);
+        hero.set_skill_pools(vec![], vec![p]);
+        hero.recompute_stats(&[]);
+        assert_eq!(hero.stats.resources[8].max, 0.);
+    }
+
+    #[test]
+    fn isolation_depends_on_living_neighbours_of_the_victim() {
+        for (distance, alive, crit) in [(20., true, false), (20.1, true, true), (5., false, true)] {
+            let mut w = encounter();
+            w.hero.stats.passives.isolated_crit = Some((400., 1.));
+            w.hero.crit_chance = 0.05;
+            w.hero.crit_damage = 1.;
+            let mut neighbour = w.monsters[0].clone();
+            neighbour.id += 1;
+            neighbour.pos[0] += distance;
+            if !alive {
+                neighbour.hp = 0.;
+            }
+            w.monsters.push(neighbour);
+            w.damage_with_skill_crit(0, 100., [0.; 2], 0., false, -0.05);
+            assert_eq!(1000. - w.monsters[0].hp > 150., crit);
+        }
+    }
+
+    #[test]
+    fn passive_events_use_actual_blocks_rate_and_impact_distance() {
+        use crate::passives::{Kind, Rule};
+        let mut w = encounter();
+        let install = |w: &mut CombatWorld, class, kind, value, secondary| {
+            w.hero.set_class(class, &HashMap::new(), &[]);
+            let mut p = PassiveSpec::from_catalog(20, "", "test", 1);
+            p.rule = Some(Rule {
+                class,
+                kind,
+                value,
+                secondary,
+                grant: None,
+            });
+            w.hero.set_skill_pools(vec![], vec![p]);
+            w.hero.recompute_stats(&[]);
+        };
+        install(&mut w, HeroClass::Crusader, Kind::WrathOnBlock, 6., 0.);
+        w.hero.fury = 0.;
+        w.hero.stats.block_chance = 100.;
+        w.hero.shield_hp = 100.;
+        w.hero.invuln_timer = 1.;
+        w.apply_damage_to_hero(8.);
+        assert_eq!(w.hero.fury, 0.);
+        w.hero.invuln_timer = 0.;
+        w.apply_damage_to_hero(8.);
+        assert_eq!(w.hero.fury, 6.);
+        w.hero.stats.block_chance = 0.;
+        w.apply_damage_to_hero(8.);
+        assert_eq!(w.hero.fury, 6.);
+        install(&mut w, HeroClass::Barbarian, Kind::FuryRegen, 2., 1.);
+        w.hero.fury = 10.;
+        w.step(CombatInput {
+            dt: 0.05,
+            ..Default::default()
+        });
+        assert!((w.hero.fury - 10.1).abs() < 0.001);
+        install(&mut w, HeroClass::Wizard, Kind::Close, 0.5, 8.);
+        w.monsters[0].pos = [55., 50., 0.];
+        w.hero.crit_damage = 0.;
+        w.damage_monster(0, 100., [0.; 2], 0., false);
+        assert!((135.0..=165.).contains(&(1000. - w.monsters[0].hp)));
+        let hp = w.monsters[0].hp;
+        w.monsters[0].pos[0] = 61.;
+        w.damage_monster(0, 100., [0.; 2], 0., false);
+        assert!((90.0..=110.).contains(&(hp - w.monsters[0].hp)));
     }
 
     #[test]
