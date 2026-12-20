@@ -24,10 +24,12 @@ pub enum Kind {
     DisabledTarget,
     NearbyRegen,
     GemStrength,
+    PrimaryHatred,
+    PrimaryWrath,
 }
 
 impl Kind {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::Reduction,
         Self::Cooldown,
         Self::NonPhysical,
@@ -46,6 +48,8 @@ impl Kind {
         Self::DisabledTarget,
         Self::NearbyRegen,
         Self::GemStrength,
+        Self::PrimaryHatred,
+        Self::PrimaryWrath,
     ];
 }
 
@@ -78,6 +82,8 @@ impl Rule {
             Kind::MaxEssence => class == HeroClass::Necromancer && v <= 1000. && s == 0.,
             Kind::FuryRegen => class == HeroClass::Barbarian && v <= 100. && s == 1.,
             Kind::WrathOnBlock => class == HeroClass::Crusader && v <= 100. && s == 0.,
+            Kind::PrimaryHatred => class == HeroClass::DemonHunter && v <= 100. && s == 0.,
+            Kind::PrimaryWrath => class == HeroClass::Crusader && v <= 100. && s > 0. && s <= 1000.,
             Kind::Close | Kind::Distant => v <= 5. && s > 0. && s <= 200.,
             Kind::Wounded | Kind::Healthy => v <= 5. && s > 0. && s < 1.,
             Kind::IsolatedCrit => v <= 1. && s > 0. && s <= 200.,
@@ -118,6 +124,11 @@ impl Rule {
             Kind::MaxEssence => stats.resources[8].max += v,
             Kind::FuryRegen => stats.passives.fury_per_second = Some(v),
             Kind::WrathOnBlock => stats.passives.wrath_on_block += v,
+            Kind::PrimaryHatred => stats.passives.primary_hatred += v,
+            Kind::PrimaryWrath => {
+                stats.passives.primary_wrath += v;
+                stats.resources[7].max += s;
+            }
             Kind::Close => stats.passives.close = Some((s * s, v)),
             Kind::Distant => stats.passives.distant = Some((s * s, v)),
             Kind::Wounded => stats.passives.wounded = Some((s, v)),
@@ -151,6 +162,8 @@ impl Rule {
             Kind::MaxEssence => format!("精魂上限 +{v}"),
             Kind::FuryRegen => format!("停止怒气衰减，每秒回复 {v} 点"),
             Kind::WrathOnBlock => format!("成功格挡时回复 {v} 点圣怒"),
+            Kind::PrimaryHatred => format!("主要技能额外生成 {v} 点憎恨"),
+            Kind::PrimaryWrath => format!("主要技能额外生成 {v} 点圣怒，圣怒上限 +{s}"),
             Kind::Close => format!("{s} 码内伤害 +{pct:.1}%"),
             Kind::Distant => format!("超过 {s} 码时伤害 +{pct:.1}%"),
             Kind::Wounded => format!("敌人生命低于 {:.1}% 时伤害 +{pct:.1}%", s * 100.),
@@ -175,6 +188,8 @@ fn combine(points: f32, fraction: f32) -> f32 {
 pub struct Bonuses {
     pub(crate) fury_per_second: Option<f32>,
     pub(crate) wrath_on_block: f32,
+    pub(crate) primary_hatred: f32,
+    pub(crate) primary_wrath: f32,
     close: Option<(f32, f32)>,
     distant: Option<(f32, f32)>,
     wounded: Option<(f32, f32)>,
@@ -229,6 +244,41 @@ impl Bonuses {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn primary_rules_are_class_specific_and_preserve_kind_indices() {
+        for (i, &kind) in Kind::ALL.iter().enumerate() {
+            assert_eq!(kind as usize, i);
+        }
+        for (kind, class, secondary) in [
+            (Kind::PrimaryHatred, HeroClass::DemonHunter, 0.),
+            (Kind::PrimaryWrath, HeroClass::Crusader, 25.),
+        ] {
+            let rule = Rule {
+                class,
+                kind,
+                value: 5.,
+                secondary,
+                grant: None,
+            };
+            assert!(rule.valid());
+            assert!(!Rule {
+                class: HeroClass::Monk,
+                ..rule
+            }
+            .valid());
+            for value in [0., -1., 101., f32::NAN, f32::INFINITY] {
+                assert!(!Rule { value, ..rule }.valid());
+            }
+            for s in [25. - secondary, -1., 1001., f32::NAN] {
+                assert!(!Rule {
+                    secondary: s,
+                    ..rule
+                }
+                .valid());
+            }
+        }
+    }
+
     #[test]
     fn distance_and_health_thresholds_use_the_current_target() {
         let mut s = DerivedStats::default();

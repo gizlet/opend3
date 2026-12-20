@@ -119,6 +119,7 @@ pub struct Economy {
     pub cast_inputs: super::casts::CastTable,
     pub runes: super::runes::RuneData,
     pub hits: super::hits::HitTable,
+    pub primary: super::primary::Table,
     pub groups: super::affix_groups::GroupData,
     pub passives: super::passives::Rules,
     pub discipline: Option<opend3_sim::combat::Discipline>,
@@ -530,6 +531,7 @@ pub fn build_economy_with_recipe_rules(
     let mut item_rows: Vec<(ItemRow, u8)> = Vec::new();
     let mut affix_rows: Vec<AffixRow> = Vec::new();
     let mut active_skills = HashMap::new();
+    let mut generators = super::primary::Candidates::default();
     let mut discipline: Option<opend3_sim::combat::Discipline> = None;
     let mut seen_hunter = false;
     let mut active_refs = BTreeSet::new();
@@ -617,6 +619,7 @@ pub fn build_economy_with_recipe_rules(
                             .and_modify(|slot| *slot = None)
                             .or_insert(owner);
                     }
+                    generators.observe(cls, &kit, hero.skillkit_sno);
                     let starters = cls.build_skills(&HashMap::new());
                     for a in kit.actives {
                         if !active_refs.insert(a.power_sno) {
@@ -964,8 +967,10 @@ pub fn build_economy_with_recipe_rules(
     let mut affixes = Vec::new();
     let mut affix_by_hash: HashMap<i32, usize> = HashMap::new();
     let ambiguous_affixes = duplicate_ids(affix_rows.iter().map(|r| r.hash));
+    let (primary, [primary_kits, primary_headers], available) =
+        generators.compile(arc, &active_skills, &power_strings);
     let (passives, [passive_inputs, grant_links]) =
-        super::passives::compile(arc, &passive_refs, &power_strings, &affix_rows);
+        super::passives::compile(arc, &passive_refs, &power_strings, &affix_rows, &available);
     for row in &affix_rows {
         if is_junk(&row.name) {
             excluded_affixes.add(false, || row.name.clone());
@@ -1251,6 +1256,7 @@ pub fn build_economy_with_recipe_rules(
         cast_inputs,
         runes,
         hits,
+        primary,
         groups,
         passives: passives.rules,
         discipline,
@@ -1290,6 +1296,8 @@ pub fn build_economy_with_recipe_rules(
             elements,
             names,
             hit_coverage,
+            primary_kits,
+            primary_headers,
             passive_inputs,
             grant_links,
             excluded_sets,

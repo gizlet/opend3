@@ -103,6 +103,30 @@ fn variants(tags: &Formulas<'_>, id: u32) -> Option<[f32; RUNES]> {
     Some(out)
 }
 
+pub(super) fn generator_inputs(power: &Power) -> Option<Option<[f32; RUNES]>> {
+    let mut tags = Formulas::new();
+    if power.version != EXPECTED_POWER_VERSION
+        || power.secondary_resource != Some(false)
+        || power
+            .general_tags
+            .iter()
+            .any(|t| tags.insert(t.id, &t.value).is_some())
+        || power.rune_tags.iter().flatten().any(|t| {
+            matches!(t.id, COST | ADDITIONAL_COST | GAIN_ON_FIRST_HIT)
+                || (0x41100..=0x41730).contains(&t.id)
+        })
+        || variants(&tags, COST)? != [0.; RUNES]
+        || (tags.contains_key(&ADDITIONAL_COST) && variants(&tags, ADDITIONAL_COST)? != [0.; RUNES])
+    {
+        return None;
+    }
+    Some(if tags.contains_key(&GAIN_ON_FIRST_HIT) {
+        Some(variants(&tags, GAIN_ON_FIRST_HIT)?)
+    } else {
+        None
+    })
+}
+
 pub(super) fn compile(
     power: &Power,
     class: HeroClass,

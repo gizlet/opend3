@@ -528,6 +528,7 @@ pub fn refresh_story<P: AsRef<Path>>(
     catalog.set_cast_inputs(&economy.cast_inputs, economy.discipline.as_ref());
     catalog.set_rune_data(&economy.runes);
     catalog.set_weapon_hits(&economy.hits);
+    catalog.set_primary_gains(&economy.primary);
     catalog.set_affix_groups(&economy.groups);
     catalog.set_passive_rules(&economy.passives);
     catalog.set_affixes(&affixes);

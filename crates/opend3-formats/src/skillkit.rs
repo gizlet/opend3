@@ -19,6 +19,8 @@ pub struct PassiveSkillRow {
 pub struct ActiveSkillRow {
     pub power_sno: i32,
     pub category: i32,
+    /// v26 group at +8, distinct from the coarse category at +4.
+    pub skill_group: i32,
     pub unlock_level: i32,
 }
 
@@ -39,6 +41,12 @@ impl SkillKit {
         let passive_data = SerData::read(buf, 0x10 + 0x18)?.slice(buf)?;
         let active_data = SerData::read(buf, 0x10 + 0x28)?.slice(buf)?;
 
+        if version == EXPECTED_SKILLKIT_VERSION
+            && (!active_data.len().is_multiple_of(ACTIVE_STRIDE)
+                || !passive_data.len().is_multiple_of(PASSIVE_STRIDE))
+        {
+            return Err(FormatError::Invalid("incomplete SkillKit row".into()));
+        }
         let mut passives = Vec::with_capacity(passive_data.len() / PASSIVE_STRIDE);
         for chunk in passive_data.as_chunks::<PASSIVE_STRIDE>().0 {
             let power_sno = read_i32(chunk, 0)?;
@@ -60,6 +68,7 @@ impl SkillKit {
                 actives.push(ActiveSkillRow {
                     power_sno,
                     category,
+                    skill_group: read_i32(chunk, 8)?,
                     unlock_level,
                 });
             }
@@ -96,6 +105,7 @@ mod tests {
         buf[0x58..0x5C].copy_from_slice(&10i32.to_le_bytes());
         buf[0x60..0x64].copy_from_slice(&80263i32.to_le_bytes());
         buf[0x64..0x68].copy_from_slice(&0i32.to_le_bytes());
+        buf[0x68..0x6C].copy_from_slice(&13i32.to_le_bytes());
         buf[0x6C..0x70].copy_from_slice(&3i32.to_le_bytes());
 
         let sk = SkillKit::parse(&buf).unwrap();
@@ -105,5 +115,8 @@ mod tests {
         assert_eq!(sk.actives.len(), 1);
         assert_eq!(sk.actives[0].power_sno, 80263);
         assert_eq!(sk.actives[0].unlock_level, 3);
+        assert_eq!((sk.actives[0].category, sk.actives[0].skill_group), (0, 13));
+        buf[0x3C..0x40].copy_from_slice(&63u32.to_le_bytes());
+        assert!(SkillKit::parse(&buf).is_err());
     }
 }
