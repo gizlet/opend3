@@ -2,6 +2,7 @@
 //! NavMesh-constrained knockback/separation, floating damage popups, and VFX rings).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use opend3_formats::NAV_CELL_SIZE;
@@ -14,7 +15,8 @@ use crate::items::{
 };
 use crate::save::{SaveData, SAVE_FORMAT_VERSION};
 use crate::skills::{
-    rune_modifier, EliteAffix, HeroClass, PassiveSpec, SkillEffect, SkillSpec, ACTIVE_SKILL_SLOTS,
+    rune_modifier, EliteAffix, HeroClass, PassiveSpec, PrimaryGain, SkillEffect, SkillSpec,
+    ACTIVE_SKILL_SLOTS,
 };
 use crate::{NavWorld, PlayerState};
 
@@ -423,6 +425,20 @@ impl HeroSim {
                 .is_some_and(|d| d.powers.contains(&skill.power_sno))
     }
 
+    /// The class kit selects the power. Its explicit gain row determines
+    /// eligibility regardless of the active slot or the fallback resource delta.
+    pub fn primary_gain(&self, spec: &SkillSpec, rune: u8) -> Option<PrimaryGain> {
+        let mut gain = spec.primary_gain(rune)?;
+        gain.amount += match self.class {
+            HeroClass::DemonHunter if !self.uses_discipline(spec) => {
+                self.stats.passives.primary_hatred
+            }
+            HeroClass::Crusader => self.stats.passives.primary_wrath,
+            _ => return None,
+        };
+        Some(gain)
+    }
+
     /// Installing a new catalog can resize a full starting pool. Reinstalling
     /// the same limits during an area change must preserve spent resource.
     pub fn set_resource_limits(&mut self, limits: [f32; 7]) {
@@ -775,6 +791,7 @@ impl HeroSim {
         let delta = spec.cast_delta(rune);
         let cooldown = cast.cooldown.unwrap_or(spec.cooldown);
         if !delta.is_finite()
+            || (spec.primary_gain(rune).is_some() && self.primary_gain(spec, rune).is_none())
             || !cooldown.is_finite()
             || cooldown < 0.
             || cast.cost.is_some_and(|n| n < 0.)
@@ -1183,8 +1200,19 @@ impl MonsterSource {
     }
 }
 
+/// One token per cast. It disappears with the last projectile or queued
+/// impact. Keeping it on the volley also handles overlapping casts of the
+/// same skill without scanning the other projectiles or retaining a history.
+#[derive(Debug)]
+struct VolleyGain {
+    class: HeroClass,
+    amount: f32,
+    spent: AtomicBool,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProjectileSim {
+    first_hit: Option<Arc<VolleyGain>>,
     /// Hero skill critical chance captured at cast time.
     pub crit_bonus: f32,
     pub source: Option<MonsterSource>,
@@ -3188,7 +3216,22 @@ impl CombatWorld {
     }
 
     fn resolve_cast(&mut self, spec: &SkillSpec, rune: u8, primary: bool) {
-        let hit = self.fire_skill_effect(spec, rune);
+        let generator = self.hero.primary_gain(spec, rune);
+        // Recheck the pool at release as well as during wind-up. An ineligible
+        // typed gain must never fall through to the legacy positive delta.
+        if generator.is_none() && spec.primary_gain(rune).is_some() {
+            return;
+        }
+        let first_hit = generator.filter(|g| g.on_hit).map(|g| g.amount);
+        let hit = self.fire_skill_effect(spec, rune, first_hit);
+        if let Some(gain) = generator {
+            // Launching an arrow does not establish contact. Melee reports
+            // a live direct hit synchronously, even against a group.
+            if !gain.on_hit || (hit && matches!(spec.effect, SkillEffect::MeleeCone { .. })) {
+                self.hero.fury = (self.hero.fury + gain.amount).min(self.hero.max_fury);
+            }
+            return;
+        }
         let gain = spec.cast_delta(rune);
         if gain <= 0. || self.hero.uses_discipline(spec) {
             return;
@@ -3243,7 +3286,7 @@ impl CombatWorld {
         true
     }
 
-    fn fire_skill_effect(&mut self, spec: &SkillSpec, rune: u8) -> bool {
+    fn fire_skill_effect(&mut self, spec: &SkillSpec, rune: u8, first_hit: Option<f32>) -> bool {
         let bonuses = self.hero.bonuses(spec);
         let crit_bonus = bonuses.crit_pct * 0.01;
         let hpos = self.hero.pos;
@@ -3287,9 +3330,12 @@ impl CombatWorld {
                 }
                 let mult = self.hero.skill_damage_mult(spec, rune, dmg_mult);
                 let dmg = self.hero_effective_damage() * mult;
-                let hit_any = !targets.is_empty();
+                let mut hit_any = false;
                 for i in targets {
-                    let mp = self.monsters[i].pos;
+                    let target = &self.monsters[i];
+                    let mp = target.pos;
+                    hit_any |= first_hit.is_none()
+                        || (target.is_alive() && target.behavior != MonsterBehavior::Destructible);
                     let (dx, dy) = norm_xy(mp[0] - hpos[0], mp[1] - hpos[1]);
                     self.damage_with_skill_crit(i, dmg, [dx, dy], knockback, true, crit_bonus);
                 }
@@ -3314,6 +3360,13 @@ impl CombatWorld {
                 };
                 let mult = self.hero.skill_damage_mult(spec, rune, dmg_mult);
                 let dmg = self.hero_effective_damage() * mult * passive;
+                let volley = first_hit.map(|amount| {
+                    Arc::new(VolleyGain {
+                        class: self.hero.class,
+                        amount,
+                        spent: AtomicBool::new(false),
+                    })
+                });
                 for i in 0..n {
                     let frac = if n == 1 {
                         0.0
@@ -3325,6 +3378,7 @@ impl CombatWorld {
                     let dy = ang.sin();
                     let id = self.alloc_id();
                     self.projectiles.push(ProjectileSim {
+                        first_hit: volley.clone(),
                         crit_bonus,
                         source: None,
                         id,
@@ -3588,7 +3642,15 @@ impl CombatWorld {
                 let r = p.radius + m.radius + 0.8;
                 if dist2_xy([p.pos[0], p.pos[1]], [m.pos[0], m.pos[1]]) <= r * r {
                     p.hit_ids.push(m.id);
-                    hits.push((i, p.damage, p.dir, p.color, m.pos, p.crit_bonus));
+                    hits.push((
+                        i,
+                        p.damage,
+                        p.dir,
+                        p.color,
+                        m.pos,
+                        p.crit_bonus,
+                        p.first_hit.clone(),
+                    ));
                     if !p.pierce {
                         keep = false;
                         break;
@@ -3604,7 +3666,20 @@ impl CombatWorld {
         for (pos, rad) in prop_hits {
             self.damage_props_in_radius(pos, rad + 1.0);
         }
-        for (idx, dmg, dir, col, pos, bonus) in hits {
+        for (idx, dmg, dir, col, pos, bonus, first_hit) in hits {
+            // A prior impact in this very batch (or its splash) can kill the
+            // same target. Claim the credit only for a live monster at impact.
+            let target = &self.monsters[idx];
+            if let Some(gain) = first_hit {
+                if target.is_alive()
+                    && target.behavior != MonsterBehavior::Destructible
+                    && !gain.spent.swap(true, Ordering::Relaxed)
+                    && self.hero.is_alive()
+                    && gain.class == self.hero.class
+                {
+                    self.hero.fury = (self.hero.fury + gain.amount).min(self.hero.max_fury);
+                }
+            }
             self.damage_with_skill_crit(idx, dmg, dir, 1.8, false, bonus);
             self.spawn_ring(pos, 0.8, 3.8, [col[0], col[1], col[2], 0.72], 0.16);
         }
@@ -5082,6 +5157,7 @@ impl CombatWorld {
         for (pos, dir, dmg, col, source) in new_enemy_projs {
             let id = self.alloc_id();
             self.enemy_projectiles.push(ProjectileSim {
+                first_hit: None,
                 crit_bonus: 0.,
                 source: Some(source),
                 id,
@@ -5901,7 +5977,7 @@ impl CombatWorld {
                 let rune = (idx % 6) as u8;
                 self.hero.skill_runes[1] = rune;
                 rune_swaps += 1;
-                let _ = self.fire_skill_effect(spec, rune);
+                let _ = self.fire_skill_effect(spec, rune, None);
                 for _ in 0..4 {
                     self.step(CombatInput {
                         dt: 1.0 / 20.0,
@@ -6391,6 +6467,327 @@ mod damage_tests {
             assert!(!cast(&mut w));
             assert_eq!(w.hero.fury, 40.);
         }
+    }
+
+    fn generator_world(class: HeroClass, projectile: bool, on_hit: bool) -> CombatWorld {
+        let mut w = encounter();
+        w.hero.set_class(class, &HashMap::new(), &[]);
+        let mut s = w.hero.skills[0].clone();
+        s.power_sno = 501;
+        s.resource_delta = -50.;
+        s.resource_per_sec = 0.;
+        s.cooldown = 2.;
+        s.effect = if projectile {
+            SkillEffect::Projectile {
+                count: 3,
+                spread_rad: 0.,
+                speed: 20.,
+                range: 30.,
+                dmg_mult: 1.,
+                radius: 0.5,
+                pierce: true,
+                homing: false,
+            }
+        } else {
+            SkillEffect::MeleeCone {
+                range: 10.,
+                half_cos: 0.,
+                dmg_mult: 1.,
+                knockback: 0.,
+            }
+        };
+        assert_eq!(s.primary_gains, [None; 6]);
+        s.primary_gains = std::array::from_fn(|i| {
+            Some(PrimaryGain {
+                amount: 6. + i as f32,
+                on_hit,
+            })
+        });
+        for i in [0, 3] {
+            w.hero.skills[i] = s.clone();
+        }
+        w.hero.fury = 0.;
+        w
+    }
+
+    fn cast_generator(w: &mut CombatWorld, slot: usize, rune: u8) {
+        w.hero.skill_runes[slot] = rune;
+        if slot == 0 {
+            assert!(w.start_primary(false, 0., 0.));
+            w.hero.skill_runes[slot] = 0;
+            w.execute_primary_hit();
+            w.execute_primary_hit();
+        } else {
+            assert!(w.try_cast_instant_skill(slot, false, 0., 0.));
+        }
+    }
+
+    #[test]
+    fn generators_use_the_cast_variant_and_pay_once_even_on_a_miss() {
+        for slot in [0, 3] {
+            for rune in 0..=5 {
+                for (class, projectile) in [
+                    (HeroClass::DemonHunter, true),
+                    (HeroClass::Crusader, true),
+                    (HeroClass::Crusader, false),
+                ] {
+                    let mut w = generator_world(class, projectile, false);
+                    w.monsters.clear();
+                    w.hero.stats.resource_cost_reduction = 75.;
+                    w.hero.skills[slot].casts[rune as usize].cost = Some(0.);
+                    cast_generator(&mut w, slot, rune);
+                    assert_eq!(w.hero.fury, 6. + rune as f32);
+                    assert!(w.begin_cast(slot).is_none());
+                    w.step_projectiles(2.);
+                    assert_eq!(w.hero.fury, 6. + rune as f32);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn primary_melee_credits_only_the_first_live_enemy() {
+        for slot in [0, 3] {
+            let mut w = generator_world(HeroClass::Crusader, false, true);
+            let target = w.monsters[0].clone();
+            w.monsters[0].behavior = MonsterBehavior::Destructible;
+            let mut dead = target.clone();
+            dead.id = w.alloc_id();
+            dead.hp = 0.;
+            w.monsters.push(dead);
+            assert!(w.add_quest_prop("test", [55., 50., 0.], 99));
+            cast_generator(&mut w, slot, 1);
+            assert_eq!(w.hero.fury, 0.);
+            for _ in 0..3 {
+                let mut m = target.clone();
+                m.id = w.alloc_id();
+                w.monsters.push(m);
+            }
+            w.hero.skill_cds[slot] = 0.;
+            cast_generator(&mut w, slot, 2);
+            assert_eq!(w.hero.fury, 8.);
+            assert!(w.monsters[2..].iter().all(|m| m.hp < m.max_hp));
+        }
+    }
+
+    #[test]
+    fn penetrating_volleys_share_contact_but_independent_casts_do_not() {
+        let mut w = generator_world(HeroClass::Crusader, true, true);
+        let mut far = w.monsters[0].clone();
+        far.id = w.alloc_id();
+        far.pos[0] = 65.;
+        w.monsters.push(far);
+        cast_generator(&mut w, 0, 1);
+        cast_generator(&mut w, 3, 5);
+        assert_eq!(w.hero.fury, 0.);
+        assert_eq!(w.projectiles.len(), 6);
+        w.hero.skills[0].primary_gains = [None; 6];
+        w.hero.skills[3].primary_gains = [None; 6];
+        w.step_projectiles(0.1);
+        assert!(w.monsters[0].hp < w.monsters[0].max_hp);
+        assert_eq!(w.hero.fury, 7. + 11.);
+        w.step_projectiles(0.5);
+        assert!(w.monsters[1].hp < w.monsters[1].max_hp);
+        assert_eq!(w.hero.fury, 7. + 11.);
+    }
+
+    #[test]
+    fn projectile_gain_snapshots_the_cast_bonus_and_requires_the_same_pool() {
+        let mut w = generator_world(HeroClass::Crusader, true, true);
+        w.hero.stats.passives.primary_wrath = 2.;
+        cast_generator(&mut w, 3, 0);
+        w.hero.stats.passives.primary_wrath = 7.;
+        w.step_projectiles(0.1);
+        assert_eq!(w.hero.fury, 8.);
+        cast_generator(&mut w, 0, 1);
+        w.hero
+            .set_class(HeroClass::DemonHunter, &HashMap::new(), &[]);
+        w.hero.fury = 0.;
+        w.step_projectiles(0.1);
+        assert_eq!(w.hero.fury, 0.);
+    }
+
+    #[test]
+    fn pending_missile_credit_expires_and_rechecks_life_at_impact() {
+        let mut w = generator_world(HeroClass::Crusader, true, true);
+        w.monsters[0].pos[0] = 113.;
+        cast_generator(&mut w, 3, 0);
+        for _ in 0..20 {
+            w.step_projectiles(0.1);
+        }
+        assert!(w.projectiles.is_empty());
+        assert_eq!(w.hero.fury, 0.);
+        w.monsters[0].pos[0] = 55.;
+        w.monsters[0].behavior = MonsterBehavior::Destructible;
+        cast_generator(&mut w, 0, 3);
+        w.step_projectiles(0.1);
+        assert_eq!(w.hero.fury, 0.);
+        w.monsters[0].behavior = MonsterBehavior::Melee;
+        w.monsters[0].hp = 1.;
+        w.hero.skill_cds = [0.; ACTIVE_SKILL_SLOTS];
+        cast_generator(&mut w, 0, 2);
+        cast_generator(&mut w, 3, 5);
+        w.step_projectiles(0.1);
+        assert!(!w.monsters[0].is_alive());
+        // Only the first cast landed. The ordinary kill reward is separate.
+        assert_eq!(w.hero.fury, 8. + 6.);
+    }
+
+    #[test]
+    fn full_resource_consumes_the_volley_and_enemy_shots_never_pay() {
+        let mut w = generator_world(HeroClass::Crusader, true, true);
+        let mut far = w.monsters[0].clone();
+        far.id = w.alloc_id();
+        far.pos[0] = 65.;
+        w.monsters.push(far);
+        w.hero.fury = w.hero.max_fury;
+        cast_generator(&mut w, 0, 1);
+        w.step_projectiles(0.1);
+        w.hero.fury = 0.;
+        w.step_projectiles(0.5);
+        assert!(w.monsters[1].hp < w.monsters[1].max_hp);
+        assert_eq!(w.hero.fury, 0.);
+        w.monsters[0].behavior = MonsterBehavior::Ranged;
+        w.step_monsters(0.01);
+        assert!(!w.enemy_projectiles.is_empty());
+        assert!(w.enemy_projectiles.iter().all(|p| p.first_hit.is_none()));
+        w.step_enemy_projectiles(0.01);
+        assert_eq!(w.hero.fury, 0.);
+    }
+
+    #[test]
+    fn primary_passives_require_a_gain_and_rebuild_once_from_items_and_save() {
+        use crate::items::{roll_item_for_slot, AffixKind};
+        use crate::passives::{Kind, Rule};
+        for (class, kind, bonus, extra) in [
+            (HeroClass::DemonHunter, Kind::PrimaryHatred, 2., 0.),
+            (HeroClass::Crusader, Kind::PrimaryWrath, 5., 20.),
+        ] {
+            let mut w = generator_world(class, true, false);
+            let skill = w.hero.skills[3].clone();
+            let mut p = PassiveSpec::from_catalog(81, "", "synthetic", 1);
+            p.rule = Some(Rule {
+                class,
+                kind,
+                value: bonus,
+                secondary: extra,
+                grant: Some(82),
+            });
+            w.hero.set_skill_pools(vec![skill.clone()], vec![p.clone()]);
+            let mut item = roll_item_for_slot(
+                &mut 3,
+                1,
+                1,
+                EquipSlot::Amulet,
+                ItemRarity::Common,
+                &[],
+                &[],
+            );
+            item.rarity = ItemRarity::Legendary;
+            item.affixes = vec![ItemAffix {
+                kind: AffixKind::PassiveGrant,
+                power_sno: 82,
+                value: 1.,
+            }];
+            w.hero.inventory.equipped[EquipSlot::Amulet as usize] = Some(item);
+            w.hero.recompute_stats(&[]);
+            assert_eq!(w.hero.max_fury, class.resource_max() + extra);
+            assert_eq!(w.hero.stats.resources[7].max, extra);
+            let amount = 11. + bonus;
+            assert_eq!(w.hero.primary_gain(&skill, 5).unwrap().amount, amount);
+            let mut fallback = skill.clone();
+            fallback.primary_gains = [None; 6];
+            fallback.resource_delta = 12.;
+            assert!(w.hero.primary_gain(&fallback, 5).is_none());
+            w.resolve_cast(&fallback, 5, false);
+            assert_eq!(w.hero.fury, 12.);
+            w.hero.fury = 0.;
+            cast_generator(&mut w, 3, 5);
+            assert_eq!(w.hero.fury, amount);
+            w.hero.fury = w.hero.max_fury - 1.;
+            cast_generator(&mut w, 0, 1);
+            assert_eq!(w.hero.fury, w.hero.max_fury);
+            let mut save = SaveData::from_json("{}").unwrap();
+            save.inventory = w.hero.inventory.clone();
+            save.passive_snos = Some(w.hero.equipped_passives.clone());
+            save.skill_snos = vec![skill.power_sno as u32];
+            save.skill_runes = vec![5];
+            let restored = SaveData::from_json(&save.to_json()).unwrap();
+            let mut h = HeroSim::new([0.; 3]);
+            h.set_class(class, &HashMap::new(), &[]);
+            h.set_skill_pools(vec![skill], vec![p]);
+            h.inventory = restored.inventory;
+            assert!(h.restore_passives(&restored.passive_snos.unwrap()));
+            assert!(h.equip_skill_by_sno(0, restored.skill_snos[0] as i32));
+            h.skill_runes[0] = restored.skill_runes[0];
+            h.recompute_stats(&[]);
+            assert_eq!(
+                h.primary_gain(&h.skills[0], h.skill_runes[0])
+                    .unwrap()
+                    .amount,
+                amount
+            );
+            assert_eq!(h.max_fury, w.hero.max_fury);
+            assert!(h.restore_passives(&[]));
+            h.recompute_stats(&[]);
+            assert_eq!(h.primary_gain(&h.skills[0], 5).unwrap().amount, amount);
+            h.fury = h.max_fury;
+            h.inventory.equipped[EquipSlot::Amulet as usize] = None;
+            h.recompute_stats(&[]);
+            assert_eq!(
+                (h.max_fury, h.fury),
+                (class.resource_max(), class.resource_max())
+            );
+            assert_eq!(h.primary_gain(&h.skills[0], 5).unwrap().amount, 11.);
+        }
+    }
+
+    #[test]
+    fn invalid_primary_and_legacy_cast_rows_cannot_double_credit() {
+        let mut w = generator_world(HeroClass::Crusader, false, true);
+        let mut s = w.hero.skills[0].clone();
+        for amount in [0., -1., f32::NAN, f32::INFINITY, 101.] {
+            let invalid = PrimaryGain {
+                amount,
+                on_hit: true,
+            };
+            assert!(!invalid.valid());
+            s.primary_gains[0] = Some(invalid);
+            assert_eq!(w.hero.primary_gain(&s, 0), None);
+            assert_eq!(s.cast_delta(0), -50.);
+        }
+        assert!(PrimaryGain {
+            amount: 100.,
+            on_hit: false
+        }
+        .valid());
+        assert_eq!(w.hero.primary_gain(&s, 6), None);
+        s.casts[1].cost = Some(8.);
+        s.casts[2].first_hit = Some(3.);
+        assert_eq!(s.cast_delta(1), -8.);
+        assert_eq!(s.cast_delta(2), 3.);
+        w.hero.fury = 20.;
+        w.hero.skills[0] = s.clone();
+        w.hero.skills[3] = s.clone();
+        cast_generator(&mut w, 0, 1);
+        assert_eq!(w.hero.fury, 12.);
+        cast_generator(&mut w, 3, 2);
+        assert_eq!(w.hero.fury, 15.);
+        w.hero.set_class(HeroClass::Wizard, &HashMap::new(), &[]);
+        assert!(w.hero.primary_gain(&s, 3).is_none());
+        w.hero.fury = 0.;
+        w.resolve_cast(&s, 3, true);
+        assert_eq!(w.hero.fury, 0.);
+        let mut w = generator_world(HeroClass::DemonHunter, true, false);
+        w.hero.set_discipline(Some(Discipline {
+            hatred_regen: 0.,
+            base_max: 30.,
+            regen: 0.,
+            powers: [w.hero.skills[3].power_sno].into_iter().collect(),
+        }));
+        assert!(w.hero.primary_gain(&w.hero.skills[3], 0).is_none());
+        assert!(w.begin_cast(3).is_none());
+        assert_eq!((w.hero.fury, w.hero.discipline), (0., 30.));
     }
 
     #[test]
