@@ -1,7 +1,9 @@
 //! `opend3` CLI and interactive client built on `gizlet/game-kit`.
 
+mod areas;
 mod audio;
 mod coverage_cmd;
+mod coverage_cmd_dump;
 mod missing_data;
 mod ui;
 mod video;
@@ -50,7 +52,7 @@ fn usage() -> ! {
            opend3 model   --data <dir> (--name <name> | --sno <id>) [view options]\n\
            opend3 scene   --data <dir> (--name <name> | --sno <id>) [view options]\n\
            opend3 world   --data <dir> [--area tristram|cain|inn|old_ruins|cathedral|cath_l1|cath_l2|crypt] [view options]\n\
-           opend3 pack    --data <casc_dir> --out <pack_dir> [pack options]\n\
+           opend3 pack    --data <casc_dir> --out <pack_dir> [--acts 1,2] [pack options]\n\
          \n\
          View & world options (`--data` auto-detects `.opend3/pack.json` or raw CASC):\n\
            --area <id>           World preset: tristram (default), cain, cathedral, inn\n\
@@ -114,6 +116,7 @@ fn usage() -> ! {
 #[derive(Default)]
 pub(crate) struct Opts {
     pub(crate) act: Option<u8>,
+    pub(crate) acts: Option<Vec<u8>>,
     pub(crate) json: bool,
     pub(crate) verbose: bool,
     pub(crate) data: Option<String>,
@@ -133,6 +136,7 @@ pub(crate) struct Opts {
     pub(crate) no_lightmap: bool,
     pub(crate) test_walk: bool,
     pub(crate) test_combat: bool,
+    pub(crate) test_boss: bool,
     pub(crate) test_loot: bool,
     pub(crate) test_skills: bool,
     pub(crate) test_skills_all: bool,
@@ -179,7 +183,7 @@ pub(crate) struct Opts {
 
 fn parse_opts(args: &[String]) -> Opts {
     let mut o = Opts {
-        area: "tristram".to_string(),
+        area: String::new(),
         width: 960,
         height: 720,
         ..Default::default()
@@ -208,6 +212,7 @@ fn parse_opts(args: &[String]) -> Opts {
             "--no-lightmap" => o.no_lightmap = true,
             "--test-walk" => o.test_walk = true,
             "--test-combat" => o.test_combat = true,
+            "--test-boss" => o.test_boss = true,
             "--test-loot" => o.test_loot = true,
             "--test-skills" => o.test_skills = true,
             "--test-skills-all" => o.test_skills_all = true,
@@ -236,6 +241,14 @@ fn parse_opts(args: &[String]) -> Opts {
             "--limit" => o.limit = Some(next(&mut i).parse().unwrap_or_else(|_| usage())),
             "--act" => o.act = Some(next(&mut i).parse().unwrap_or_else(|_| usage())),
             "--json" => o.json = true,
+            "--acts" => {
+                o.acts = Some(
+                    next(&mut i)
+                        .split(',')
+                        .map(|a| a.trim().parse().unwrap_or_else(|_| usage()))
+                        .collect(),
+                )
+            }
             "--verbose" => o.verbose = true,
             "--sim-ticks" => o.sim_ticks = next(&mut i).parse().unwrap_or_else(|_| usage()),
             "--max-tex" => o.max_tex = Some(next(&mut i).parse().unwrap_or_else(|_| usage())),
@@ -320,6 +333,7 @@ fn main() {
         "world" => {
             let is_headless_smoke = opts.test_walk
                 || opts.test_combat
+                || opts.test_boss
                 || opts.test_loot
                 || opts.test_skills
                 || opts.test_skills_all
@@ -458,6 +472,9 @@ fn run_pack(data: &str, opts: &Opts) -> Result<(), String> {
     po.limit_scenes = opts.limit_scenes;
     po.split_gzla = opts.split_gzla;
     po.with_videos = opts.with_videos;
+    if let Some(acts) = &opts.acts {
+        po.acts = acts.clone();
+    }
 
     let report = build_pack(data, out, &po)?;
     let m = &report.manifest;

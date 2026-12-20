@@ -10,34 +10,31 @@ use std::time::Instant;
 use game_kit_pack::dds::DecodedTexture;
 use game_kit_pack::etc2::{encode_etc2_mipchain, EncodedEtc2Texture};
 use game_kit_pack::texpack::{write_texture_pack_with_spec, TexturePack};
-use opend3_formats::actor::Actor;
 use opend3_formats::anim::Anim;
 use opend3_formats::appearance::Appearance;
 use opend3_formats::casc::CascArchive;
-use opend3_formats::monster::Monster;
 use opend3_formats::scene::Scene;
 use opend3_formats::texture::decode_texture_sno;
 use opend3_formats::SnoGroup;
 
 use crate::anim::bake_anim_clip;
 use crate::archive::{
-    write_world_pack, PackedArea, PackedMonsterArchetype, PackedProp, PackedTile, WorldPack,
-    WorldPackInput, OD3TEX_SPEC, PACK_AUDIO_FILE, PACK_CATALOG_FILE, PACK_DIR_NAME,
-    PACK_FORMAT_VERSION, PACK_MANIFEST_FILE, PACK_TEXTURES_FILE, PACK_WORLD_FILE,
+    write_world_pack, PackedMonsterArchetype, WorldPack, WorldPackInput, OD3TEX_SPEC,
+    PACK_AUDIO_FILE, PACK_CATALOG_FILE, PACK_DIR_NAME, PACK_FORMAT_VERSION, PACK_MANIFEST_FILE,
+    PACK_TEXTURES_FILE, PACK_WORLD_FILE,
 };
 use crate::audio::{collect_core_audio, write_audio_pack, AudioPack};
 use crate::catalog::{
-    collect_game_catalog, portal_kind, snap_to_area_walkable, CatalogPack, PackedDrlgPoolTile,
-    PackedMonsterMeta, PackedPortal, PackedShake, PackedWorldNode,
+    collect_game_catalog, CatalogPack, PackedAreaContent, PackedBossDef, PackedMonsterMeta,
+    PackedMonsterSkills, PackedShake, PackedSkill,
 };
 use crate::floor::bake_five_layer_floor;
 use crate::gzla::{write_split_gzla_stages, GzlaShardReport};
 use crate::manifest::{find_pack_dir, PackManifest};
 use crate::mesh::{optimize_appearance, MeshOptParams, MeshOptStats, TextureQueue, TextureSource};
 use crate::preset::{
-    collect_scene_props, discover_drlg_pool, load_area_preset, resolve_actor_combat_anims,
-    resolve_area_title, resolve_hero_anims, resolve_hero_appearance_sno, resolve_monster_names,
-    ALL_SUBSET_AREAS, HERO_WEAPON_APP_SNO, MONSTER_DEFS,
+    collect_scene_props, resolve_hero_anims, resolve_hero_appearance_sno, resolve_monster_names,
+    HERO_WEAPON_APP_SNO,
 };
 use crate::ui_atlas::{
     build_fx_atlas, build_menu_atlas, build_ui_atlas, FX_ATLAS_KEY, UI_ATLAS_KEY, UI_MENU_ATLAS_KEY,
@@ -116,6 +113,12 @@ pub struct PackOptions {
     pub split_gzla: bool,
     /// Also transcode CASC `.ogv` cutscenes into `.opend3/video.od3vid` using host `ffmpeg`.
     pub with_videos: bool,
+    /// Acts (1-5) whose areas are packed.
+    pub acts: Vec<u8>,
+    /// Tiles kept per stitched tileset pool.
+    pub pool_tiles: usize,
+    /// Monster kinds kept per area (most frequently placed first).
+    pub monsters_per_area: usize,
 }
 
 impl PackOptions {
@@ -136,6 +139,9 @@ impl PackOptions {
                 limit_scenes: None,
                 split_gzla: false,
                 with_videos: false,
+                acts: vec![1],
+                pool_tiles: crate::world_build::DEFAULT_POOL_TILES,
+                monsters_per_area: 5,
             },
             PackProfile::H700 => Self {
                 mode: PackMode::Subset,
@@ -152,6 +158,9 @@ impl PackOptions {
                 limit_scenes: None,
                 split_gzla: false,
                 with_videos: false,
+                acts: vec![1],
+                pool_tiles: crate::world_build::DEFAULT_POOL_TILES,
+                monsters_per_area: 5,
             },
             PackProfile::Desktop => Self {
                 mode: PackMode::Subset,
@@ -168,6 +177,9 @@ impl PackOptions {
                 limit_scenes: None,
                 split_gzla: false,
                 with_videos: false,
+                acts: vec![1],
+                pool_tiles: crate::world_build::DEFAULT_POOL_TILES,
+                monsters_per_area: 5,
             },
         }
     }
@@ -277,140 +289,26 @@ pub fn build_pack<P: AsRef<Path>>(
     // Map `app_sno -> (is_scene, single_tile)` so each appearance uses the right QEM & chunk preset.
     let mut needed_apps: BTreeMap<i32, (bool, bool)> = BTreeMap::new();
     let mut needed_clips: BTreeSet<(i32, i32)> = BTreeSet::new();
-    let mut areas = Vec::with_capacity(ALL_SUBSET_AREAS.len());
-
-    for &area_id in ALL_SUBSET_AREAS {
-        let preset = load_area_preset(&arc, area_id)?;
-        let title = resolve_area_title(&arc, preset.display_key, preset.fallback_title);
-        let is_single_tile = preset.tiles.len() == 1;
-        let mut parsed_scenes = Vec::new();
-        let mut tiles = Vec::new();
-        for spec in &preset.tiles {
-            let raw = arc.read_sno(spec.scene_sno).map_err(|e| e.to_string())?;
-            let sc = Scene::parse(&raw).map_err(|e| e.to_string())?;
-            if sc.walkable_count() == 0 && preset.tiles.len() > 1 {
-                continue;
-            }
-            if sc.appearance_sno > 0 {
-                needed_apps.insert(sc.appearance_sno, (true, is_single_tile));
-            }
-            tiles.push(PackedTile {
-                origin_x: spec.origin_x,
-                origin_y: spec.origin_y,
-                app_sno: sc.appearance_sno,
-                squares_x: sc.squares_x.min(u16::MAX as usize) as u16,
-                squares_y: sc.squares_y.min(u16::MAX as usize) as u16,
-                squares: sc.nav_squares.clone(),
-            });
-            parsed_scenes.push((sc, spec.origin_x, spec.origin_y));
-        }
-        let placements = collect_scene_props(&arc, &parsed_scenes);
-        let mut props = Vec::with_capacity(placements.len());
-        for p in placements {
-            needed_apps.entry(p.app_sno).or_insert((false, false));
-            if p.idle_anim_sno > 0 {
-                needed_clips.insert((p.app_sno, p.idle_anim_sno));
-            }
-            props.push(PackedProp {
-                app_sno: p.app_sno,
-                quat_xyzw: p.quat_xyzw,
-                pos: p.pos,
-                scale: p.scale,
-                has_shadow: p.has_shadow,
-                idle_anim_sno: p.idle_anim_sno,
-            });
-        }
-        areas.push(PackedArea {
-            id: preset.id.to_string(),
-            title,
-            clear_rgba: preset.clear_rgba,
-            spawn_hint: preset.spawn_hint,
-            default_yaw: preset.default_yaw,
-            default_pitch: preset.default_pitch,
-            default_dist: preset.default_dist,
-            tiles,
-            props,
-        });
-    }
-
-    // Discover & pack data-driven DRLG dungeon tile pools directly from CASC `Scene` records.
-    let mut drlg_pool_tiles: Vec<PackedDrlgPoolTile> = Vec::new();
-    for &(pool_id, prefix, max_tiles) in &[
-        ("cath", "trdun_cath_", 10usize),
-        ("crypt", "trdun_crypt_", 8usize),
-        ("leor", "a1dun_leor_", 8usize),
-    ] {
-        let discovered = discover_drlg_pool(&arc, prefix, max_tiles);
-        for dt in discovered {
-            let Ok(raw) = arc.read_sno(dt.scene_sno) else {
-                continue;
-            };
-            let Ok(sc) = Scene::parse(&raw) else {
-                continue;
-            };
-            if sc.appearance_sno > 0 {
-                needed_apps.insert(sc.appearance_sno, (true, false));
-            }
-            let area_key = format!("__drlg_{pool_id}_{}", dt.scene_sno);
-            let tile = PackedTile {
-                origin_x: 0.0,
-                origin_y: 0.0,
-                app_sno: sc.appearance_sno,
-                squares_x: sc.squares_x.min(u16::MAX as usize) as u16,
-                squares_y: sc.squares_y.min(u16::MAX as usize) as u16,
-                squares: sc.nav_squares.clone(),
-            };
-            let placements = collect_scene_props(&arc, &[(sc, 0.0, 0.0)]);
-            let mut props = Vec::with_capacity(placements.len().min(48));
-            for p in placements.into_iter().take(48) {
-                needed_apps.entry(p.app_sno).or_insert((false, false));
-                if p.idle_anim_sno > 0 {
-                    needed_clips.insert((p.app_sno, p.idle_anim_sno));
-                }
-                props.push(PackedProp {
-                    app_sno: p.app_sno,
-                    quat_xyzw: p.quat_xyzw,
-                    pos: p.pos,
-                    scale: p.scale,
-                    has_shadow: p.has_shadow,
-                    idle_anim_sno: p.idle_anim_sno,
-                });
-            }
-            areas.push(PackedArea {
-                id: area_key.clone(),
-                title: area_key.clone(),
-                clear_rgba: [0.03, 0.035, 0.055, 1.0],
-                spawn_hint: None,
-                default_yaw: 45.0,
-                default_pitch: 48.0,
-                default_dist: 42.0,
-                tiles: vec![tile],
-                props,
-            });
-            drlg_pool_tiles.push(PackedDrlgPoolTile {
-                pool_id: pool_id.to_string(),
-                area_key,
-                scene_sno: dt.scene_sno,
-                exit_mask: dt.exit_mask,
-                role: dt.role as u8,
-            });
-        }
-    }
-    let cath_count = drlg_pool_tiles
-        .iter()
-        .filter(|t| t.pool_id == "cath")
-        .count();
-    let crypt_count = drlg_pool_tiles
-        .iter()
-        .filter(|t| t.pool_id == "crypt")
-        .count();
-    let leor_count = drlg_pool_tiles
-        .iter()
-        .filter(|t| t.pool_id == "leor")
-        .count();
+    let t_model = Instant::now();
+    let model = crate::model::DataModel::build(&arc);
+    let built = crate::world_build::build_world(
+        &arc,
+        &model,
+        &opts.acts,
+        opts.pool_tiles,
+        &mut needed_apps,
+        &mut needed_clips,
+    )?;
     eprintln!(
-        "Pack: discovered DRLG pools (cath={cath_count}, crypt={crypt_count}, leor={leor_count})"
+        "Pack: acts {:?} -> {} areas ({} stitched pool tiles, {} portals) from data in {:.2}s",
+        opts.acts,
+        built.nodes.len(),
+        built.pools.len(),
+        built.portals.len(),
+        t_model.elapsed().as_secs_f32()
     );
+    let areas = built.areas;
+    let drlg_pool_tiles = built.pools;
 
     let mut aset_cache = HashMap::new();
     let hero_app_sno = resolve_hero_appearance_sno(&arc);
@@ -439,8 +337,7 @@ pub fn build_pack<P: AsRef<Path>>(
         &mut needed_clips,
         &mut aset_cache,
     );
-    let (world_nodes, portals) =
-        build_act1_world_graph(&areas, cath_count > 0, crypt_count > 0, leor_count > 0);
+    let (world_nodes, portals) = (built.nodes, built.portals);
     cat_summary.catalog.set_drlg_pools(&drlg_pool_tiles);
     cat_summary.catalog.set_world_nodes(&world_nodes);
     cat_summary.catalog.set_portals(&portals);
@@ -480,96 +377,153 @@ pub fn build_pack<P: AsRef<Path>>(
         .unwrap_or((3.26, 2.51));
 
     let monster_names = resolve_monster_names(&arc);
+    let t_content = Instant::now();
+    let content =
+        crate::model::content::build_content(&arc, &model, &built.graph, opts.monsters_per_area);
     let mut monsters = Vec::new();
     let mut monster_meta = Vec::new();
-    for def in MONSTER_DEFS {
-        let Some(actor_sno) = arc.find_sno(SnoGroup::Actor as i32, def.actor_name) else {
-            continue;
-        };
-        let Ok(raw_actor) = arc.read_sno(actor_sno) else {
-            continue;
-        };
-        let Ok(actor) = Actor::parse(&raw_actor) else {
-            continue;
-        };
-        if actor.appearance_sno <= 0 {
-            continue;
-        }
-        needed_apps
-            .entry(actor.appearance_sno)
-            .or_insert((false, false));
-        let weapon_app_sno = if def.weapon_app_sno > 0 && arc.read_sno(def.weapon_app_sno).is_ok() {
-            needed_apps
-                .entry(def.weapon_app_sno)
-                .or_insert((false, false));
-            def.weapon_app_sno
+    let mut monster_skills = Vec::new();
+    // Monster level 1 scaling anchors readable early-game numbers; `Monster` scalars set the
+    // relative strength of each kind.
+    let stats_of = |m: &crate::model::content::MonsterData, boss: bool| {
+        let s = m.info.stats.as_ref();
+        let hp_scalar = s.map_or(1.0, |s| s.hp_scalar);
+        let dmg_scalar = s.map_or(1.0, |s| s.damage_scalar);
+        let xp_scalar = s.map_or(1.0, |s| s.xp_scalar);
+        let ranged = m.behavior == crate::model::content::behavior::RANGED;
+        let (hp_lo, hp_hi) = if boss { (600.0, 4200.0) } else { (40.0, 420.0) };
+        let hp = (lv1_hp * 36.0 * hp_scalar).clamp(hp_lo, hp_hi);
+        let dmg = (lv1_dmg * 5.2 * dmg_scalar).clamp(6.0, if boss { 40.0 } else { 32.0 });
+        let xp = ((if boss { 400.0 } else { 30.0 }) * hp_scalar.sqrt() * xp_scalar.clamp(0.5, 2.5))
+            .round() as u32;
+        let aggro = s.map_or(48.0, |s| s.aggro_radius).clamp(42.0, 75.0);
+        let reach = m.powers.first().map_or(6.0, |p| p.range);
+        let atk = if ranged {
+            reach.clamp(24.0, 38.0)
         } else {
-            -1
+            reach.clamp(6.8, 12.0)
         };
-        let anims = resolve_actor_combat_anims(&arc, &mut aset_cache, actor.anim_set_sno);
-        for a in anims {
-            if a > 0 {
-                needed_clips.insert((actor.appearance_sno, a));
+        (hp, dmg, xp, aggro, atk)
+    };
+    let skills_of = |m: &crate::model::content::MonsterData| {
+        use crate::model::powers::PowerArchetype as A;
+        let mut out: Vec<PackedSkill> = Vec::new();
+        for (i, p) in m.powers.iter().enumerate() {
+            let kind = match p.archetype {
+                A::AreaBurst => 0,
+                A::Summon => 1,
+                A::Movement => 2,
+                A::Hazard => 3,
+                A::Projectile if i > 0 => 4,
+                A::Buff => 5,
+                _ => continue,
+            };
+            if !out.iter().any(|s| s.kind == kind) {
+                out.push(PackedSkill {
+                    kind,
+                    range: p.range,
+                    cooldown: p.cooldown,
+                });
             }
         }
-        let display_name = monster_names
-            .get(&def.actor_name.to_ascii_lowercase())
+        out
+    };
+    let add_render = |m: &crate::model::content::MonsterData,
+                      needed_apps: &mut BTreeMap<i32, (bool, bool)>,
+                      needed_clips: &mut BTreeSet<(i32, i32)>| {
+        needed_apps
+            .entry(m.info.appearance_sno)
+            .or_insert((false, false));
+        for a in m.info.anims {
+            if a > 0 {
+                needed_clips.insert((m.info.appearance_sno, a));
+            }
+        }
+    };
+    let display = |m: &crate::model::content::MonsterData| {
+        monster_names
+            .get(&m.id)
             .cloned()
-            .unwrap_or_else(|| def.fallback_name.to_string());
-        // Apply Monster v1492 scalars scaled by MonsterLevels (anchored to readable early-game HP).
-        let (max_hp, damage, xp, aggro_range, attack_range) = if actor.monster_sno > 0 {
-            arc.read_sno_base(actor.monster_sno)
-                .ok()
-                .and_then(|b| Monster::parse(&b).ok())
-                .map(|m| {
-                    let hp = (lv1_hp * 36.0 * m.hp_scalar).clamp(60.0, 260.0);
-                    let dmg = (lv1_dmg * 5.2 * m.damage_scalar).clamp(8.0, 32.0);
-                    let xp = ((def.xp as f32) * m.xp_scalar.clamp(0.5, 2.5)).round() as u32;
-                    let aggro = m.aggro_radius.clamp(42.0, 75.0);
-                    let atk = if matches!(def.behavior, 1 | 2 | 5) {
-                        m.attack_range.max(def.attack_range).clamp(24.0, 38.0)
-                    } else {
-                        (m.attack_range + 2.8).clamp(6.8, 12.0)
-                    };
-                    (hp, dmg, xp, aggro, atk)
-                })
-                .unwrap_or((
-                    def.max_hp,
-                    def.damage,
-                    def.xp,
-                    def.aggro_range,
-                    def.attack_range,
-                ))
-        } else {
-            (
-                def.max_hp,
-                def.damage,
-                def.xp,
-                def.aggro_range,
-                def.attack_range,
-            )
-        };
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| m.info.name.clone())
+    };
+    for m in &content.monsters {
+        add_render(m, &mut needed_apps, &mut needed_clips);
+        let (max_hp, damage, xp, aggro_range, attack_range) = stats_of(m, false);
         monsters.push(PackedMonsterArchetype {
-            id: def.id.to_string(),
-            name: display_name,
-            app_sno: actor.appearance_sno,
-            weapon_app_sno,
-            anims,
+            id: m.id.clone(),
+            name: display(m),
+            app_sno: m.info.appearance_sno,
+            weapon_app_sno: -1,
+            anims: m.info.anims,
             max_hp,
             damage,
-            move_speed: def.move_speed,
-            radius: def.radius,
+            move_speed: 12.0,
+            radius: 2.3,
             aggro_range,
             attack_range,
             xp,
         });
         monster_meta.push(PackedMonsterMeta {
-            id: def.id.to_string(),
-            behavior: def.behavior,
-            is_skeleton: def.is_skeleton,
-            area_mask: def.area_mask,
+            id: m.id.clone(),
+            behavior: m.behavior,
+            is_skeleton: m.is_skeleton,
+            area_mask: 0,
+        });
+        let skills = skills_of(m);
+        if !skills.is_empty() {
+            monster_skills.push(PackedMonsterSkills {
+                id: m.id.clone(),
+                skills,
+            });
+        }
+    }
+    let mut bosses = Vec::new();
+    for b in &content.bosses {
+        let m = &b.monster;
+        if bosses.iter().any(|x: &PackedBossDef| x.id == m.id) {
+            continue;
+        }
+        add_render(m, &mut needed_apps, &mut needed_clips);
+        let (max_hp, damage, xp, _, _) = stats_of(m, true);
+        bosses.push(PackedBossDef {
+            id: m.id.clone(),
+            name: display(m),
+            actor_sno: m.info.actor_sno,
+            app_sno: m.info.appearance_sno,
+            weapon_app_sno: -1,
+            anims: m.info.anims,
+            max_hp,
+            damage,
+            radius: 3.4,
+            scale: 1.3,
+            xp,
+        });
+        monster_skills.push(PackedMonsterSkills {
+            id: m.id.clone(),
+            skills: skills_of(m),
         });
     }
+    let area_content: Vec<PackedAreaContent> = content
+        .areas
+        .iter()
+        .map(|a| PackedAreaContent {
+            area_id: a.area_id.clone(),
+            monsters: a.monsters.clone(),
+            bosses: a.bosses.clone(),
+        })
+        .collect();
+    cat_summary.catalog.set_bosses(&bosses);
+    cat_summary.boss_count = bosses.len();
+    cat_summary.catalog.set_area_content(&area_content);
+    cat_summary.catalog.set_monster_skills(&monster_skills);
+    eprintln!(
+        "Pack: content from data: {} monster kinds, {} bosses, {} areas in {:.2}s",
+        monsters.len(),
+        bosses.len(),
+        area_content.len(),
+        t_content.elapsed().as_secs_f32()
+    );
     cat_summary.catalog.set_monster_meta(&monster_meta);
 
     if opts.mode == PackMode::Full {
@@ -952,374 +906,4 @@ pub fn build_pack<P: AsRef<Path>>(
         skipped_textures,
         gzla_shards,
     })
-}
-
-fn build_act1_world_graph(
-    areas: &[PackedArea],
-    has_cath: bool,
-    has_crypt: bool,
-    has_leor: bool,
-) -> (Vec<PackedWorldNode>, Vec<PackedPortal>) {
-    let find_area = |id: &str| areas.iter().find(|a| a.id == id);
-    let title_of = |id: &str, fb: &str| {
-        find_area(id)
-            .map(|a| a.title.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| fb.to_string())
-    };
-    let svec = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-
-    let mut nodes = vec![
-        PackedWorldNode {
-            id: "town_attack".into(),
-            title: title_of("town_attack", "新崔斯特姆镇门"),
-            subtitle: "第一幕序章 · 拉姆福德队长".into(),
-            act: 1,
-            is_town: false,
-            is_drlg: false,
-            pool_id: String::new(),
-            rooms: 0,
-            seed: 0,
-            map_x: 0.14,
-            map_y: 0.56,
-            links: svec(&["tristram"]),
-        },
-        PackedWorldNode {
-            id: "tristram".into(),
-            title: title_of("tristram", "新崔斯特姆"),
-            subtitle: "城镇 · 铁匠/商人/莉娅".into(),
-            act: 1,
-            is_town: true,
-            is_drlg: false,
-            pool_id: String::new(),
-            rooms: 0,
-            seed: 0,
-            map_x: 0.30,
-            map_y: 0.54,
-            links: svec(&["town_attack", "cain", "inn", "old_ruins", "weeping_hollow"]),
-        },
-        PackedWorldNode {
-            id: "cain".into(),
-            title: title_of("cain", "凯恩的房子"),
-            subtitle: "安全区 · 迪卡德·凯恩".into(),
-            act: 1,
-            is_town: true,
-            is_drlg: false,
-            pool_id: String::new(),
-            rooms: 0,
-            seed: 0,
-            map_x: 0.16,
-            map_y: 0.74,
-            links: svec(&["tristram"]),
-        },
-        PackedWorldNode {
-            id: "inn".into(),
-            title: title_of("inn", "屠牛旅馆"),
-            subtitle: "安全区 · 休整".into(),
-            act: 1,
-            is_town: true,
-            is_drlg: false,
-            pool_id: String::new(),
-            rooms: 0,
-            seed: 0,
-            map_x: 0.42,
-            map_y: 0.74,
-            links: svec(&["tristram"]),
-        },
-        PackedWorldNode {
-            id: "old_ruins".into(),
-            title: title_of("old_ruins", "旧废墟"),
-            subtitle: "野外 · 通往大教堂".into(),
-            act: 1,
-            is_town: false,
-            is_drlg: false,
-            pool_id: String::new(),
-            rooms: 0,
-            seed: 0,
-            map_x: 0.30,
-            map_y: 0.34,
-            links: svec(&["tristram", "cathedral", "crypt"]),
-        },
-        PackedWorldNode {
-            id: "cathedral".into(),
-            title: title_of("cathedral", "李奥瑞克的密道"),
-            subtitle: "地城 · 祭坛/骷髅王".into(),
-            act: 1,
-            is_town: false,
-            is_drlg: false,
-            pool_id: String::new(),
-            rooms: 0,
-            seed: 0,
-            map_x: 0.16,
-            map_y: 0.16,
-            links: svec(&["old_ruins", "cath_l1"]),
-        },
-        PackedWorldNode {
-            id: "weeping_hollow".into(),
-            title: title_of("weeping_hollow", "悲泣荒原"),
-            subtitle: "荒野墓园 · 盗宝地精出没".into(),
-            act: 1,
-            is_town: false,
-            is_drlg: false,
-            pool_id: String::new(),
-            rooms: 0,
-            seed: 0,
-            map_x: 0.56,
-            map_y: 0.52,
-            links: svec(&["tristram", "festering_woods", "crypt"]),
-        },
-        PackedWorldNode {
-            id: "festering_woods".into(),
-            title: title_of("festering_woods", "腐溃之林"),
-            subtitle: "荒野密林 · 奈非天遗迹".into(),
-            act: 1,
-            is_town: false,
-            is_drlg: false,
-            pool_id: String::new(),
-            rooms: 0,
-            seed: 0,
-            map_x: 0.72,
-            map_y: 0.38,
-            links: svec(&["weeping_hollow", "highlands"]),
-        },
-        PackedWorldNode {
-            id: "highlands".into(),
-            title: title_of("highlands", "高地庄园"),
-            subtitle: "李奥瑞克宅邸 · 苦痛入口".into(),
-            act: 1,
-            is_town: false,
-            is_drlg: false,
-            pool_id: String::new(),
-            rooms: 0,
-            seed: 0,
-            map_x: 0.84,
-            map_y: 0.24,
-            links: svec(&["festering_woods", "halls_of_agony"]),
-        },
-    ];
-    if has_cath {
-        nodes.push(PackedWorldNode {
-            id: "cath_l1".into(),
-            title: "大教堂一层".into(),
-            subtitle: "随机地城 · 4 厅".into(),
-            act: 1,
-            is_town: false,
-            is_drlg: true,
-            pool_id: "cath".into(),
-            rooms: 4,
-            seed: 101,
-            map_x: 0.16,
-            map_y: 0.88,
-            links: svec(&["cathedral", "cath_l2"]),
-        });
-        nodes.push(PackedWorldNode {
-            id: "cath_l2".into(),
-            title: "大教堂二层".into(),
-            subtitle: "随机地城 · 5 厅".into(),
-            act: 1,
-            is_town: false,
-            is_drlg: true,
-            pool_id: "cath".into(),
-            rooms: 5,
-            seed: 202,
-            map_x: 0.42,
-            map_y: 0.88,
-            links: svec(&["cath_l1", "crypt"]),
-        });
-    }
-    if has_crypt {
-        nodes.push(PackedWorldNode {
-            id: "crypt".into(),
-            title: "亵渎之墓".into(),
-            subtitle: "随机地城 · 4 厅".into(),
-            act: 1,
-            is_town: false,
-            is_drlg: true,
-            pool_id: "crypt".into(),
-            rooms: 4,
-            seed: 303,
-            map_x: 0.44,
-            map_y: 0.16,
-            links: svec(&["old_ruins", "weeping_hollow", "cath_l2"]),
-        });
-    }
-    if has_leor {
-        nodes.push(PackedWorldNode {
-            id: "halls_of_agony".into(),
-            title: "苦痛刑牢".into(),
-            subtitle: "随机地城 · 屠夫领地".into(),
-            act: 1,
-            is_town: false,
-            is_drlg: true,
-            pool_id: "leor".into(),
-            rooms: 4,
-            seed: 404,
-            map_x: 0.84,
-            map_y: 0.68,
-            links: svec(&["highlands"]),
-        });
-    }
-
-    let mut portals = Vec::new();
-    let mut add_p = |from: &str, to: &str, hint: [f32; 2], label: &str, kind: u8| {
-        if let Some(area) = find_area(from) {
-            let pos = snap_to_area_walkable(area, hint);
-            portals.push(PackedPortal {
-                from_area: from.into(),
-                to_area: to.into(),
-                pos,
-                label: label.into(),
-                kind,
-            });
-        }
-    };
-    add_p(
-        "town_attack",
-        "tristram",
-        [176.0, 256.0],
-        "进入 新崔斯特姆",
-        portal_kind::DOOR,
-    );
-    add_p(
-        "tristram",
-        "town_attack",
-        [160.0, 42.0],
-        "前往 新崔斯特姆镇门",
-        portal_kind::DOOR,
-    );
-    add_p(
-        "tristram",
-        "cain",
-        [122.0, 56.0],
-        "进入 凯恩的房子",
-        portal_kind::DOOR,
-    );
-    add_p(
-        "tristram",
-        "inn",
-        [198.0, 56.0],
-        "进入 屠牛旅馆",
-        portal_kind::DOOR,
-    );
-    add_p(
-        "tristram",
-        "old_ruins",
-        [160.0, 128.0],
-        "前往 旧废墟",
-        portal_kind::PORTAL,
-    );
-    add_p(
-        "tristram",
-        "weeping_hollow",
-        [204.0, 108.0],
-        "前往 悲泣荒原",
-        portal_kind::PORTAL,
-    );
-    add_p(
-        "cain",
-        "tristram",
-        [110.0, 112.0],
-        "返回 新崔斯特姆",
-        portal_kind::DOOR,
-    );
-    add_p(
-        "inn",
-        "tristram",
-        [100.0, 82.0],
-        "返回 新崔斯特姆",
-        portal_kind::DOOR,
-    );
-    add_p(
-        "old_ruins",
-        "tristram",
-        [200.0, 180.0],
-        "返回 新崔斯特姆",
-        portal_kind::PORTAL,
-    );
-    add_p(
-        "old_ruins",
-        "cathedral",
-        [260.0, 220.0],
-        "进入 李奥瑞克的密道",
-        portal_kind::STAIRS_DOWN,
-    );
-    if has_crypt {
-        add_p(
-            "old_ruins",
-            "crypt",
-            [220.0, 280.0],
-            "进入 亵渎之墓 (DRLG)",
-            portal_kind::STAIRS_DOWN,
-        );
-    }
-    add_p(
-        "weeping_hollow",
-        "tristram",
-        [36.0, 48.0],
-        "返回 新崔斯特姆",
-        portal_kind::PORTAL,
-    );
-    add_p(
-        "weeping_hollow",
-        "festering_woods",
-        [184.0, 168.0],
-        "前往 腐溃之林",
-        portal_kind::PORTAL,
-    );
-    if has_crypt {
-        add_p(
-            "weeping_hollow",
-            "crypt",
-            [112.0, 184.0],
-            "进入 亵渎之墓 (DRLG)",
-            portal_kind::STAIRS_DOWN,
-        );
-    }
-    add_p(
-        "festering_woods",
-        "weeping_hollow",
-        [36.0, 40.0],
-        "返回 悲泣荒原",
-        portal_kind::PORTAL,
-    );
-    add_p(
-        "festering_woods",
-        "highlands",
-        [188.0, 188.0],
-        "前往 高地庄园",
-        portal_kind::PORTAL,
-    );
-    add_p(
-        "highlands",
-        "festering_woods",
-        [260.0, 96.0],
-        "返回 腐溃之林",
-        portal_kind::PORTAL,
-    );
-    if has_leor {
-        add_p(
-            "highlands",
-            "halls_of_agony",
-            [400.0, 290.0],
-            "进入 苦痛刑牢 (DRLG)",
-            portal_kind::STAIRS_DOWN,
-        );
-    }
-    add_p(
-        "cathedral",
-        "old_ruins",
-        [118.0, 210.0],
-        "返回 旧废墟",
-        portal_kind::STAIRS_UP,
-    );
-    if has_cath {
-        add_p(
-            "cathedral",
-            "cath_l1",
-            [148.0, 265.0],
-            "下至 大教堂一层 (DRLG)",
-            portal_kind::STAIRS_DOWN,
-        );
-    }
-    (nodes, portals)
 }

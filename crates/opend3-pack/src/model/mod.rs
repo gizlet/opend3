@@ -11,7 +11,9 @@
 //! [`DataModel`] indexes all of it once and resolves each level area to an [`AreaPlan`].
 
 pub mod actors;
+pub mod content;
 pub mod coverage;
+pub mod graph;
 pub mod powers;
 pub mod quests;
 pub mod resolve;
@@ -22,7 +24,7 @@ use std::collections::{BTreeMap, HashMap};
 use opend3_formats::act::Act;
 use opend3_formats::casc::CascArchive;
 use opend3_formats::stringlist::StringList;
-use opend3_formats::world_data::WorldRecord;
+use opend3_formats::world_data::{LevelAreaRecord, WorldRecord};
 use opend3_formats::SnoGroup;
 
 pub use resolve::{AreaLayoutKind, AreaPlan, PlanTile, ThemeMatch};
@@ -47,6 +49,7 @@ pub struct DataModel {
     pub acts: Vec<ActInfo>,
     pub scenes: SceneIndex,
     pub worlds: HashMap<i32, WorldRecord>,
+    pub level_areas: HashMap<i32, LevelAreaRecord>,
     pub area_titles: HashMap<String, String>,
     names: HashMap<i32, (i32, String)>,
     pub(crate) idf: HashMap<String, f32>,
@@ -114,8 +117,17 @@ impl DataModel {
             worlds,
             area_titles,
             names,
+            level_areas: HashMap::new(),
             idf: HashMap::new(),
         };
+        for e in arc.all_in_group(SnoGroup::LevelArea as i32) {
+            if let Ok(rec) = arc
+                .read_sno(e.sno_id)
+                .and_then(|b| LevelAreaRecord::parse(&b))
+            {
+                model.level_areas.insert(e.sno_id, rec);
+            }
+        }
         model.idf = model.token_idf();
         model
     }

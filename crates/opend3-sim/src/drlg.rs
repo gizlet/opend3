@@ -43,6 +43,19 @@ pub struct DrlgLayout {
 }
 
 impl DrlgLayout {
+    /// Re-space placements for tiles `size` world units wide (layouts are generated on a
+    /// [`DRLG_TILE_SIZE`] grid; outdoor tilesets use smaller tiles).
+    pub fn with_tile_size(mut self, size: f32) -> Self {
+        if size > 0.0 && (size - DRLG_TILE_SIZE).abs() > 0.01 {
+            let k = size / DRLG_TILE_SIZE;
+            for p in &mut self.placements {
+                p.origin_x *= k;
+                p.origin_y *= k;
+            }
+        }
+        self
+    }
+
     /// Compact fingerprint of `(gx, gy, scene_sno)` useful for verifying distinct seeds produce
     /// genuinely distinct dungeon layouts.
     pub fn signature(&self) -> u64 {

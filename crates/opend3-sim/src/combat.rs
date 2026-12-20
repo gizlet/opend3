@@ -637,13 +637,39 @@ impl HeroSim {
     }
 }
 
+/// Generic skill component a monster's data-classified power maps to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillKind {
+    /// Damage around the caster after a wind-up.
+    Burst,
+    /// Spawn minions around the caster.
+    Summon,
+    /// Teleport / leap to the target and slam.
+    Movement,
+    /// Lingering damage zone under the target.
+    Hazard,
+    /// Fan of projectiles toward the target.
+    Volley,
+    /// Temporary shield on the caster.
+    Buff,
+}
+
+/// One special skill a monster owns, parameterized by its power data.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MonsterSkill {
+    pub kind: SkillKind,
+    pub range: f32,
+    pub cooldown: f32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct BossTelegraph {
     pub pos: [f32; 3],
     pub radius: f32,
     pub timer: f32,
     pub max_timer: f32,
-    /// `0` = heavy cleave, `1` = summon skeletons, `2` = teleport slam.
+    /// `0` = heavy cleave, `1` = summon, `2` = teleport slam, `3` = hazard zone,
+    /// `4` = projectile volley, `5` = shield.
     pub kind: u8,
 }
 
@@ -692,6 +718,9 @@ pub struct MonsterSim {
     pub goblin_escape_timer: f32,
     pub goblin_coin_timer: f32,
     pub goblin_alerted: bool,
+    /// Data-driven special skills (bosses rotate through them).
+    pub skills: Vec<MonsterSkill>,
+    pub skill_cds: Vec<f32>,
 }
 
 impl MonsterSim {
@@ -883,6 +912,8 @@ pub struct CombatWorld {
     pub nav: NavWorld,
     pub area_id: String,
     pub is_town: bool,
+    /// Open outdoor map (lighting / ambience); set from area data.
+    pub area_outdoor: bool,
     pub wave: u32,
     pub hero: HeroSim,
     pub monsters: Vec<MonsterSim>,
@@ -935,7 +966,8 @@ impl CombatWorld {
         spawn: [f32; 3],
         existing_hero: Option<HeroSim>,
     ) -> Self {
-        let is_town = matches!(area_id.as_str(), "tristram" | "cain" | "inn");
+        // Safety comes from area data (`set_safe`); a new world starts hostile.
+        let is_town = false;
         let mut hero = existing_hero.unwrap_or_else(|| HeroSim::new(spawn));
         hero.pos = spawn;
         hero.state = AnimState::Idle;
@@ -951,6 +983,7 @@ impl CombatWorld {
             nav,
             area_id,
             is_town,
+            area_outdoor: false,
             wave: 0,
             hero,
             monsters: Vec::new(),
@@ -1363,6 +1396,8 @@ impl CombatWorld {
                 goblin_escape_timer: 18.0,
                 goblin_coin_timer: 0.9,
                 goblin_alerted: false,
+                skills: Vec::new(),
+                skill_cds: Vec::new(),
             });
         }
         if !self.monsters.is_empty() {
@@ -1458,6 +1493,8 @@ impl CombatWorld {
             goblin_escape_timer: 0.0,
             goblin_coin_timer: 0.0,
             goblin_alerted: false,
+            skills: Vec::new(),
+            skill_cds: Vec::new(),
         });
         self.boss_phases_seen |= 1;
         self.pending_boss_phase_event = Some(1);
@@ -1465,6 +1502,22 @@ impl CombatWorld {
         self.sound_events.push(SoundEvent::BossRoar);
         self.push_toast(format!("首领现身：{name}！"), [1.0, 0.36, 0.28, 1.0]);
         mid
+    }
+
+    /// Give monster `id` its data-driven special skills.
+    pub fn set_monster_skills(&mut self, id: u32, skills: &[MonsterSkill]) {
+        if let Some(m) = self.monsters.iter_mut().find(|m| m.id == id) {
+            m.skills = skills.to_vec();
+            m.skill_cds = skills.iter().map(|s| s.cooldown.min(3.0)).collect();
+        }
+    }
+
+    /// Mark the area safe (no combat, full heal) or hostile; set from area data.
+    pub fn set_safe(&mut self, safe: bool) {
+        self.is_town = safe;
+        if safe {
+            self.hero.full_heal();
+        }
     }
 
     /// Spawn a single Treasure Goblin (`盗宝地精`) at `pos_hint` (or on walkable NavMesh ~28–44u
@@ -1545,6 +1598,8 @@ impl CombatWorld {
             goblin_escape_timer: 18.0,
             goblin_coin_timer: 0.85,
             goblin_alerted: false,
+            skills: Vec::new(),
+            skill_cds: Vec::new(),
         });
         Some(mid)
     }
@@ -3338,6 +3393,38 @@ impl CombatWorld {
                         } else if tg.kind == 1 {
                             boss_summon_origins.push(m.pos);
                             new_rings.push((m.pos, 1.5, 13.0, [0.32, 0.92, 0.84, 0.90], 0.45));
+                        } else if tg.kind == 3 {
+                            new_hazards.push(HazardZoneSim {
+                                pos: tg.pos,
+                                radius: tg.radius,
+                                damage: m.damage * 0.55,
+                                tick: 0.5,
+                                tick_timer: 0.0,
+                                age: 0.0,
+                                delay: 0.0,
+                                duration: 3.0,
+                                slow_frac: 0.0,
+                                from_enemy: true,
+                                color: [1.0, 0.42, 0.12, 0.9],
+                            });
+                        } else if tg.kind == 4 {
+                            let base = (tg.pos[1] - m.pos[1]).atan2(tg.pos[0] - m.pos[0]);
+                            for k in -2i32..=2 {
+                                let a = base + k as f32 * 0.22;
+                                new_enemy_projs.push((
+                                    [
+                                        m.pos[0] + a.cos() * 2.0,
+                                        m.pos[1] + a.sin() * 2.0,
+                                        m.pos[2] + 3.4,
+                                    ],
+                                    [a.cos(), a.sin()],
+                                    m.damage * 0.8,
+                                    [1.0, 0.34, 0.22, 0.95],
+                                ));
+                            }
+                        } else if tg.kind == 5 {
+                            m.shield_timer = 3.0;
+                            new_rings.push((m.pos, 1.4, 7.5, [0.88, 0.82, 0.38, 0.85], 0.45));
                         } else {
                             // Heavy cleave
                             new_rings.push((tg.pos, 2.0, tg.radius, [1.0, 0.48, 0.18, 0.92], 0.36));
@@ -3354,7 +3441,47 @@ impl CombatWorld {
                     }
                 } else {
                     m.boss_special_cd = (m.boss_special_cd - dt).max(0.0);
-                    if m.boss_special_cd <= 0.0 && d <= 52.0 {
+                    for cd in m.skill_cds.iter_mut() {
+                        *cd = (*cd - dt).max(0.0);
+                    }
+                    // Data-driven skills: the first ready skill whose range reaches the hero.
+                    let ready = (0..m.skills.len()).find(|&i| {
+                        m.skill_cds.get(i).copied().unwrap_or(0.0) <= 0.0
+                            && d <= m.skills[i].range.max(12.0)
+                    });
+                    if !m.skills.is_empty() && m.boss_special_cd <= 0.0 {
+                        if let Some(i) = ready {
+                            let sk = m.skills[i];
+                            if let Some(cd) = m.skill_cds.get_mut(i) {
+                                *cd = sk.cooldown.max(2.0)
+                                    / if m.boss_phase >= 3 { 1.4 } else { 1.0 };
+                            }
+                            m.yaw = dy.atan2(dx);
+                            let (kind, pos, rad, windup) = match sk.kind {
+                                SkillKind::Burst => (0, m.pos, sk.range.clamp(9.0, 16.0), 0.8),
+                                SkillKind::Summon => (1, m.pos, 10.0, 0.8),
+                                SkillKind::Movement => (2, hpos, 12.5, 0.85),
+                                SkillKind::Hazard => (3, hpos, 8.5, 0.7),
+                                SkillKind::Volley => (4, hpos, 6.0, 0.55),
+                                SkillKind::Buff => (5, m.pos, 7.5, 0.4),
+                            };
+                            m.boss_telegraph = Some(BossTelegraph {
+                                pos,
+                                radius: rad,
+                                timer: windup,
+                                max_timer: windup,
+                                kind,
+                            });
+                            m.state = if kind == 1 || kind == 5 {
+                                AnimState::Whirlwind
+                            } else {
+                                AnimState::Attack2
+                            };
+                            m.state_time = 0.0;
+                            continue;
+                        }
+                    }
+                    if m.skills.is_empty() && m.boss_special_cd <= 0.0 && d <= 52.0 {
                         m.yaw = dy.atan2(dx);
                         let (kind, pos, rad, windup) = if m.boss_phase >= 3 && d > 12.0 {
                             (2, hpos, 12.5, 0.85)
@@ -3745,6 +3872,8 @@ impl CombatWorld {
                     goblin_escape_timer: 0.0,
                     goblin_coin_timer: 0.0,
                     goblin_alerted: false,
+                    skills: Vec::new(),
+                    skill_cds: Vec::new(),
                 });
             }
         }
@@ -3895,6 +4024,50 @@ impl CombatWorld {
 
     /// Headless combat smoke test: walk toward the closest enemy, dash, cleave, and whirl
     /// until at least one monster is damaged/killed while keeping all entities on walkable NavMesh.
+    /// Headless boss fight: the hero closes in and attacks while the boss uses its skills.
+    /// Returns `(telegraph kinds seen as a bitmask, boss killed, ticks)`. The hero is healed
+    /// between rounds so the fight measures the boss's behaviour, not hero survival.
+    pub fn run_boss_smoke(&mut self, max_ticks: u32) -> Result<(u8, bool, u32), String> {
+        let Some(bi) = self.monsters.iter().position(|m| m.is_boss) else {
+            return Err("boss smoke: no boss spawned".into());
+        };
+        let boss_id = self.monsters[bi].id;
+        let mut kinds = 0u8;
+        for tick in 0..max_ticks {
+            let Some(b) = self.monsters.iter().find(|m| m.id == boss_id) else {
+                return Ok((kinds, true, tick));
+            };
+            if !b.is_alive() {
+                return Ok((kinds, true, tick));
+            }
+            if let Some(tg) = b.boss_telegraph {
+                kinds |= 1 << tg.kind.min(7);
+            }
+            let bp = b.pos;
+            let (dx, dy) = norm_xy(bp[0] - self.hero.pos[0], bp[1] - self.hero.pos[1]);
+            let d = dist2_xy([bp[0], bp[1]], [self.hero.pos[0], self.hero.pos[1]]).sqrt();
+            if tick % 90 == 0 {
+                self.hero.full_heal();
+            }
+            self.step(CombatInput {
+                move_x: if d > HERO_CLEAVE_RANGE * 0.8 { dx } else { 0.0 },
+                move_y: if d > HERO_CLEAVE_RANGE * 0.8 { dy } else { 0.0 },
+                cleave_pressed: d <= HERO_CLEAVE_RANGE && tick % 4 == 0,
+                cleave_held: d <= HERO_CLEAVE_RANGE,
+                whirlwind_held: d <= HERO_WW_RANGE && self.hero.fury >= 30.0,
+                dash_pressed: false,
+                skill3_pressed: false,
+                skill4_pressed: tick % 120 == 10,
+                skill5_pressed: tick % 120 == 70,
+                dodge_dir: [0.0, 0.0],
+                potion_pressed: false,
+                pickup_pressed: false,
+                dt: 1.0 / 30.0,
+            });
+        }
+        Ok((kinds, false, max_ticks))
+    }
+
     pub fn run_combat_smoke(
         &mut self,
         table: &[MonsterStats],
@@ -4387,6 +4560,8 @@ impl CombatWorld {
                 goblin_escape_timer: 18.0,
                 goblin_coin_timer: 0.85,
                 goblin_alerted: false,
+                skills: Vec::new(),
+                skill_cds: Vec::new(),
             });
         }
         let mut peak_eproj = 0usize;

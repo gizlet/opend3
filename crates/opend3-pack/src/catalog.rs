@@ -53,10 +53,16 @@ pub const TAG_WEATHER: [u8; 4] = *b"WTHR";
 pub const TAG_PARTICLES: [u8; 4] = *b"PART";
 pub const TAG_PORTALS: [u8; 4] = *b"PORT";
 pub const TAG_WORLD_NODES: [u8; 4] = *b"WNOD";
+/// Source `(LevelArea, World)` SNOs of each world node, in node order.
+pub const TAG_WORLD_NODE_SOURCES: [u8; 4] = *b"WNSR";
 pub const TAG_DRLG_POOLS: [u8; 4] = *b"DRLG";
 pub const TAG_SHAKES: [u8; 4] = *b"SHAK";
 pub const TAG_SKILL_CATALOG: [u8; 4] = *b"SCAT";
 pub const TAG_MONSTER_META: [u8; 4] = *b"MMET";
+/// Per-area monster and boss lists derived from scene placements and boss encounters.
+pub const TAG_AREA_CONTENT: [u8; 4] = *b"ACNT";
+/// Per-monster data-classified special skills.
+pub const TAG_MONSTER_SKILLS: [u8; 4] = *b"MSKL";
 pub const TAG_PROPS_INTERACT: [u8; 4] = *b"IPRP";
 pub const TAG_UI_SPRITES: [u8; 4] = *b"UISP";
 
@@ -184,6 +190,29 @@ pub struct PackedLore {
     pub body: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct PackedAreaContent {
+    pub area_id: String,
+    /// Monster archetype ids, most frequently placed first.
+    pub monsters: Vec<String>,
+    /// Boss ids staged in the area.
+    pub bosses: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackedSkill {
+    /// `0` burst, `1` summon, `2` movement, `3` hazard, `4` volley, `5` buff.
+    pub kind: u8,
+    pub range: f32,
+    pub cooldown: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct PackedMonsterSkills {
+    pub id: String,
+    pub skills: Vec<PackedSkill>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PackedBossDef {
     pub id: String,
@@ -259,6 +288,14 @@ pub struct PackedWorldNode {
     pub act: u8,
     pub is_town: bool,
     pub is_drlg: bool,
+    /// Open outdoor map (static grid) rather than an interior or a dungeon.
+    pub is_outdoor: bool,
+    /// Act hub (waypoint home, vendors).
+    pub is_hub: bool,
+    /// Source `LevelArea` SNO (`-1` when unknown).
+    pub level_area_sno: i32,
+    /// Source `Worlds` SNO (`-1` when unknown).
+    pub world_sno: i32,
     pub pool_id: String,
     pub rooms: u8,
     pub seed: u64,
@@ -1179,7 +1216,10 @@ impl CatalogPack {
             w.write_str(&n.title);
             w.write_str(&n.subtitle);
             w.write_u8(n.act);
-            let flags = (u8::from(n.is_town)) | (u8::from(n.is_drlg) << 1);
+            let flags = (u8::from(n.is_town))
+                | (u8::from(n.is_drlg) << 1)
+                | (u8::from(n.is_outdoor) << 2)
+                | (u8::from(n.is_hub) << 3);
             w.write_u8(flags);
             w.write_str(&n.pool_id);
             w.write_u8(n.rooms);
@@ -1192,6 +1232,13 @@ impl CatalogPack {
             }
         }
         self.set_section(TAG_WORLD_NODES, w.into_bytes());
+        let mut src = BinWriter::with_capacity(rows.len() * 8 + 4);
+        src.write_u32(rows.len() as u32);
+        for n in rows {
+            src.write_i32(n.level_area_sno);
+            src.write_i32(n.world_sno);
+        }
+        self.set_section(TAG_WORLD_NODE_SOURCES, src.into_bytes());
     }
 
     pub fn world_nodes(&self) -> Vec<PackedWorldNode> {
@@ -1233,6 +1280,10 @@ impl CatalogPack {
                 act,
                 is_town: (flags & 1) != 0,
                 is_drlg: (flags & 2) != 0,
+                is_outdoor: (flags & 4) != 0,
+                is_hub: (flags & 8) != 0,
+                level_area_sno: -1,
+                world_sno: -1,
                 pool_id,
                 rooms,
                 seed,
@@ -1240,6 +1291,17 @@ impl CatalogPack {
                 map_y,
                 links,
             });
+        }
+        if let Some(buf) = self.section(TAG_WORLD_NODE_SOURCES) {
+            let mut r = BinReader::new(buf);
+            if let Ok(n) = r.read_u32() {
+                for node in out.iter_mut().take(n as usize) {
+                    if let (Ok(la), Ok(w)) = (r.read_i32(), r.read_i32()) {
+                        node.level_area_sno = la;
+                        node.world_sno = w;
+                    }
+                }
+            }
         }
         out
     }
@@ -1381,6 +1443,95 @@ impl CatalogPack {
                 dmg_formula,
                 sf_scalars,
             });
+        }
+        out
+    }
+
+    pub fn set_area_content(&mut self, rows: &[PackedAreaContent]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 96 + 4);
+        w.write_u32(rows.len() as u32);
+        for a in rows {
+            w.write_str(&a.area_id);
+            for list in [&a.monsters, &a.bosses] {
+                w.write_u32(list.len() as u32);
+                for id in list {
+                    w.write_str(id);
+                }
+            }
+        }
+        self.set_section(TAG_AREA_CONTENT, w.into_bytes());
+    }
+
+    pub fn area_content(&self) -> Vec<PackedAreaContent> {
+        let Some(buf) = self.section(TAG_AREA_CONTENT) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        'rows: for _ in 0..n {
+            let Ok(area_id) = r.read_str() else { break };
+            let mut lists = [Vec::new(), Vec::new()];
+            for list in lists.iter_mut() {
+                let Ok(k) = r.read_u32() else { break 'rows };
+                for _ in 0..k {
+                    let Ok(id) = r.read_str() else { break 'rows };
+                    list.push(id);
+                }
+            }
+            let [monsters, bosses] = lists;
+            out.push(PackedAreaContent {
+                area_id,
+                monsters,
+                bosses,
+            });
+        }
+        out
+    }
+
+    pub fn set_monster_skills(&mut self, rows: &[PackedMonsterSkills]) {
+        let mut w = BinWriter::with_capacity(rows.len() * 48 + 4);
+        w.write_u32(rows.len() as u32);
+        for m in rows {
+            w.write_str(&m.id);
+            w.write_u8(m.skills.len().min(255) as u8);
+            for sk in m.skills.iter().take(255) {
+                w.write_u8(sk.kind);
+                w.write_f32(sk.range);
+                w.write_f32(sk.cooldown);
+            }
+        }
+        self.set_section(TAG_MONSTER_SKILLS, w.into_bytes());
+    }
+
+    pub fn monster_skills(&self) -> Vec<PackedMonsterSkills> {
+        let Some(buf) = self.section(TAG_MONSTER_SKILLS) else {
+            return Vec::new();
+        };
+        let mut r = BinReader::new(buf);
+        let Ok(n) = r.read_u32() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n as usize);
+        'rows: for _ in 0..n {
+            let (Ok(id), Ok(k)) = (r.read_str(), r.read_u8()) else {
+                break;
+            };
+            let mut skills = Vec::with_capacity(k as usize);
+            for _ in 0..k {
+                let (Ok(kind), Ok(range), Ok(cooldown)) = (r.read_u8(), r.read_f32(), r.read_f32())
+                else {
+                    break 'rows;
+                };
+                skills.push(PackedSkill {
+                    kind,
+                    range,
+                    cooldown,
+                });
+            }
+            out.push(PackedMonsterSkills { id, skills });
         }
         out
     }
@@ -2101,85 +2252,8 @@ pub fn collect_game_catalog(
         }
     }
 
-    // Pack Skeleton King + additional Act I bosses (Butcher, Captain Daltyn) where valid in CASC.
-    let mut bosses = Vec::new();
-    type BossSpec<'a> = (&'a str, &'a str, &'a str, i32, f32, f32, f32, f32, u32);
-    let boss_specs: &[BossSpec<'_>] = &[
-        (
-            "skeleton_king",
-            "skeletonking",
-            "骷髅王",
-            5350,
-            920.0,
-            24.0,
-            3.4,
-            1.38,
-            480,
-        ),
-        (
-            "butcher", "butcher", "屠夫", 3526, 1280.0, 30.0, 3.8, 1.32, 650,
-        ),
-        (
-            "captain_daltyn",
-            "unique_captaindaltyn",
-            "达尔廷队长",
-            156801,
-            720.0,
-            20.0,
-            2.8,
-            1.24,
-            340,
-        ),
-    ];
-    for &(bid, str_key, fallback_zh, actor_sno, max_hp, damage, radius, scale, xp) in boss_specs {
-        if let Ok(ab) = arc.read_sno_base(actor_sno) {
-            if let Ok(actor) = Actor::parse(&ab) {
-                if actor.appearance_sno > 0 && arc.read_sno_base(actor.appearance_sno).is_ok() {
-                    needed_apps
-                        .entry(actor.appearance_sno)
-                        .or_insert((false, false));
-                    let anims = if bid == "skeleton_king" {
-                        resolve_hero_anims_for_actor(
-                            arc,
-                            aset_cache,
-                            actor_sno,
-                            stance::DEFAULT,
-                            [
-                                Some("SkeletonKing_Attack_01"),
-                                Some("SkeletonKing_Attack_02"),
-                                Some("SkeletonKing_cast_summon"),
-                                Some("SkeletonKing_Walk_01"),
-                            ],
-                        )
-                    } else {
-                        resolve_actor_combat_anims(arc, aset_cache, actor.anim_set_sno)
-                    };
-                    for a in anims {
-                        if a > 0 {
-                            needed_clips.insert((actor.appearance_sno, a));
-                        }
-                    }
-                    bosses.push(PackedBossDef {
-                        id: bid.into(),
-                        name: monster_strings
-                            .get(str_key)
-                            .filter(|s| !s.trim().is_empty())
-                            .cloned()
-                            .unwrap_or_else(|| fallback_zh.into()),
-                        actor_sno,
-                        app_sno: actor.appearance_sno,
-                        weapon_app_sno: -1,
-                        anims,
-                        max_hp,
-                        damage,
-                        radius,
-                        scale,
-                        xp,
-                    });
-                }
-            }
-        }
-    }
+    // Bosses come from `BossEncounter` data (`model::content`); the packer sets them.
+    let bosses: Vec<PackedBossDef> = Vec::new();
 
     // Pack reusable 3D templates for destructible props, chests, and shrines (`area_id = "@tpl"`).
     let mut interact_props = Vec::new();

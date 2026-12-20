@@ -315,13 +315,6 @@ impl UiState {
                     self.pending_area_teleport = Some(node.id.clone());
                     self.panel = UiPanel::None;
                     world.sound_events.push(SoundEvent::QuestUpdate);
-                } else {
-                    const AREAS: [&str; 4] = ["tristram", "cathedral", "cain", "inn"];
-                    if let Some(&id) = AREAS.get(self.cursor) {
-                        self.pending_area_teleport = Some(id.to_string());
-                        self.panel = UiPanel::None;
-                        world.sound_events.push(SoundEvent::QuestUpdate);
-                    }
                 }
             }
             _ => {}
@@ -2635,58 +2628,6 @@ fn draw_world_map(
                 by + 21.0 * scale,
                 sc * 0.64,
                 &truncate_chars(&node.subtitle, 14),
-                [184, 178, 164, 235],
-            );
-        }
-    } else {
-        let fallback: [(&str, &str, &str); 4] = [
-            ("tristram", "新崔斯特姆", "城镇 · 铁匠/商人/莉娅"),
-            ("cathedral", "李奥瑞克的密道", "地城 · 祭坛/亡灵/骷髅王"),
-            ("cain", "凯恩的房子", "安全区 · 迪卡德·凯恩"),
-            ("inn", "屠牛旅馆", "安全区 · 休整"),
-        ];
-        for (i, &(id, name, desc)) in fallback.iter().enumerate() {
-            let bx = mx + left_pad + (i % 2) as f32 * (left_w * 0.5 + 6.0);
-            let by = top_y + (i / 2) as f32 * 52.0 * scale;
-            let bw = left_w * 0.5 - 6.0;
-            let bh = 40.0 * scale;
-            let sel = i == ui.cursor;
-            let is_cur = world.area_id == id;
-            hud.rect(
-                bx,
-                by,
-                bw,
-                bh,
-                if sel {
-                    [68, 46, 22, 245]
-                } else {
-                    [28, 24, 20, 230]
-                },
-            );
-            hud.rect_outline(
-                bx,
-                by,
-                bw,
-                bh,
-                if sel { 2.0 } else { 1.1 },
-                if sel {
-                    [255, 232, 132, 255]
-                } else {
-                    [148, 118, 72, 210]
-                },
-            );
-            hud.text(
-                bx + 7.0 * scale,
-                by + 5.0 * scale,
-                sc * 0.84,
-                &format!("{}{name}", if is_cur { "◎ " } else { "" }),
-                [248, 236, 202, 255],
-            );
-            hud.text(
-                bx + 7.0 * scale,
-                by + 21.0 * scale,
-                sc * 0.64,
-                desc,
                 [184, 178, 164, 235],
             );
         }
