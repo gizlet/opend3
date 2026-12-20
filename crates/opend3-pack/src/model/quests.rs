@@ -72,6 +72,8 @@ pub struct StepPlan {
     pub id: i32,
     pub name: String,
     pub title: String,
+    /// The first level-area hint in the step. This is not an enter-area event.
+    pub area_hint: Option<i32>,
     pub sets: Vec<ObjectiveSetPlan>,
 }
 
@@ -304,6 +306,10 @@ pub(super) fn decode_quest_data(
             id,
             name: sname,
             title,
+            area_hint: arc
+                .toc_entry(w[29])
+                .filter(|e| e.group == SnoGroup::LevelArea as i32)
+                .map(|e| e.sno_id),
             sets,
         });
     }

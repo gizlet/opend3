@@ -248,6 +248,23 @@ fn build_drlg_defs(tiles: &[PackedDrlgPoolTile], pool_id: &str) -> Vec<DrlgTileD
         .collect()
 }
 
+fn area_dungeon(
+    pack: &PackRuntime,
+    node: &PackedWorldNode,
+    seed: u64,
+) -> Result<ConnectedDungeon, String> {
+    let defs = build_drlg_defs(&pack.catalog.drlg_pools(), &node.pool_id);
+    let exits = opend3_pack::world_build::quest_exits(&pack.world, node, &pack.catalog.gizmos());
+    opend3_pack::world_build::generate_area_dungeon(
+        &pack.world,
+        &defs,
+        &exits,
+        seed,
+        usize::from(node.rooms).max(2),
+    )
+    .map_err(|e| format!("{} / {}: {e}", node.id, node.pool_id))
+}
+
 fn prepare_drlg_area(
     pack: &PackRuntime,
     node: &PackedWorldNode,
@@ -255,16 +272,8 @@ fn prepare_drlg_area(
     no_props: bool,
     seed_override: Option<u64>,
 ) -> Result<AreaMeta, String> {
-    let raw_pool = pack.catalog.drlg_pools();
-    let defs = build_drlg_defs(&raw_pool, &node.pool_id);
     let seed = seed_override.unwrap_or(node.seed);
-    let dungeon = opend3_pack::world_build::generate_packed_dungeon(
-        &pack.world,
-        &defs,
-        seed,
-        usize::from(node.rooms).max(2),
-    )
-    .map_err(|e| format!("{} / {}: {e}", node.id, node.pool_id))?;
+    let dungeon = area_dungeon(pack, node, seed)?;
     let layout = &dungeon.layout;
     let mut tile_apps_meta = Vec::with_capacity(layout.placements.len());
     let mut props = Vec::new();
@@ -297,7 +306,17 @@ fn prepare_drlg_area(
     let mut portals = Vec::new();
     let directory = crate::areas::dir();
     let home = directory.hub(node.act).unwrap_or_default();
-    let back_id = node.links.first().map(String::as_str).unwrap_or(home);
+    let branches: Vec<_> = pack
+        .catalog
+        .portals()
+        .into_iter()
+        .filter(|p| p.from_area == node.id)
+        .collect();
+    let mut links = node
+        .links
+        .iter()
+        .filter(|id| !branches.iter().any(|p| &p.to_area == *id));
+    let back_id = links.next().map(String::as_str).unwrap_or(home);
     portals.push(PackedPortal {
         from_area: node.id.clone(),
         to_area: back_id.to_string(),
@@ -305,7 +324,7 @@ fn prepare_drlg_area(
         label: format!("返回 {}", title_of(back_id)),
         kind: portal_kind::STAIRS_UP,
     });
-    if let Some(next_id) = node.links.get(1) {
+    if let Some(next_id) = links.next() {
         portals.push(PackedPortal {
             from_area: node.id.clone(),
             to_area: next_id.clone(),
@@ -323,6 +342,25 @@ fn prepare_drlg_area(
         });
     }
 
+    // The quest grid is a separate streamed map. Keep the existing links
+    // intact and use a distinct reachable room for each additional portal.
+    for mut portal in branches {
+        if portals.iter().any(|p| p.to_area == portal.to_area) {
+            continue;
+        }
+        portal.pos = dungeon
+            .centers
+            .iter()
+            .copied()
+            .filter(|c| !portals.iter().any(|p| p.pos == *c))
+            .max_by(|a, b| {
+                let distance =
+                    |c: &[f32; 3]| (c[0] - ent_pos[0]).powi(2) + (c[1] - ent_pos[1]).powi(2);
+                distance(a).total_cmp(&distance(b))
+            })
+            .unwrap_or(exit_pos);
+        portals.push(portal);
+    }
     place_portals(&nav, Some(ent_hint), &mut portals).map_err(|e| format!("{}: {e}", node.id))?;
     Ok(AreaMeta {
         area_id: node.id.clone(),
@@ -947,7 +985,53 @@ pub(crate) fn run_session(
         if total_runs == 0 {
             return Err("no DRLG pools in pack".into());
         }
-        println!("PASS --test-drlg | total_runs={total_runs}");
+        let mut quest_runs = 0;
+        for node in pack.catalog.world_nodes().iter().filter(|n| n.is_drlg) {
+            let exits = opend3_pack::world_build::quest_exits(&pack.world, node, &gizmos_base);
+            if exits.is_empty() {
+                continue;
+            }
+            let mut signatures = HashSet::new();
+            for seed in std::iter::once(node.seed).chain((1..=10).map(|n| n * 7919 + 13)) {
+                let d = area_dungeon(pack, node, seed)?;
+                let layout = &d.layout;
+                let exit = &layout.placements[layout.exit_idx];
+                if layout.exit_idx == layout.entrance_idx
+                    || !exits.iter().any(|t| t.area_key == exit.area_key)
+                {
+                    return Err(format!("{} seed {seed}: missing quest exit", node.id));
+                }
+                let nav = dungeon_navigation(pack, &d, |_, _, _, _| {})?;
+                let spawn = d.centers[layout.entrance_idx];
+                let region = nav.component(spawn)?;
+                let reachable = gizmos_base
+                    .iter()
+                    .filter(|g| g.area_id == node.id)
+                    .flat_map(|g| &g.volumes)
+                    .filter(|v| v.scene == exit.scene_sno)
+                    .any(|v| {
+                        let z = v.translated([exit.origin_x, exit.origin_y]);
+                        region
+                            .nearest_where([z.center[0], z.center[1]], |p| z.contains(p))
+                            .is_some()
+                    });
+                if !reachable || d.centers.iter().any(|p| !region.contains(*p)) {
+                    return Err(format!(
+                        "{} seed {seed}: unreachable quest exit or room",
+                        node.id
+                    ));
+                }
+                signatures.insert(layout.signature());
+                quest_runs += 1;
+            }
+            println!(
+                "  quest exit `{}`: alternatives={} seeds=11 unique_layouts={} reachable=11/11",
+                node.id,
+                exits.len(),
+                signatures.len()
+            );
+        }
+        println!("PASS --test-drlg | total_runs={total_runs} quest_runs={quest_runs}");
         return Ok(());
     }
 
