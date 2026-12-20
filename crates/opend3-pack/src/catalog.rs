@@ -18,7 +18,7 @@ use opend3_formats::power::Power;
 use opend3_formats::skillkit::SkillKit;
 use opend3_formats::stringlist::StringList;
 use opend3_formats::SnoGroup;
-use opend3_sim::items::{AffixKind, AffixModifier, ItemRarity};
+use opend3_sim::items::{AffixKind, AffixModifier, EquipSlot, ItemRarity};
 
 use crate::archive::PackedArea;
 use crate::model::story::StoryBuild;
@@ -904,8 +904,10 @@ impl CatalogPack {
                 if !item.intrinsic.is_empty() || r.read_str().ok().as_ref() != Some(&item.id) {
                     return Vec::new();
                 }
-                let Some(mods) = read_modifiers(&mut r).filter(|m| (1..=16).contains(&m.len()))
-                else {
+                let Some(mods) = read_modifiers(&mut r).filter(|m| {
+                    (1..=16).contains(&m.len())
+                        && (!m[0].kind.is_shield() || item.slot == EquipSlot::Offhand as u8)
+                }) else {
                     return Vec::new();
                 };
                 item.intrinsic = mods;

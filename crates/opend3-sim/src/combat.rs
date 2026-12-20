@@ -4750,7 +4750,13 @@ impl CombatWorld {
         if self.hero.stats.block_chance > 0.0
             && self.next_f32() < self.hero.stats.block_chance * 0.01
         {
-            dmg *= 0.5;
+            if let Some(block) = self.hero.stats.shield_block {
+                let amount = block.min + self.next_f32() * block.delta;
+                dmg = (dmg - amount).max(0.);
+            } else {
+                // Legacy equipment only recorded a bonus chance.
+                dmg *= 0.5;
+            }
         }
         if self.hero.shield_hp > 0.0 {
             let absorbed = self.hero.shield_hp.min(dmg);
@@ -5922,6 +5928,33 @@ mod damage_tests {
         w.step_bleeds(1.);
         assert_eq!(w.monsters[0].hp, hp);
         assert!(w.bleeds.is_empty());
+    }
+
+    #[test]
+    fn shield_blocks_after_armor_and_before_barriers_and_health() {
+        let mut w = encounter();
+        w.hero.armor = 120.;
+        w.hero.stats.block_chance = 100.;
+        w.hero.stats.shield_block = Some(crate::items::ShieldBlock {
+            chance_pct: 100.,
+            min: 7.,
+            delta: 5.,
+        });
+        w.hero.shield_hp = 8.;
+        let hp = w.hero.hp;
+        w.apply_damage_to_hero(12.);
+        assert_eq!(
+            (w.hero.hp, w.hero.shield_hp, w.hero.invuln_timer),
+            (hp, 8., 0.)
+        );
+        w.apply_damage_to_hero(80.);
+        assert_eq!(w.hero.shield_hp, 0.);
+        assert!((20.0..=25.0).contains(&(hp - w.hero.hp)));
+        w.hero.invuln_timer = 0.;
+        w.hero.stats.shield_block = None;
+        let hp = w.hero.hp;
+        w.apply_damage_to_hero(80.);
+        assert_eq!(hp - w.hero.hp, 20.);
     }
 
     #[test]
