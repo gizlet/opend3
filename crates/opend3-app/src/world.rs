@@ -1246,6 +1246,7 @@ pub(crate) fn run_session(
         let dir = crate::areas::dir();
         let mut fights = 0usize;
         let mut wins = 0usize;
+        let mut fallback = 0usize;
         for node in dir
             .nodes
             .iter()
@@ -1285,6 +1286,7 @@ pub(crate) fn run_session(
                 ticks as f32 / 30.0
             );
             fights += 1;
+            fallback += usize::from(skills.is_empty());
             if killed && (skills.is_empty() || kinds != 0) {
                 wins += 1;
             }
@@ -1297,7 +1299,10 @@ pub(crate) fn run_session(
                 "--test-boss: {wins}/{fights} bosses fought and used their skills"
             ));
         }
-        println!("PASS --test-boss | {wins}/{fights} data bosses fought with their data skills");
+        println!(
+            "PASS --test-boss | {wins}/{fights} defeated, data_loadouts={} fallback={fallback}",
+            fights - fallback
+        );
         return Ok(());
     }
 

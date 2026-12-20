@@ -293,6 +293,53 @@ fn packed_area_content(content: &crate::model::content::WorldContent) -> Vec<Pac
         .collect()
 }
 
+fn packed_skillsets(content: &crate::model::content::WorldContent) -> Vec<PackedMonsterSkills> {
+    let skills_of = |m: &crate::model::content::MonsterData| {
+        use crate::model::powers::PowerArchetype as A;
+        let mut out: Vec<PackedSkill> = Vec::new();
+        for (i, p) in m.powers.iter().enumerate() {
+            let kind = match p.archetype {
+                A::AreaBurst => 0,
+                A::Summon => 1,
+                A::Movement => 2,
+                A::Hazard => 3,
+                A::Projectile if i > 0 || m.behavior != crate::model::content::behavior::RANGED => {
+                    4
+                }
+                A::Buff => 5,
+                A::OnDeath if p.params.damage > 0. => 6,
+                A::Melee if i > 0 => 0,
+                A::Melee | A::Projectile => 7,
+                _ => continue,
+            };
+            out.push(PackedSkill {
+                kind,
+                params: p.params,
+                range: p.range,
+                cooldown: p.cooldown,
+            });
+        }
+        out
+    };
+    let mut seen = BTreeSet::new();
+    let mut result = Vec::new();
+    for (m, boss) in content
+        .monsters
+        .iter()
+        .map(|m| (m, false))
+        .chain(content.bosses.iter().map(|b| (&b.monster, true)))
+    {
+        let skills = skills_of(m);
+        if (boss || !skills.is_empty()) && seen.insert(&m.id) {
+            result.push(PackedMonsterSkills {
+                id: m.id.clone(),
+                skills,
+            });
+        }
+    }
+    result
+}
+
 fn monster_meta(content: &crate::model::content::WorldContent) -> Vec<PackedMonsterMeta> {
     content
         .monsters
@@ -392,6 +439,23 @@ pub fn refresh_story<P: AsRef<Path>>(
         .monsters
         .iter()
         .any(|m| !pack.world.monsters().iter().any(|p| p.id == m.id));
+    let bosses = pack.catalog.bosses();
+    let changed_boss = content.bosses.iter().any(|b| {
+        let m = &b.monster;
+        !bosses.iter().any(|p| {
+            p.id == m.id
+                && p.actor_sno == m.info.actor_sno
+                && p.app_sno == m.info.appearance_sno
+                && p.anims == m.info.anims
+        })
+    }) || bosses
+        .iter()
+        .any(|p| !content.bosses.iter().any(|b| b.monster.id == p.id));
+    if changed_boss {
+        return Err(
+            "story refresh would change boss assets, run a full pack without --story-only".into(),
+        );
+    }
     let available_audio = pack
         .audio
         .as_ref()
@@ -407,6 +471,7 @@ pub fn refresh_story<P: AsRef<Path>>(
     let mut catalog = pack.catalog;
     catalog.set_area_content(&packed_area_content(&content));
     catalog.set_monster_meta(&monster_meta(&content));
+    catalog.set_monster_skills(&packed_skillsets(&content));
     catalog.set_monster_types(&monster_types(&content));
     if let Some(text) = &opts.loot_policy {
         opend3_sim::items::DropPolicy::parse(text)?;
@@ -596,7 +661,6 @@ pub fn build_pack<P: AsRef<Path>>(
     let content =
         crate::model::content::build_content(&arc, &model, &built.graph, opts.monsters_per_area);
     let mut monsters = Vec::new();
-    let mut monster_skills = Vec::new();
     // Monster level 1 scaling anchors readable early-game numbers; `Monster` scalars set the
     // relative strength of each kind.
     let stats_of = |m: &crate::model::content::MonsterData, boss: bool| {
@@ -618,33 +682,6 @@ pub fn build_pack<P: AsRef<Path>>(
             reach.clamp(6.8, 12.0)
         };
         (hp, dmg, xp, aggro, atk)
-    };
-    let skills_of = |m: &crate::model::content::MonsterData| {
-        use crate::model::powers::PowerArchetype as A;
-        let mut out: Vec<PackedSkill> = Vec::new();
-        for (i, p) in m.powers.iter().enumerate() {
-            let kind = match p.archetype {
-                A::AreaBurst => 0,
-                A::Summon => 1,
-                A::Movement => 2,
-                A::Hazard => 3,
-                A::Projectile if i > 0 || m.behavior != crate::model::content::behavior::RANGED => {
-                    4
-                }
-                A::Buff => 5,
-                A::OnDeath if p.params.damage > 0. => 6,
-                A::Melee if i > 0 => 0,
-                A::Melee | A::Projectile => 7,
-                _ => continue,
-            };
-            out.push(PackedSkill {
-                kind,
-                params: p.params,
-                range: p.range,
-                cooldown: p.cooldown,
-            });
-        }
-        out
     };
     let add_render = |m: &crate::model::content::MonsterData,
                       needed_apps: &mut BTreeMap<i32, (bool, bool)>,
@@ -682,13 +719,6 @@ pub fn build_pack<P: AsRef<Path>>(
             attack_range,
             xp,
         });
-        let skills = skills_of(m);
-        if !skills.is_empty() {
-            monster_skills.push(PackedMonsterSkills {
-                id: m.id.clone(),
-                skills,
-            });
-        }
     }
     let mut bosses = Vec::new();
     for b in &content.bosses {
@@ -711,16 +741,14 @@ pub fn build_pack<P: AsRef<Path>>(
             scale: 1.3,
             xp,
         });
-        monster_skills.push(PackedMonsterSkills {
-            id: m.id.clone(),
-            skills: skills_of(m),
-        });
     }
     let area_content = packed_area_content(&content);
     cat_summary.catalog.set_bosses(&bosses);
     cat_summary.boss_count = bosses.len();
     cat_summary.catalog.set_area_content(&area_content);
-    cat_summary.catalog.set_monster_skills(&monster_skills);
+    cat_summary
+        .catalog
+        .set_monster_skills(&packed_skillsets(&content));
     eprintln!(
         "Pack: content from data: {} monster kinds, {} bosses, {} areas in {:.2}s",
         monsters.len(),
