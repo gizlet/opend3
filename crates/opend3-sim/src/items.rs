@@ -1961,7 +1961,9 @@ impl DropPolicy {
         let base = self.roll_rarity(rng, elite);
         if bonus.is_finite() && bonus > 0. && next_rand_f32(rng) < bonus / (100. + bonus) {
             base.max(self.roll_rarity(rng, elite))
-        } else { base }
+        } else {
+            base
+        }
     }
 
     /// Restrict slot selection to usable, unlocked templates when the catalog is available.
