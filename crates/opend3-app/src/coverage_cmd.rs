@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use opend3_formats::casc::CascArchive;
 use opend3_pack::model::coverage::{
-    act_coverage, client_record_categories, entry_categories, map_coverage, objective_categories,
+    act_coverage, add_client_records, entry_categories, map_coverage, objective_categories,
     render_map_text, render_report_json, render_text, CoverageSpec,
 };
 use opend3_pack::model::DataModel;
@@ -38,7 +38,7 @@ pub(crate) fn run_coverage(arc: &CascArchive, opts: &Opts) -> Result<(), String>
         return Err("unknown campaign act".into());
     }
     let selected = model.area_graph(&acts);
-    let mut map = map_coverage(arc, &model, &selected);
+    let mut map = map_coverage(arc, &model, &selected, opts.json && opts.verbose);
     let cap = PackOptions::for_profile(PackProfile::Rk3326).monsters_per_area;
     let mut rows = Vec::new();
     for &a in &acts {
@@ -127,12 +127,7 @@ pub(crate) fn run_coverage(arc: &CascArchive, opts: &Opts) -> Result<(), String>
         }
     }
     let eco = opend3_pack::model::items::build_economy(arc);
-    map.client.extend(client_record_categories(
-        arc,
-        &model,
-        &eco,
-        &mut map.loot_sources,
-    ));
+    add_client_records(&mut map, arc, &model, &eco);
     if opts.json {
         println!("{}", render_report_json(&rows, &map, &eco.coverage));
     } else {
@@ -164,7 +159,7 @@ pub(crate) fn run_coverage(arc: &CascArchive, opts: &Opts) -> Result<(), String>
                 );
             }
             if opts.verbose && !c.gaps.is_empty() {
-                println!("      gaps: {}", c.gaps.join(", "));
+                println!("      gaps: {}", c.examples().join(", "));
             }
         }
     }

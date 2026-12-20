@@ -11,6 +11,7 @@
 //! [`DataModel`] indexes all of it once and resolves each level area to an [`AreaPlan`].
 
 pub mod actors;
+pub mod casts;
 pub mod content;
 pub mod coverage;
 pub mod graph;

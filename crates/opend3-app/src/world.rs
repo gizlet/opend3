@@ -764,6 +764,15 @@ pub(crate) fn run_session(
         opts.drlg_seed,
     )?;
     let monster_stats = monster_table(pack);
+    let cast_inputs = pack.catalog.cast_inputs()?;
+    let mut resource_limits = [0.; 7];
+    if !cast_inputs.is_empty() {
+        for h in pack.catalog.heroes() {
+            if let Some(class) = HeroClass::from_str_loose(&h.id) {
+                resource_limits[class as usize] = h.primary_resource_max;
+            }
+        }
+    }
 
     let (
         item_templates,
@@ -787,7 +796,17 @@ pub(crate) fn run_session(
                 .into_iter()
                 .map(|p| (p.sno_id, p.display_name))
                 .collect();
-            let pools = build_hero_skill_pools(pack, &pnames);
+            let pools = build_hero_skill_pools(pack, &pnames, &cast_inputs);
+            if !cast_inputs.is_empty() {
+                let installed = pools
+                    .values()
+                    .flat_map(|(active, _)| active)
+                    .filter(|s| s.casts[0] != Default::default())
+                    .count();
+                if installed != cast_inputs.len() {
+                    return Err("CAST contains a missing or ambiguous active skill".into());
+                }
+            }
             let tpls: Vec<(u8, u8, String, i32)> = pack
                 .catalog
                 .interact_props()
@@ -1084,6 +1103,7 @@ pub(crate) fn run_session(
             .ok_or_else(|| "no walkable spawn square".to_string())?;
         let mut world = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
         world.exp_table = exp_table;
+        world.hero.set_resource_limits(resource_limits);
         let pools_vec: Vec<(HeroClass, Vec<SkillSpec>, Vec<PassiveSpec>)> = HeroClass::ALL
             .iter()
             .map(|&cls| {
@@ -1102,7 +1122,11 @@ pub(crate) fn run_session(
             .filter(|s| !s.dmg_formula.is_empty())
             .count();
         println!(
-            "PASS --test-skills-all | classes=7 active_skills={skills_tested} passives={passives_seen} rune_swaps={rune_swaps} formulas={formulas_present} max_dmg={max_dmg:.0}"
+            "PASS --test-skills-all | classes=7 active_skills={skills_tested} passives={passives_seen} rune_swaps={rune_swaps} formulas={formulas_present} max_dmg={max_dmg:.0} cast_inputs={} costs={} first_hits={} cooldowns={}",
+            cast_inputs.len(),
+            cast_inputs.values().filter(|v| v[0].cost.is_some()).count(),
+            cast_inputs.values().filter(|v| v[0].first_hit.is_some()).count(),
+            cast_inputs.values().filter(|v| v[0].cooldown.is_some()).count(),
         );
         return Ok(());
     }
@@ -1143,6 +1167,7 @@ pub(crate) fn run_session(
         let mut campaign = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
         campaign.item_templates = item_templates;
         campaign.hero.set_catalog = set_catalog.clone();
+        campaign.hero.set_resource_limits(resource_limits);
         campaign.affix_defs = affix_defs;
         campaign.gem_defs = gem_defs;
         campaign.drop_policy = drop_policy;
@@ -1556,6 +1581,7 @@ pub(crate) fn run_session(
     world.gem_recipes = gem_recipes.clone();
     world.exp_table = exp_table.clone();
     world.hero.default_weapon_app_sno = hero_weapon_sno;
+    world.hero.set_resource_limits(resource_limits);
     let desired_class = restore_hero(
         &mut world,
         opts,
@@ -5267,7 +5293,11 @@ fn build_hud(
         let sk = &world.hero.skills[i];
         let ready = world.hero.is_skill_ready(i);
         let cd = world.hero.skill_cds[i];
-        let cd_max = world.hero.skill_cd_max[i].max(sk.cooldown).max(0.28);
+        let cooldown = sk
+            .cast(world.hero.skill_runes[i])
+            .cooldown
+            .unwrap_or(sk.cooldown);
+        let cd_max = world.hero.skill_cd_max[i].max(cooldown).max(0.28);
         let rune = world.hero.skill_runes[i];
         let scol = world.hero.skill_color(i);
         let scol_u8 = [
@@ -6555,6 +6585,7 @@ pub(crate) fn hero_snapshot(world: &CombatWorld, qlog: &QuestLog, muted: bool) -
 fn build_hero_skill_pools(
     pack: &PackRuntime,
     power_names: &HashMap<i32, String>,
+    cast_inputs: &opend3_pack::model::casts::CastTable,
 ) -> HashMap<HeroClass, (Vec<SkillSpec>, Vec<PassiveSpec>)> {
     let entries = pack.catalog.skill_catalog();
     let mut out = HashMap::new();
@@ -6578,7 +6609,7 @@ fn build_hero_skill_pools(
                     ));
                 }
             } else if seen_a.insert(e.power_sno) {
-                actives.push(synthesize_skill_spec(
+                let mut skill = synthesize_skill_spec(
                     cls,
                     &starters,
                     e.power_sno,
@@ -6589,7 +6620,11 @@ fn build_hero_skill_pools(
                     e.runes.clone(),
                     e.dmg_formula.clone(),
                     e.sf_scalars,
-                ));
+                );
+                if let Some(values) = cast_inputs.get(&e.power_sno) {
+                    skill.casts = *values;
+                }
+                actives.push(skill);
             }
         }
         // Guarantee all 4 starter skills are present even if a SkillKit omits one.

@@ -23,9 +23,12 @@ output="/path/to/opend3-data"
 "$engine" inspect --data "$install"
 "$engine" coverage --data "$install" --act 2 --verbose
 "$engine" coverage --data "$install" --json
+"$engine" coverage --data "$install" --json --verbose > coverage-details.json
 ```
 
 `coverage` scans the full client inventory even when `--act` restricts the campaign graph. Decode counts measure whether the engine can read each record. Separate columns measure linked playable monsters, executable monster power components, reachable quest chains, localized conversations and emitted items. `loot_sources` reports TreasureClass entries, empty Inventory tables, level-table rows, salvage references and GameBalance tables without a typed decoder. `item_material_links` counts identified references in the two material lists. Their presence does not tell us whether the materials are received or consumed. `item_intrinsic_rows` counts complete supported attribute blocks among emitted equipment templates that declare one.
+
+`--json` includes up to 12 gap examples per category. Add `--verbose` for every gap in the selected acts, campaign graph and economy, plus a `records` array for each client counter. Each array has `total` entries ordered by numeric `sno`. An entry carries `supported` and a `reason` on failure. Match item rows by the GameBalance source `sno` and zero-based physical `slot`. Decoded rows also carry a signed `gbid`, which can repeat. Unnamed slots, partial tails, duplicate IDs, exclusions and known slots in failed tables stay in the denominator. The records contain no asset payloads or localized text.
 
 The combat subset excludes civilians, navigation and presentation actions. `combat_monsters` checks the actor's stats, appearance and idle, move, attack and death references. A stationary melee actor needs its own monster record, a stationary role and distinct idle, strike and death clips. Its attack uses the source reach and cannot chase. It stays out of random waves. `combat_powers` covers generic components, including all linked combat slots. `rk3326_selected` covers the normal pools, explicit quest kill targets and bosses. `rk3326_catalog` adds placed variants available by explicit actor ID. Their event activation may still need a script. Per-act sums can count the same actor in several acts.
 
@@ -66,6 +69,14 @@ Each quest starts from its unassigned objective sets. The compiler uses verifiab
 For both speakers, the dialogue box selects a localized subtitle for the current class and rig, class, rig or shared line, in that order. It skips a line when none applies. NPC recordings must match the conversation's speaker slot and the selected subtitle variant. The current rigs are male. The compiler still takes the first child of a random group and does not interpret arbitrary conditional scripts.
 
 Use `--story-only` with the original source, locale, act selection and output to update the story, area pools, monster roles and economy in the catalog. It cannot supply missing models, change the world graph or add voices. If the inputs are incompatible, rebuild without that flag. `--split-gzla` creates optional staging directories with `asset.json` and `CHECKSUMS` under each output's `gzla` directory. Repeat the flag when refreshing staged content. These directories are for local verification and are separate from the launcher's local data slot.
+
+### Active skill costs and cooldowns
+
+The packer reads each active `SkillKit` reference and evaluates the matching `Power` tag by its numeric ID. `CAST` stores separate values for the base ability and runes A through E. A field is emitted only when all six cases resolve. Numeric expressions can refer to numbered script formulas and rune flags. Unresolved state, unsupported math, cycles, missing references and contradictory tags leave the field absent. The previous offline settings remain available to older packs and to skills with missing inputs.
+
+`active_cast_inputs` counts distinct active power references with at least one compiled field. The overlapping `active_cost_inputs`, `active_first_hit_inputs` and `active_cooldown_inputs` counters use the same denominator. A zero cost can clear an earlier inferred charge. A zero in every cooldown variant leaves the previous action cadence intact. Channeled costs and ambiguous secondary resource pools remain outside these counts. The sections do not establish complete damage, animation, passive or rune behavior.
+
+In current packs the hero uses the primary resource maximum from the hero table. Both primary and instant casts check funds, apply flat skill discounts and percentage reductions and start their cooldown once. A primary swing remembers the skill and rune it paid for. Named first-hit gains require an actual contact, including a deferred dash impact. Instant actions retain a 0.28 s minimum interval. The skill panel reports base values for the selected rune before equipment bonuses. The packer uses the same resolved values to reject flat cost reductions that would never apply. `--test-skills-all` reports how many active skills installed each input.
 
 ## Run on a handheld
 

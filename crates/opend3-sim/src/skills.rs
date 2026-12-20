@@ -233,6 +233,7 @@ impl HeroClass {
             };
             SkillSpec {
                 power_sno: sno,
+                casts: Default::default(),
                 name,
                 short_name,
                 resource_delta: res_delta,
@@ -267,7 +268,7 @@ impl HeroClass {
                         dmg_mult: 1.05,
                         knockback: 3.0,
                     },
-                    "横扫前方扇形敌人并产生 12 怒气",
+                    "横扫前方扇形区域内的敌人",
                 ),
                 mk(
                     96296,
@@ -302,7 +303,7 @@ impl HeroClass {
                         invuln: true,
                         knockback: 5.5,
                     },
-                    "猛烈突进并撞飞沿途敌人，回复 15 怒气",
+                    "猛烈突进并撞飞沿途敌人",
                 ),
                 mk(
                     79446,
@@ -365,7 +366,7 @@ impl HeroClass {
                         pierce: false,
                         homing: false,
                     },
-                    "消耗 22 憎恨向前方齐射 5 支扇形箭矢",
+                    "向前方齐射 5 支扇形箭矢",
                 ),
                 mk(
                     111215,
@@ -601,7 +602,7 @@ impl HeroClass {
                         slow_secs: 0.0,
                         pull: false,
                     },
-                    "消耗 45 内力轰下圣光金钟，重创并震晕",
+                    "轰下圣光金钟，重创并震晕敌人",
                 ),
                 mk(
                     312736,
@@ -752,7 +753,7 @@ impl HeroClass {
                         pierce: true,
                         homing: false,
                     },
-                    "消耗 22 精华投掷穿透一切敌人的锐利骨矛",
+                    "投掷能穿透敌人的锐利骨矛",
                 ),
                 mk(
                     454090,
@@ -824,6 +825,7 @@ impl HeroClass {
             };
             SkillSpec {
                 power_sno: sno,
+                casts: Default::default(),
                 name,
                 short_name,
                 resource_delta: res_delta,
@@ -1191,9 +1193,20 @@ pub fn default_rune_names() -> [String; 5] {
     ]
 }
 
+/// Verified cast inputs for one rune. Missing fields retain the older
+/// simulation settings. An explicit zero is a valid free cast or no cooldown.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CastValues {
+    pub cost: Option<f32>,
+    pub first_hit: Option<f32>,
+    pub cooldown: Option<f32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SkillSpec {
     pub power_sno: i32,
+    /// Base skill followed by rune variants A through E.
+    pub casts: [CastValues; 6],
     pub name: String,
     pub short_name: String,
     /// Positive generates resource on cast/hit; negative consumes resource on cast.
@@ -1213,6 +1226,24 @@ pub struct SkillSpec {
     pub rune_names: [String; 5],
     pub unlock_level: u8,
     pub category: i32,
+}
+
+impl SkillSpec {
+    pub fn cast(&self, rune: u8) -> CastValues {
+        self.casts
+            .get(usize::from(rune))
+            .copied()
+            .unwrap_or(self.casts[0])
+    }
+
+    pub fn cast_delta(&self, rune: u8) -> f32 {
+        let input = self.cast(rune);
+        input
+            .cost
+            .map(|cost| -cost)
+            .or(input.first_hit)
+            .unwrap_or(self.resource_delta)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1350,7 +1381,9 @@ pub fn synthesize_skill_spec(
         display_name.to_string()
     };
     let short_name: String = name.chars().take(3).collect();
-    let low = internal_name.to_ascii_lowercase();
+    // Power names can contain a possessive apostrophe where the identifier
+    // uses plain letters. Normalize both spellings before matching a role.
+    let low = internal_name.to_ascii_lowercase().replace(['\'', '’'], "");
     let ranged_cls = matches!(
         class,
         HeroClass::DemonHunter | HeroClass::Wizard | HeroClass::WitchDoctor
@@ -1705,6 +1738,7 @@ pub fn synthesize_skill_spec(
 
     SkillSpec {
         power_sno,
+        casts: Default::default(),
         name,
         short_name,
         resource_delta: res_delta,
@@ -1777,6 +1811,27 @@ impl EliteAffix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn possessive_names_keep_the_identifier_role() {
+        let class = HeroClass::Crusader;
+        let starters = class.build_skills(&HashMap::new());
+        for name in ["Akarats", "Akarat's", "Akarat’s"] {
+            let spec = synthesize_skill_spec(
+                class,
+                &starters,
+                1,
+                30,
+                16,
+                name,
+                "",
+                Default::default(),
+                String::new(),
+                [0.; 8],
+            );
+            assert!(matches!(spec.effect, SkillEffect::Buff { .. }));
+        }
+    }
 
     #[test]
     fn all_seven_classes_have_distinct_power_snos_and_cover_primitives() {

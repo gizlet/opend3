@@ -7,8 +7,9 @@ use crate::ui::{UiPanel, UiState};
 use crate::world::{interaction_at, world_map_cursor, Interaction};
 use opend3_pack::{PackRuntime, PackedBossDef, PackedGizmo, PackedTownNpc};
 use opend3_sim::combat::{
-    AnimState, CombatInput, CombatWorld, MonsterStats, HERO_CLEAVE_RANGE, HERO_WW_RANGE,
+    AnimState, CombatInput, CombatWorld, HeroSim, MonsterStats, HERO_CLEAVE_RANGE, HERO_WW_RANGE,
 };
+use opend3_sim::skills::SkillEffect;
 use opend3_sim::story::{ObjectiveKind, QuestEvent, QuestLog, SpawnRequest, Story};
 #[cfg(test)]
 use opend3_sim::NavWorld;
@@ -139,6 +140,50 @@ fn fight_monsters(world: &mut CombatWorld, first: usize) -> Result<Vec<usize>, S
     fight_targets(world, remaining)
 }
 
+// The simulator has one active protection slot. Don't replace a live
+// shield with the next one, or spend long defensive cooldowns on a healthy
+// approach to an ordinary enemy. Only issue normal skill inputs.
+fn use_support(hero: &HeroSim, slot: usize, boss: bool) -> bool {
+    if !hero.is_skill_ready(slot) {
+        return false;
+    }
+    let skill = &hero.skills[slot];
+    let SkillEffect::Buff {
+        duration,
+        shield_frac,
+        ..
+    } = skill.effect
+    else {
+        return true;
+    };
+    if shield_frac <= 0. {
+        return true;
+    }
+    let cooldown = skill
+        .cast(hero.skill_runes[slot])
+        .cooldown
+        .unwrap_or(skill.cooldown);
+    hero.shield_hp <= 0. && (boss || hero.hp < 0.75 * hero.max_hp || cooldown <= duration)
+}
+
+// Starting and stopping a channel at the same resource threshold can
+// repeatedly cancel the primary before contact and restart the channel
+// before its first tick. Finish the swing and then hold through the drain.
+fn use_secondary(hero: &HeroSim, distance: f32) -> bool {
+    if matches!(hero.state, AnimState::Attack1 | AnimState::Attack2) && !hero.attack_hit_done {
+        return false;
+    }
+    let skill = &hero.skills[1];
+    if let SkillEffect::ChannelAoe { range, .. } = skill.effect {
+        distance <= range
+            && hero.is_skill_ready(1)
+            && (hero.state == AnimState::Whirlwind
+                || hero.fury >= skill.resource_per_sec.min(hero.max_fury))
+    } else {
+        distance <= HERO_WW_RANGE && hero.is_skill_ready(1)
+    }
+}
+
 fn fight_targets(
     world: &mut CombatWorld,
     mut remaining: BTreeSet<u32>,
@@ -179,10 +224,10 @@ fn fight_targets(
             move_y: if moving { goal[1] - hero.pos[1] } else { 0. },
             cleave_pressed: d <= HERO_CLEAVE_RANGE && tick % 4 == 0,
             cleave_held: d <= HERO_CLEAVE_RANGE,
-            whirlwind_held: d <= HERO_WW_RANGE && hero.fury >= 30.,
-            skill3_pressed: d < 20. && tick % 45 == 9,
-            skill4_pressed: d < 20. && tick % 45 == 16,
-            skill5_pressed: d < 20. && tick % 45 == 25,
+            whirlwind_held: use_secondary(hero, d),
+            skill3_pressed: d < 20. && tick % 45 == 9 && use_support(hero, 3, target.is_boss),
+            skill4_pressed: d < 20. && tick % 45 == 16 && use_support(hero, 4, target.is_boss),
+            skill5_pressed: d < 20. && tick % 45 == 25 && use_support(hero, 5, target.is_boss),
             potion_pressed: hero.hp < hero.max_hp * 0.55,
             dt: 1. / 30.,
             ..Default::default()
@@ -1239,6 +1284,48 @@ mod tests {
         world.monster_loadouts = vec![vec![], vec![]];
         world.add_encounter(&table, &[1], count);
         world
+    }
+
+    #[test]
+    fn a_channel_finishes_its_tick_without_interrupting_the_builder() {
+        let mut w = encounter(0, 1.);
+        let h = &mut w.hero;
+        h.state = AnimState::Attack1;
+        h.fury = 40.;
+        h.attack_hit_done = false;
+        assert!(!use_secondary(h, 5.));
+        h.attack_hit_done = true;
+        assert!(use_secondary(h, 5.));
+        h.fury = 10.;
+        assert!(!use_secondary(h, 5.));
+        h.state = AnimState::Whirlwind;
+        assert!(use_secondary(h, 5.));
+        assert!(!use_secondary(h, 100.));
+    }
+
+    #[test]
+    fn preserve_long_defensive_cooldowns_and_avoid_overwriting_shields() {
+        let mut w = encounter(0, 1.);
+        let h = &mut w.hero;
+        h.skills[4].effect = SkillEffect::Buff {
+            duration: 6.,
+            dmg_bonus: 0.,
+            armor_bonus: 0.,
+            speed_bonus: 0.,
+            shield_frac: 0.25,
+        };
+        h.skills[4].casts[0].cost = Some(0.);
+        h.skills[4].casts[0].cooldown = Some(30.);
+        h.hp = h.max_hp;
+        assert!(!use_support(h, 4, false));
+        assert!(use_support(h, 4, true));
+        h.hp *= 0.5;
+        assert!(use_support(h, 4, false));
+        h.shield_hp = 1.;
+        assert!(!use_support(h, 4, true));
+        h.shield_hp = 0.;
+        h.skill_cds[4] = 2.;
+        assert!(!use_support(h, 4, true));
     }
 
     #[test]
