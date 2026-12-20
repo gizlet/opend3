@@ -117,6 +117,7 @@ pub struct Economy {
     pub sets: SetCatalog,
     /// Identical cast inputs are used for modifier eligibility and gameplay.
     pub cast_inputs: super::casts::CastTable,
+    pub runes: super::runes::RuneData,
     pub discipline: Option<opend3_sim::combat::Discipline>,
     pub affixes: Vec<AffixData>,
     pub recipes: Vec<RecipeData>,
@@ -520,6 +521,8 @@ pub fn build_economy_with_recipe_rules(
     let mut discipline: Option<opend3_sim::combat::Discipline> = None;
     let mut seen_hunter = false;
     let mut active_refs = BTreeSet::new();
+    let mut runes = super::runes::RuneData::default();
+    let rune_names = super::runes::names(arc);
     let power_strings = arc
         .read_sno(crate::catalog::POWERS_STRINGLIST_SNO)
         .ok()
@@ -599,6 +602,8 @@ pub fn build_economy_with_recipe_rules(
                             // Conflicting class or category references cannot be
                             // represented by a single row keyed by Power SNO.
                             active_skills.remove(&a.power_sno);
+                            runes.elements.remove(&a.power_sno);
+                            runes.names.remove(&a.power_sno);
                             continue;
                         }
                         let Some(e) = arc
@@ -613,6 +618,7 @@ pub fn build_economy_with_recipe_rules(
                         else {
                             continue;
                         };
+                        runes.add(&power, a.power_sno, &e.name, &rune_names);
                         let name = if power.name.is_empty() {
                             &e.name
                         } else {
@@ -1189,6 +1195,7 @@ pub fn build_economy_with_recipe_rules(
     }
     let discipline = discipline.filter(|d| !d.powers.is_empty());
     let [casts, costs, gains, cooldowns] = super::casts::coverage(&active_refs, &active_skills);
+    let [elements, names] = runes.coverage(&active_refs);
     let cast_inputs = active_skills
         .iter()
         .filter(|(_, s)| s.casts[0] != Default::default())
@@ -1198,6 +1205,7 @@ pub fn build_economy_with_recipe_rules(
         items,
         sets,
         cast_inputs,
+        runes,
         discipline,
         affixes,
         recipes,
@@ -1229,6 +1237,8 @@ pub fn build_economy_with_recipe_rules(
             costs,
             gains,
             cooldowns,
+            elements,
+            names,
             excluded_sets,
             excluded_items,
             excluded_affixes,

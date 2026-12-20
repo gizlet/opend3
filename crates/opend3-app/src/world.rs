@@ -36,8 +36,7 @@ use opend3_sim::items::{DropKind, EquipSlot, Inventory, ItemRarity, ItemTemplate
 use opend3_sim::quest::{LoreEntry, QuestEvent, QuestLog};
 use opend3_sim::save::{SaveData, SAVE_FORMAT_VERSION};
 use opend3_sim::skills::{
-    rune_modifier, synthesize_skill_spec, HeroClass, PassiveSpec, SkillEffect, SkillSpec,
-    ACTIVE_SKILL_SLOTS,
+    synthesize_skill_spec, HeroClass, PassiveSpec, SkillEffect, SkillSpec, ACTIVE_SKILL_SLOTS,
 };
 use opend3_sim::story::{SpawnRequest, Story};
 use opend3_sim::{NavTile, NavWorld};
@@ -854,6 +853,7 @@ pub(crate) fn run_session(
     )?;
     let monster_stats = monster_table(pack);
     let (cast_inputs, discipline) = pack.catalog.cast_data()?;
+    let elements = pack.catalog.skill_elements()?;
     let mut resource_limits = [0.; 7];
     if !cast_inputs.is_empty() {
         for h in pack.catalog.heroes() {
@@ -885,7 +885,16 @@ pub(crate) fn run_session(
                 .into_iter()
                 .map(|p| (p.sno_id, p.display_name))
                 .collect();
-            let pools = build_hero_skill_pools(pack, &pnames, &cast_inputs);
+            let pools = build_hero_skill_pools(pack, &pnames, &cast_inputs, &elements);
+            if pools
+                .values()
+                .flat_map(|(active, _)| active)
+                .filter(|s| s.elements.is_some())
+                .count()
+                != elements.len()
+            {
+                return Err("ELMS contains a missing or ambiguous active skill".into());
+            }
             if let Some(d) = &discipline {
                 let valid = pools
                     .get(&HeroClass::DemonHunter)
@@ -1274,12 +1283,13 @@ pub(crate) fn run_session(
             .filter(|s| !s.dmg_formula.is_empty())
             .count();
         println!(
-            "PASS --test-skills-all | classes=7 active_skills={skills_tested} passives={passives_seen} rune_swaps={rune_swaps} formulas={formulas_present} max_dmg={max_dmg:.0} cast_inputs={} costs={} first_hits={} cooldowns={} secondary_skills={}",
+            "PASS --test-skills-all | classes=7 active_skills={skills_tested} passives={passives_seen} rune_swaps={rune_swaps} formulas={formulas_present} max_dmg={max_dmg:.0} cast_inputs={} costs={} first_hits={} cooldowns={} secondary_skills={} element_rows={}",
             cast_inputs.len(),
             cast_inputs.values().filter(|v| v[0].cost.is_some()).count(),
             cast_inputs.values().filter(|v| v[0].first_hit.is_some()).count(),
             cast_inputs.values().filter(|v| v[0].cooldown.is_some()).count(),
-            discipline.as_ref().map_or(0,|d|d.powers.len()),
+            discipline.as_ref().map_or(0, |d| d.powers.len()),
+            elements.len(),
         );
         return Ok(());
     }
@@ -2826,7 +2836,7 @@ pub(crate) fn run_session(
                         "无符文".to_string()
                     } else {
                         let sk = &world.hero.skills[slot];
-                        let (_, _, _, _, el) = rune_modifier(next_r, sk.color);
+                        let (_, _, _, _, el) = sk.rune_style(next_r);
                         format!("{} ({el})", sk.rune_names[(next_r - 1) as usize])
                     };
                     world.sound_events.push(SoundEvent::UiClick);
@@ -6765,6 +6775,7 @@ fn build_hero_skill_pools(
     pack: &PackRuntime,
     power_names: &HashMap<i32, String>,
     cast_inputs: &opend3_pack::model::casts::CastTable,
+    elements: &opend3_pack::model::runes::Elements,
 ) -> HashMap<HeroClass, (Vec<SkillSpec>, Vec<PassiveSpec>)> {
     let entries = pack.catalog.skill_catalog();
     let mut out = HashMap::new();
@@ -6800,6 +6811,7 @@ fn build_hero_skill_pools(
                     e.dmg_formula.clone(),
                     e.sf_scalars,
                 );
+                skill.elements = elements.get(&e.power_sno).copied();
                 if let Some(values) = cast_inputs.get(&e.power_sno) {
                     skill.casts = *values;
                 }

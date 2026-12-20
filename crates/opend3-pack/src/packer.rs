@@ -526,6 +526,7 @@ pub fn refresh_story<P: AsRef<Path>>(
     catalog.set_items(&items);
     catalog.set_equipment_sets(&economy.sets);
     catalog.set_cast_inputs(&economy.cast_inputs, economy.discipline.as_ref());
+    catalog.set_rune_data(&economy.runes);
     catalog.set_affixes(&affixes);
     catalog.set_recipes(&recipes);
     catalog.set_gems(&gems, &gem_recipes);

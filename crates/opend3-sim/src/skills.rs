@@ -234,6 +234,7 @@ impl HeroClass {
             SkillSpec {
                 power_sno: sno,
                 casts: Default::default(),
+                elements: None,
                 name,
                 short_name,
                 resource_delta: res_delta,
@@ -826,6 +827,7 @@ impl HeroClass {
             SkillSpec {
                 power_sno: sno,
                 casts: Default::default(),
+                elements: None,
                 name,
                 short_name,
                 resource_delta: res_delta,
@@ -1207,6 +1209,8 @@ pub struct SkillSpec {
     pub power_sno: i32,
     /// Base skill followed by rune variants A through E.
     pub casts: [CastValues; 6],
+    /// Physical, fire, lightning, cold, poison, arcane or holy, by variant.
+    pub elements: Option<[u8; 6]>,
     pub name: String,
     pub short_name: String,
     /// Positive generates resource on cast/hit; negative consumes resource on cast.
@@ -1229,6 +1233,45 @@ pub struct SkillSpec {
 }
 
 impl SkillSpec {
+    pub fn element(&self, rune: u8) -> Option<usize> {
+        if let Some(row) = self.elements {
+            let code = usize::from(*row.get(usize::from(rune)).unwrap_or(&row[0]));
+            return (code < 7).then_some(code);
+        }
+        // Old catalogs have only the three unambiguous global rune tints.
+        match rune {
+            1 => Some(1),
+            2 => Some(3),
+            3 => Some(2),
+            _ => None,
+        }
+    }
+
+    /// Keep offline scalar tuning separate from the source damage type.
+    pub fn rune_style(&self, rune: u8) -> ([f32; 4], f32, f32, f32, &'static str) {
+        let mut style = rune_modifier(rune, self.color);
+        if self.elements.is_some() {
+            if let Some(i) = self.element(rune) {
+                let (rgb, label) = [
+                    ([0.85, 0.82, 0.76], "物理"),
+                    ([1., 0.36, 0.12], "火焰"),
+                    ([0.62, 0.68, 1.], "闪电"),
+                    ([0.36, 0.84, 1.], "冰霜"),
+                    ([0.52, 0.96, 0.40], "毒素"),
+                    ([0.84, 0.42, 1.], "奥术"),
+                    ([1., 0.88, 0.42], "神圣"),
+                ][i];
+                if rune != 0 {
+                    for (channel, (value, color)) in style.0.iter_mut().zip(rgb).enumerate() {
+                        *value = (self.color[channel] * 0.42 + color * 0.58).clamp(0., 1.);
+                    }
+                }
+                style.4 = label;
+            }
+        }
+        style
+    }
+
     pub fn cast(&self, rune: u8) -> CastValues {
         self.casts
             .get(usize::from(rune))
@@ -1739,6 +1782,7 @@ pub fn synthesize_skill_spec(
     SkillSpec {
         power_sno,
         casts: Default::default(),
+        elements: None,
         name,
         short_name,
         resource_delta: res_delta,
