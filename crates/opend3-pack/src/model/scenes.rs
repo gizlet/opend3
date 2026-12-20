@@ -402,6 +402,7 @@ mod tests {
         let mut model = DataModel {
             acts: vec![],
             inferred_pairs: Default::default(),
+            quest_floors: Default::default(),
             worlds: HashMap::new(),
             level_areas: HashMap::new(),
             area_titles: HashMap::new(),

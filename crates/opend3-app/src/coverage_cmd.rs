@@ -51,6 +51,9 @@ pub(crate) fn run_coverage(arc: &CascArchive, opts: &Opts) -> Result<(), String>
             per_act = model.campaign_graph(arc, &[a]);
             &per_act
         };
+        if opts.json && opts.verbose {
+            row.trace_areas(arc, &model, g);
+        }
         let c = opend3_pack::model::content::build_content(arc, &model, g, cap);
         let st = opend3_pack::model::story::build_story(arc, &model, g, &c, &[a]);
         row.categories.extend(objective_categories(&st.story));

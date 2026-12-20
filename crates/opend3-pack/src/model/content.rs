@@ -423,6 +423,12 @@ pub fn build_content(
     graph: &AreaGraph,
     per_area: usize,
 ) -> WorldContent {
+    let fixed: std::collections::BTreeSet<_> = graph
+        .nodes
+        .iter()
+        .filter_map(|n| n.quest_floor.as_ref())
+        .flat_map(|f| f.enemies())
+        .collect();
     let mut actor_cache = HashMap::new();
     let mut weights: Vec<(String, BTreeMap<i32, f32>)> = Vec::new();
     let mut all_actors = std::collections::BTreeSet::new();
@@ -465,6 +471,7 @@ pub fn build_content(
         }
     }
     all_actors.extend(&named);
+    all_actors.extend(&fixed);
     // Only extend the reserve. Spawn targets have no ambient placement
     // weight and cannot stand in for a named quest actor in a boss fight.
     let fixed_groups = super::story::fixed_groups(arc, model, graph);
@@ -544,7 +551,7 @@ pub fn build_content(
     for (area_id, w) in weights {
         let mut ranked: Vec<(i32, f32)> = w
             .into_iter()
-            .filter(|(a, _)| !boss_actors.contains(a))
+            .filter(|(a, _)| !boss_actors.contains(a) && !fixed.contains(a))
             .filter(|(a, _)| {
                 infos
                     .get(a)
@@ -583,7 +590,9 @@ pub fn build_content(
     for id in &all_actors {
         if !boss_actors.contains(id)
             && !kept.contains_key(id)
-            && infos.get(id).is_some_and(|m| is_enemy(arc, m))
+            && infos
+                .get(id)
+                .is_some_and(|m| is_enemy(arc, m) || (fixed.contains(id) && combat_ready(m)))
         {
             content.conditional.insert(*id);
         }

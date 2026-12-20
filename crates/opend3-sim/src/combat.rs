@@ -973,6 +973,8 @@ pub struct MonsterSim {
     pub pos: [f32; 3],
     pub yaw: f32,
     pub home_pos: [f32; 3],
+    /// Held by the original quest instance only. Never inherited by summons.
+    site_key: Option<String>,
     pub hp: f32,
     pub max_hp: f32,
     pub radius: f32,
@@ -1261,6 +1263,14 @@ struct MonsterHit {
     is_crit: bool,
 }
 
+/// Emitted by a lethal damage event. The site key is private to the simulation.
+#[derive(Clone, Debug)]
+pub struct SiteDeath {
+    pub monster_id: u32,
+    pub kind_idx: usize,
+    pub(crate) key: String,
+}
+
 pub struct CombatWorld {
     pub nav: NavWorld,
     pub area_id: String,
@@ -1296,6 +1306,8 @@ pub struct CombatWorld {
     /// Loadouts in the same order as the pack's monster archetypes.
     pub monster_loadouts: Vec<Vec<MonsterSkill>>,
     pub defeated_kinds: Vec<usize>,
+    /// Kept separate so a site cannot pay for an ordinary kill objective.
+    pub defeated_sites: Vec<SiteDeath>,
     minion: Option<(usize, MonsterStats)>,
     /// Affixes from data (`AffixList`).
     pub affix_defs: Vec<crate::items::AffixDef>,
@@ -1385,6 +1397,7 @@ impl CombatWorld {
             drop_policy: default_drop_policy().clone(),
             monster_loadouts: Vec::new(),
             defeated_kinds: Vec::new(),
+            defeated_sites: Vec::new(),
             minion: None,
             affix_defs: Vec::new(),
             in_proc: false,
@@ -1748,7 +1761,8 @@ impl CombatWorld {
             };
         self.wave += 1;
         self.set_minion_pool(table, allowed_indices);
-        self.monsters.clear();
+        // Refreshing ambient enemies must not erase active quest instances.
+        self.monsters.retain(|m| m.site_key.is_some());
         self.target_monster_id = None;
         self.rng ^= (self.wave as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
 
@@ -1841,7 +1855,6 @@ impl CombatWorld {
                 }
             }
         }
-        let wave_scale = 1.0 + (self.wave.saturating_sub(1) as f32) * 0.22;
         for (idx, pos) in chosen.into_iter().enumerate() {
             let kind_idx = if allowed_indices.is_empty() {
                 (self.next_u32() as usize) % table.len()
@@ -1856,87 +1869,7 @@ impl CombatWorld {
             let st = table[kind_idx];
             let is_elite =
                 !st.behavior.is_fixed() && (idx == count.min(4) || (idx > 0 && idx % 9 == 0));
-            let hp_mul = wave_scale * if is_elite { 1.85 } else { 1.0 };
-            let dmg_mul = (1.0 + (self.wave.saturating_sub(1) as f32) * 0.14)
-                * if is_elite { 1.35 } else { 1.0 };
-            let xp_mul = if is_elite { 2.5 } else { 1.0 };
-            let yaw = (self.hero.pos[1] - pos[1]).atan2(self.hero.pos[0] - pos[0]);
-            let id = self.next_id;
-            self.next_id += 1;
-            let anim_offset = self.next_f32() * 1.5;
-            let mut affixes = Vec::new();
-            if is_elite {
-                let first = EliteAffix::ALL[(self.next_u32() as usize) % EliteAffix::ALL.len()];
-                affixes.push(first);
-                let second =
-                    EliteAffix::ALL[(self.next_u32() as usize + 3) % EliteAffix::ALL.len()];
-                if second != first {
-                    affixes.push(second);
-                }
-            }
-            let fast_mult = if affixes.contains(&EliteAffix::Fast) {
-                1.38
-            } else {
-                1.0
-            };
-            let skills = self
-                .monster_loadouts
-                .get(kind_idx)
-                .cloned()
-                .unwrap_or_default();
-            let skill_cds = skills.iter().map(|sk| sk.cooldown.min(3.0)).collect();
-            self.monsters.push(MonsterSim {
-                id,
-                kind_idx,
-                is_elite,
-                is_boss: false,
-                boss_id: None,
-                boss_name: None,
-                boss_phase: 1,
-                boss_scale: 1.0,
-                boss_special_cd: 0.0,
-                boss_telegraph: None,
-                pos,
-                yaw,
-                home_pos: pos,
-                hp: (st.max_hp * hp_mul).round(),
-                max_hp: (st.max_hp * hp_mul).round(),
-                radius: st.radius * if is_elite { 1.2 } else { 1.0 },
-                aggro_range: st.aggro_range,
-                attack_range: st.attack_range * if is_elite { 1.12 } else { 1.0 },
-                move_speed: st.move_speed * fast_mult,
-                damage: (st.damage * dmg_mul).round(),
-                xp: ((st.xp as f32) * wave_scale * xp_mul).round() as u32,
-                state: AnimState::Idle,
-                state_time: anim_offset,
-                attack_cd: 0.2 + anim_offset * 0.3,
-                attack_hit_done: false,
-                hit_flash: 0.0,
-                death_timer: 0.0,
-                anim_offset,
-                affixes,
-                affix_cd: 1.8 + anim_offset,
-                shield_timer: 0.0,
-                stun_timer: 0.0,
-                freeze_timer: 0.0,
-                slow_timer: 0.0,
-                slow_frac: 0.0,
-                fear_timer: 0.0,
-                blind_timer: 0.0,
-                chill_timer: 0.0,
-                immobilize_timer: 0.0,
-                behavior: st.behavior,
-                monster_type: st.monster_type,
-                is_skeleton: st.is_skeleton,
-                behavior_cd: 1.4 + anim_offset,
-                charge_timer: 0.0,
-                charge_dir: [1.0, 0.0],
-                goblin_escape_timer: 18.0,
-                goblin_coin_timer: 0.9,
-                goblin_alerted: false,
-                skills,
-                skill_cds,
-            });
+            self.spawn_monster(st, kind_idx, pos, self.wave, is_elite, None);
         }
         if !self.monsters.is_empty() {
             self.rings.push(FxRing {
@@ -1948,6 +1881,152 @@ impl CombatWorld {
                 max_age: 0.5,
             });
         }
+    }
+
+    /// Validate the entire group before placing any member. These actors
+    /// keep their own loadouts and AI but do not roll ambient elite affixes.
+    pub fn add_quest_sites(
+        &mut self,
+        table: &[MonsterStats],
+        sites: &[crate::story::KillSite],
+        mut lookup: impl FnMut(&str) -> Option<usize>,
+    ) -> Result<(), String> {
+        if sites.is_empty() {
+            return Ok(());
+        }
+        let component = self.nav.component(self.hero.pos)?;
+        let mut kinds = Vec::with_capacity(sites.len());
+        let mut seen = std::collections::HashSet::new();
+        for site in sites {
+            let [x, y, z] = site.pos;
+            let kind = lookup(site.actor())
+                .filter(|&i| i < table.len())
+                .ok_or_else(|| format!("missing quest actor {}", site.actor()))?;
+            if site.area != self.area_id
+                || !component.contains(site.pos)
+                || !self
+                    .nav
+                    .height_at(x, y)
+                    .is_some_and(|h| (h - z).abs() <= 0.001)
+                || !seen.insert(&site.key)
+                || self
+                    .monsters
+                    .iter()
+                    .any(|m| m.site_key.as_ref() == Some(&site.key))
+            {
+                return Err(format!(
+                    "invalid or occupied quest site {} at {:?} in {}",
+                    site.actor(),
+                    site.pos,
+                    self.area_id
+                ));
+            }
+            kinds.push(kind);
+        }
+        for (site, kind) in sites.iter().zip(kinds) {
+            self.spawn_monster(
+                table[kind],
+                kind,
+                site.pos,
+                self.wave.saturating_add(1),
+                false,
+                Some(site.key.clone()),
+            );
+        }
+        Ok(())
+    }
+
+    fn spawn_monster(
+        &mut self,
+        st: MonsterStats,
+        kind_idx: usize,
+        pos: [f32; 3],
+        wave: u32,
+        is_elite: bool,
+        site_key: Option<String>,
+    ) {
+        let wave_scale = 1.0 + (wave.saturating_sub(1) as f32) * 0.22;
+        let hp_mul = wave_scale * if is_elite { 1.85 } else { 1.0 };
+        let dmg_mul =
+            (1.0 + (wave.saturating_sub(1) as f32) * 0.14) * if is_elite { 1.35 } else { 1.0 };
+        let xp_mul = if is_elite { 2.5 } else { 1.0 };
+        let yaw = (self.hero.pos[1] - pos[1]).atan2(self.hero.pos[0] - pos[0]);
+        let id = self.next_id;
+        self.next_id += 1;
+        let anim_offset = self.next_f32() * 1.5;
+        let mut affixes = Vec::new();
+        if is_elite {
+            let first = EliteAffix::ALL[(self.next_u32() as usize) % EliteAffix::ALL.len()];
+            affixes.push(first);
+            let second = EliteAffix::ALL[(self.next_u32() as usize + 3) % EliteAffix::ALL.len()];
+            if second != first {
+                affixes.push(second);
+            }
+        }
+        let fast_mult = if affixes.contains(&EliteAffix::Fast) {
+            1.38
+        } else {
+            1.0
+        };
+        let skills = self
+            .monster_loadouts
+            .get(kind_idx)
+            .cloned()
+            .unwrap_or_default();
+        let skill_cds = skills.iter().map(|sk| sk.cooldown.min(3.0)).collect();
+        self.monsters.push(MonsterSim {
+            id,
+            kind_idx,
+            is_elite,
+            is_boss: false,
+            boss_id: None,
+            boss_name: None,
+            boss_phase: 1,
+            boss_scale: 1.0,
+            boss_special_cd: 0.0,
+            boss_telegraph: None,
+            pos,
+            yaw,
+            home_pos: pos,
+            site_key,
+            hp: (st.max_hp * hp_mul).round(),
+            max_hp: (st.max_hp * hp_mul).round(),
+            radius: st.radius * if is_elite { 1.2 } else { 1.0 },
+            aggro_range: st.aggro_range,
+            attack_range: st.attack_range * if is_elite { 1.12 } else { 1.0 },
+            move_speed: st.move_speed * fast_mult,
+            damage: (st.damage * dmg_mul).round(),
+            xp: ((st.xp as f32) * wave_scale * xp_mul).round() as u32,
+            state: AnimState::Idle,
+            state_time: anim_offset,
+            attack_cd: 0.2 + anim_offset * 0.3,
+            attack_hit_done: false,
+            hit_flash: 0.0,
+            death_timer: 0.0,
+            anim_offset,
+            affixes,
+            affix_cd: 1.8 + anim_offset,
+            shield_timer: 0.0,
+            stun_timer: 0.0,
+            freeze_timer: 0.0,
+            slow_timer: 0.0,
+            slow_frac: 0.0,
+            fear_timer: 0.0,
+            blind_timer: 0.0,
+            chill_timer: 0.0,
+            immobilize_timer: 0.0,
+            behavior: st.behavior,
+            monster_type: st.monster_type,
+            is_skeleton: st.is_skeleton,
+            behavior_cd: 1.4 + anim_offset,
+            charge_timer: 0.0,
+            charge_dir: [1.0, 0.0],
+            goblin_escape_timer: 18.0,
+            goblin_coin_timer: 0.9,
+            goblin_alerted: false,
+            skills,
+            skill_cds,
+        });
     }
 
     pub fn set_minion_pool(&mut self, table: &[MonsterStats], allowed: &[usize]) {
@@ -2036,6 +2115,7 @@ impl CombatWorld {
             pos,
             yaw,
             home_pos: pos,
+            site_key: None,
             hp: max_hp,
             max_hp,
             radius,
@@ -2146,6 +2226,7 @@ impl CombatWorld {
             pos,
             yaw,
             home_pos: pos,
+            site_key: None,
             hp: max_hp,
             max_hp,
             radius: 2.1,
@@ -4062,14 +4143,25 @@ impl CombatWorld {
             self.hitstop_timer = self.hitstop_timer.max(0.036);
             self.trigger_shake(1.15, 0.16);
         }
-        if killed && self.monsters[idx].behavior == MonsterBehavior::Destructible {
-            // A quest can listen for this actor ID. Destruction does not roll
-            // monster loot, grant combat XP, or increase the hero's streak.
-            self.recent_kills += 1;
-            self.defeated_kinds.push(self.monsters[idx].kind_idx);
-            return;
-        }
         if killed {
+            let m = &self.monsters[idx];
+            let prop = m.behavior == MonsterBehavior::Destructible;
+            if let Some(key) = &m.site_key {
+                self.defeated_sites.push(SiteDeath {
+                    monster_id: m.id,
+                    kind_idx: m.kind_idx,
+                    key: key.clone(),
+                });
+            } else {
+                self.recent_kills += 1;
+                if prop || (!is_boss && !self.monster_loadouts.is_empty()) {
+                    self.defeated_kinds.push(m.kind_idx);
+                }
+            }
+            // Destruction never grants monster loot, combat XP or a streak.
+            if prop {
+                return;
+            }
             self.hitstop_timer = self.hitstop_timer.max(if is_boss { 0.09 } else { 0.026 });
             self.trigger_shake(
                 if is_boss { 3.2 } else { 0.85 },
@@ -4089,10 +4181,6 @@ impl CombatWorld {
             };
             self.spawn_decal(mpos, if is_boss { 7.5 } else { 3.2 }, decal_col, 14.0);
             self.hero.kills += 1;
-            self.recent_kills += 1;
-            if !is_boss && !self.monster_loadouts.is_empty() {
-                self.defeated_kinds.push(self.monsters[idx].kind_idx);
-            }
             self.kill_streak = self.kill_streak.saturating_add(1);
             self.streak_timer = 4.6;
             if self.kill_streak >= 3 {
@@ -4968,6 +5056,7 @@ impl CombatWorld {
             for m in &mut self.monsters {
                 if !m.is_boss
                     && !m.behavior.is_fixed()
+                    && m.site_key.is_none()
                     && m.state == AnimState::Death
                     && m.death_timer > 0.5
                     && dist2_xy([m.pos[0], m.pos[1]], [origin[0], origin[1]]) <= 30.0 * 30.0
@@ -5024,6 +5113,7 @@ impl CombatWorld {
                     pos: sp,
                     yaw: (k as f32) * std::f32::consts::PI,
                     home_pos: sp,
+                    site_key: None,
                     hp: stats.max_hp,
                     max_hp: stats.max_hp,
                     radius: stats.radius,
@@ -5884,6 +5974,7 @@ impl CombatWorld {
                 pos: [px, py, pz],
                 yaw: ang + std::f32::consts::PI,
                 home_pos: [px, py, pz],
+                site_key: None,
                 hp: base_st.max_hp,
                 max_hp: base_st.max_hp,
                 radius: 2.0,

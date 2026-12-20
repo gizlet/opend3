@@ -38,7 +38,7 @@ use opend3_sim::save::{SaveData, SAVE_FORMAT_VERSION};
 use opend3_sim::skills::{
     synthesize_skill_spec, HeroClass, PassiveSpec, SkillEffect, SkillSpec, ACTIVE_SKILL_SLOTS,
 };
-use opend3_sim::story::{SpawnRequest, Story};
+use opend3_sim::story::{KillSite, SpawnRequest, Story};
 use opend3_sim::{NavTile, NavWorld};
 
 use crate::audio::{verify_audio_pack, GameAudio};
@@ -613,7 +613,11 @@ fn load_area_from_meta(
         for (ni, npc) in npcs.iter().enumerate() {
             if npc.area_id == world.area_id && npc.app_sno > 0 && !npc.placed_at_runtime() {
                 meta.props.push(PropInstance {
-                    step_speaker: (npc.role == npc_role::STEP_SPEAKER).then_some(ni),
+                    step_speaker: matches!(
+                        npc.role,
+                        npc_role::STEP_SPEAKER | npc_role::STEP_OBSERVER
+                    )
+                    .then_some(ni),
                     app_sno: npc.app_sno,
                     model: from_quat_pos_scale(rotation_z(npc.yaw), npc.pos, 1.0),
                     pos: npc.pos,
@@ -1170,6 +1174,29 @@ pub(crate) fn run_session(
             return Err("pack has 0 world graph nodes".into());
         }
         let mut total_portals = 0usize;
+        // A generated neighbor may have more than two links. Verify that
+        // a fixed encounter floor can actually be entered and left from both
+        // sides with the client movement and portal selection logic.
+        let mut stairs = HashSet::new();
+        for area in story
+            .quests
+            .iter()
+            .flat_map(|q| &q.steps)
+            .flat_map(|s| &s.sets)
+            .flat_map(|s| &s.objectives)
+            .filter(|o| !o.sites.is_empty())
+            .map(|o| &o.area)
+        {
+            let floor = nodes
+                .iter()
+                .find(|n| n.id == *area)
+                .ok_or("missing fixed encounter floor")?;
+            for link in &floor.links {
+                stairs.insert((area.clone(), link.clone()));
+                stairs.insert((link.clone(), area.clone()));
+            }
+        }
+        let mut walked_stairs = 0;
         let mut total_actors = 0usize;
         let mut available_zones = 0usize;
         let mut active_zones = 0usize;
@@ -1234,6 +1261,22 @@ pub(crate) fn run_session(
                 if directory.node(&portal.to_area).is_none() {
                     return Err(format!("{} points to missing {}", n.id, portal.to_area));
                 }
+                if stairs.remove(&(n.id.clone(), portal.to_area.clone())) {
+                    let mut walker = CombatWorld::new(meta.nav.clone(), n.id.clone(), sp, None);
+                    let reaches = |w: &CombatWorld| {
+                        find_nearby_portal(&meta.portals, w.hero.pos, 17.5)
+                            .is_some_and(|p| p.to_area == portal.to_area)
+                    };
+                    let ticks = crate::story_test::walk_to(&mut walker, portal.pos, reaches)?;
+                    if !reaches(&walker) {
+                        return Err(format!("missed stairs from {} to {}", n.id, portal.to_area));
+                    }
+                    println!(
+                        "  encounter stairs {} -> {} walk_ticks={ticks}",
+                        n.id, portal.to_area
+                    );
+                    walked_stairs += 1;
+                }
             }
             total_portals += meta.portals.len();
             directory.set_seed(&n.id, opts.drlg_seed);
@@ -1280,11 +1323,14 @@ pub(crate) fn run_session(
                 spawns += world.monsters.len();
             }
         }
+        if !stairs.is_empty() {
+            return Err(format!("missing encounter stairs: {stairs:?}"));
+        }
         if scenes != scene_targets.len() {
             return Err("missing area for quest scene".into());
         }
         println!(
-            "PASS --test-world-graph | walked={} portals={total_portals} actors={total_actors} triggers={active_zones}/{available_zones} ambient_waves={waves} borrowed={borrowed} spawned={spawns} kinds={} quest_scenes={scenes}",
+            "PASS --test-world-graph | walked={} portals={total_portals} actors={total_actors} triggers={active_zones}/{available_zones} ambient_waves={waves} borrowed={borrowed} spawned={spawns} kinds={} quest_scenes={scenes} encounter_stairs={walked_stairs}",
             nodes.len(), kinds.len()
         );
         return Ok(());
@@ -3166,7 +3212,7 @@ pub(crate) fn run_session(
                                     let _ = write_hero_save(sp, &world, &qlog, audio.is_muted());
                                 }
                                 announce_area(&mut world, &area_gpu.area_title);
-                                if let Some(ev) = qlog.on_enter_area(&world.area_id) {
+                                if let Some(ev) = qlog.on_world_rebuilt(&world.area_id) {
                                     if handle_quest_event(&mut world, ev) {
                                         if let Some(ref sp) = save_path {
                                             let _ = write_hero_save(
@@ -3293,16 +3339,19 @@ pub(crate) fn run_session(
 
         let rk = std::mem::take(&mut world.recent_kills);
         let here = world.area_id.clone();
-        let ev = qlog.on_defeats(
-            &here,
-            rk,
-            world.boss_defeated_ids.iter().map(String::as_str).chain(
-                world
-                    .defeated_kinds
-                    .iter()
-                    .filter_map(|&idx| archetypes.get(idx).map(|m| m.id.as_str())),
-            ),
-        );
+        let site_hit = !world.defeated_sites.is_empty();
+        let ev = report_site_deaths(&mut world, &mut qlog, &archetypes).or_else(|| {
+            qlog.on_defeats(
+                &here,
+                rk,
+                world.boss_defeated_ids.iter().map(String::as_str).chain(
+                    world
+                        .defeated_kinds
+                        .iter()
+                        .filter_map(|&idx| archetypes.get(idx).map(|m| m.id.as_str())),
+                ),
+            )
+        });
         world.boss_defeated_ids.clear();
         world.defeated_kinds.clear();
         let ev = ev.or_else(|| {
@@ -3315,7 +3364,7 @@ pub(crate) fn run_session(
         // An event can change the step. A second event from that same combat
         // tick must not also complete the next objective.
         let ev = ev.or_else(|| {
-            if rk != 0 || ui.is_open() {
+            if rk != 0 || site_hit || ui.is_open() {
                 return None;
             }
             if !world.hero.is_alive() {
@@ -3352,8 +3401,10 @@ pub(crate) fn run_session(
             }
         }
         if let WorldSource::Pack(pack) = &source {
+            let mut sites = Vec::new();
             for req in qlog.take_spawns(&here) {
                 match req {
+                    SpawnRequest::Site(site) => sites.push(site),
                     SpawnRequest::Actor(id) => {
                         if let Some(b) = all_bosses.iter().find(|b| b.id == id) {
                             boss_def = Some(b.clone());
@@ -3410,6 +3461,25 @@ pub(crate) fn run_session(
                         world.add_encounter(&monster_stats, &pool, n as usize);
                     }
                 }
+            }
+            if !sites.is_empty() {
+                let first = world.monsters.len();
+                spawn_quest_sites(&mut world, &monster_stats, &archetypes, &sites)?;
+                let kinds: Vec<_> = world.monsters[first..].iter().map(|m| m.kind_idx).collect();
+                let subset = filter_archetypes(&archetypes, &kinds);
+                ensure_combat_skins_loaded(
+                    pack,
+                    &source,
+                    &mut renderer,
+                    &mut gpu,
+                    &subset,
+                    None,
+                    false,
+                    &mut skin_templates,
+                    &mut clips,
+                    &mut weapon_apps,
+                    view_max_tex,
+                );
             }
         }
         if let Some(phase) = world.pending_boss_phase_event.take() {
@@ -5962,7 +6032,12 @@ pub(crate) enum Interaction<'a> {
 
 /// The same target must win in the client and the headless input driver.
 pub(crate) fn npc_visible(npc: &PackedTownNpc, log: &QuestLog) -> bool {
-    npc.role != npc_role::STEP_SPEAKER || log.talk_conversation(&npc.id).is_some()
+    match npc.role {
+        npc_role::STEP_SPEAKER => log.talk_conversation(&npc.id).is_some(),
+        npc_role::STEP_OBSERVER => npc_role::observer_step(&npc.id)
+            .is_some_and(|(_, quest, step)| log.observing_step(quest, step, &npc.area_id)),
+        _ => true,
+    }
 }
 
 /// Give active objectives priority, then use actual distance, not catalog order.
@@ -5979,6 +6054,7 @@ pub(crate) fn interaction_at<'a>(
         .filter(|n| {
             n.area_id == area
                 && dist(n.pos) < 18. * 18.
+                && n.role != npc_role::STEP_OBSERVER
                 && log.npc_marker(&n.id).is_some()
                 && npc_visible(n, log)
         })
@@ -6001,7 +6077,9 @@ fn find_nearby_npc<'a>(
     let mut best = None;
     let mut best_d2 = max_dist * max_dist;
     for n in npcs {
-        if n.area_id != area_id || n.role == npc_role::STEP_SPEAKER {
+        if n.area_id != area_id
+            || matches!(n.role, npc_role::STEP_SPEAKER | npc_role::STEP_OBSERVER)
+        {
             continue;
         }
         let d2 = (n.pos[0] - pos[0]).powi(2) + (n.pos[1] - pos[1]).powi(2);
@@ -6963,6 +7041,34 @@ fn apply_hero_skill_pools(
     if let Some((a, p)) = pools.get(&hero.class) {
         hero.set_skill_pools(a.clone(), p.clone());
     }
+}
+
+/// Resolve against the packed roster once per placement. Never substitute an
+/// ambient actor or pick one arbitrarily when IDs collide.
+pub(crate) fn spawn_quest_sites(
+    world: &mut CombatWorld,
+    stats: &[MonsterStats],
+    actors: &[PackedMonsterArchetype],
+    sites: &[KillSite],
+) -> Result<(), String> {
+    world.add_quest_sites(stats, sites, |id| {
+        let mut found = actors.iter().enumerate().filter(|(_, a)| a.id == id);
+        let (index, _) = found.next()?;
+        found.next().is_none().then_some(index)
+    })
+}
+
+/// Consume the entire tick, even when a death advances the step. Never
+/// replay leftover events against the next set of objectives.
+pub(crate) fn report_site_deaths(
+    world: &mut CombatWorld,
+    log: &mut QuestLog,
+    actors: &[PackedMonsterArchetype],
+) -> Option<QuestEvent> {
+    world.defeated_sites.drain(..).find_map(|death| {
+        let actor = actors.get(death.kind_idx)?;
+        log.on_site_defeat(&world.area_id, &actor.id, &death)
+    })
 }
 
 fn filter_archetypes(

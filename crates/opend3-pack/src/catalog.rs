@@ -104,6 +104,19 @@ pub mod npc_role {
     pub const MYSTIC: u8 = 5;
     /// A placed speaker only available during the matching talk objective.
     pub const STEP_SPEAKER: u8 = 6;
+    /// Non-interactive observer scoped to a single fight. The instance id
+    /// includes the quest and step, so the same actor can appear elsewhere.
+    pub const STEP_OBSERVER: u8 = 7;
+
+    pub fn observer_id(actor: &str, quest: i32, step: i32) -> String {
+        format!("{actor}#{quest}.{step}")
+    }
+    pub fn observer_step(id: &str) -> Option<(&str, i32, i32)> {
+        let (actor, scope) = id.rsplit_once('#')?;
+        let (quest, step) = scope.split_once('.')?;
+        let (q, s) = (quest.parse().ok()?, step.parse().ok()?);
+        (!actor.is_empty() && q > 0 && s >= 0).then_some((actor, q, s))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3214,14 +3227,22 @@ pub fn story_actors_to_packed(
         let Some(pos) = place(&a.area_id, a.pos, k) else {
             continue;
         };
+        let actor_key = if a.role == npc_role::STEP_OBSERVER {
+            let Some((key, _, _)) = npc_role::observer_step(&a.id) else {
+                continue;
+            };
+            key
+        } else {
+            &a.id
+        };
         npcs.push(PackedTownNpc {
             id: a.id.clone(),
             area_id: a.area_id.clone(),
             name: names
-                .get(&a.id)
+                .get(actor_key)
                 .filter(|s| !s.trim().is_empty())
                 .cloned()
-                .unwrap_or_else(|| a.id.clone()),
+                .unwrap_or_else(|| actor_key.to_owned()),
             title: String::new(),
             role: if a.role == 0 {
                 npc_role::QUEST_GIVER

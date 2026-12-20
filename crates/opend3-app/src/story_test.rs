@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ui::{UiPanel, UiState};
 use crate::world::{interaction_at, world_map_cursor, Interaction};
-use opend3_pack::{PackRuntime, PackedBossDef, PackedGizmo, PackedTownNpc};
+use opend3_pack::{PackRuntime, PackedBossDef, PackedGizmo, PackedMonsterArchetype, PackedTownNpc};
 use opend3_sim::combat::{
     AnimState, CombatInput, CombatWorld, HeroSim, MonsterStats, HERO_CLEAVE_RANGE, HERO_WW_RANGE,
 };
 use opend3_sim::skills::SkillEffect;
-use opend3_sim::story::{ObjectiveKind, QuestEvent, QuestLog, SpawnRequest, Story};
+use opend3_sim::story::{KillSite, ObjectiveKind, QuestEvent, QuestLog, SpawnRequest, Story};
 #[cfg(test)]
 use opend3_sim::NavWorld;
 
@@ -81,7 +81,7 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 /// No jumps or position edits. Each segment goes through the same movement and
 /// collision logic as gameplay. A blocked segment is a failure, not a teleport.
-fn walk_to(
+pub(crate) fn walk_to(
     world: &mut CombatWorld,
     dest: [f32; 3],
     stop: impl Fn(&CombatWorld) -> bool,
@@ -258,6 +258,12 @@ fn fight_targets(
                 if !world.boss_defeated_ids.contains(id) {
                     return Err(format!("missing boss death for {id}"));
                 }
+            } else if world
+                .defeated_sites
+                .iter()
+                .any(|d| d.monster_id == m.id && d.kind_idx == m.kind_idx)
+            {
+                deaths.push(m.kind_idx);
             } else {
                 let i = world
                     .defeated_kinds
@@ -372,6 +378,82 @@ fn approach_target(world: &mut CombatWorld, dest: [f32; 3]) -> Result<(usize, us
         }
     }
     Err("interaction route still blocked after clearing enemies".into())
+}
+
+/// A radius alone can put a target on the far side of a wall. Follow the
+/// navigation route until the nearest opponent has a clear melee approach.
+fn in_reach(world: &CombatWorld) -> bool {
+    let from = world.hero.pos;
+    let Some(i) = world.nearest_alive_monster(from, HERO_CLEAVE_RANGE) else {
+        return false;
+    };
+    let to = world.monsters[i].pos;
+    let steps = (distance(from, to) / (opend3_formats::NAV_CELL_SIZE * 0.5)).ceil() as usize;
+    (1..steps).all(|j| {
+        let t = j as f32 / steps as f32;
+        world.nav.is_walkable(
+            from[0] + (to[0] - from[0]) * t,
+            from[1] + (to[1] - from[1]) * t,
+        )
+    })
+}
+
+/// Spawn all sites together, then walk and fight using normal controls. A
+/// single swing can defeat several targets, including different archetypes.
+fn fight_sites(
+    world: &mut CombatWorld,
+    log: &mut QuestLog,
+    stats: &[MonsterStats],
+    actors: &[PackedMonsterArchetype],
+    sites: &[KillSite],
+) -> Result<(Option<QuestEvent>, usize), String> {
+    if sites.is_empty() || !world.defeated_sites.is_empty() {
+        return Err("missing quest sites or unconsumed site deaths".into());
+    }
+    let first = world.monsters.len();
+    crate::world::spawn_quest_sites(world, stats, actors, sites)?;
+    let expected: BTreeSet<_> = world.monsters[first..]
+        .iter()
+        .map(|m| (m.id, m.kind_idx))
+        .collect();
+    let mut ticks = 0;
+    for _ in 0..sites.len() + 32 {
+        if world.defeated_sites.len() >= sites.len() {
+            break;
+        }
+        let i = world
+            .nearest_alive_monster(world.hero.pos, f32::MAX)
+            .ok_or("missing live site actor")?;
+        let dest = world.monsters[i].pos;
+        ticks += walk_to(world, dest, |w| {
+            in_reach(w) || w.defeated_sites.len() >= sites.len()
+        })?;
+        if !world.hero.is_alive() {
+            return Err("hero died approaching quest sites".into());
+        }
+        if !in_reach(world) {
+            continue;
+        }
+        let i = world
+            .nearest_alive_monster(world.hero.pos, HERO_CLEAVE_RANGE)
+            .ok_or("site actor out of reach")?;
+        let id = world.monsters[i].id;
+        fight_targets(world, BTreeSet::from([id]))?;
+    }
+    let deaths: BTreeSet<_> = world
+        .defeated_sites
+        .iter()
+        .map(|d| (d.monster_id, d.kind_idx))
+        .collect();
+    if deaths != expected || world.defeated_sites.len() != sites.len() {
+        return Err(format!(
+            "expected {} site deaths, confirmed {}",
+            sites.len(),
+            deaths.len()
+        ));
+    }
+    let event = crate::world::report_site_deaths(world, log, actors);
+    Ok((event, ticks))
 }
 
 /// Equip only actual, level-eligible upgrades from loot or quest rewards.
@@ -660,6 +742,7 @@ impl Driver<'_> {
                 (vec![idx], 1)
             }
             SpawnRequest::Wave(n) => (pool, *n as usize),
+            SpawnRequest::Site(_) => return Err("site actors require a group".into()),
         };
         // Bound the allocation in add_encounter even for a malformed wave count.
         let cells: usize = world.nav.tiles.iter().map(|t| t.squares.len()).sum();
@@ -687,6 +770,7 @@ impl Driver<'_> {
             deaths.len()
         );
         match request {
+            SpawnRequest::Site(_) => unreachable!(),
             SpawnRequest::Actor(id) => {
                 let actor = deaths
                     .first()
@@ -978,7 +1062,46 @@ impl Driver<'_> {
             },
             ObjectiveKind::KillActor | ObjectiveKind::KillCount => {
                 self.spawns.extend(qlog.take_spawns(&area));
+                if !o.sites.is_empty() {
+                    let sites: Vec<_> = self
+                        .spawns
+                        .extract_if(.., |req| matches!(req, SpawnRequest::Site(_)))
+                        .map(|req| match req {
+                            SpawnRequest::Site(site) => site,
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    let result =
+                        equip_upgrades(&mut self.world, &mut self.ui).and_then(|changed| {
+                            *self.t.actions.entry("equipped").or_default() += changed;
+                            fight_sites(
+                                &mut self.world,
+                                qlog,
+                                &self.monster_stats,
+                                self.pack.world.monsters(),
+                                &sites,
+                            )
+                        });
+                    return match result {
+                        Ok((event, ticks)) => {
+                            *self.t.actions.entry("site_walk_ticks").or_default() += ticks;
+                            *self.t.actions.entry("walk_ticks").or_default() += ticks;
+                            *self.t.actions.entry("site_kills").or_default() += sites.len();
+                            *self.t.actions.entry("kill_actor").or_default() += sites.len();
+                            println!(
+                                "  combat sites @ {area} deaths={} walk_ticks={ticks}",
+                                sites.len()
+                            );
+                            event
+                        }
+                        Err(e) => {
+                            self.t.problems.push(format!("quest sites in {area}: {e}"));
+                            None
+                        }
+                    };
+                }
                 let i = self.spawns.iter().position(|req| match req {
+                    SpawnRequest::Site(_) => false,
                     SpawnRequest::Actor(id) => o.kind == ObjectiveKind::KillActor && id == target,
                     SpawnRequest::Wave(n) => {
                         o.kind == ObjectiveKind::KillCount
@@ -1285,6 +1408,7 @@ mod tests {
                     needed: 1,
                     optional: false,
                     scene: None,
+                    sites: Vec::new(),
                     approximation: String::new(),
                     conversation,
                     text: String::new(),
@@ -1306,7 +1430,18 @@ mod tests {
             }],
             ..Story::default()
         });
+        let observer = PackedTownNpc {
+            id: opend3_pack::npc_role::observer_id("bystander", 1, 2),
+            role: opend3_pack::npc_role::STEP_OBSERVER,
+            ..person.clone()
+        };
         let check = |log: &QuestLog, shown| {
+            assert_eq!(crate::world::npc_visible(&observer, log), shown);
+            assert!(!log.observing_step(2, 2, "town"));
+            assert!(
+                interaction_at(std::slice::from_ref(&observer), &[], "town", [0.; 3], log)
+                    .is_none()
+            );
             assert_eq!(crate::world::npc_visible(&person, log), shown);
             let near =
                 |x| interaction_at(std::slice::from_ref(&person), &[], "town", [x, 0., 0.], log);
@@ -1438,6 +1573,187 @@ mod tests {
         world
     }
 
+    fn site_encounter() -> (
+        CombatWorld,
+        QuestLog,
+        Vec<MonsterStats>,
+        Vec<PackedMonsterArchetype>,
+        Vec<KillSite>,
+    ) {
+        use opend3_sim::story::{Objective, ObjectiveSet, Quest, Step};
+        let mut world = encounter(0, 1.);
+        world.hero.pos = [11.25, 11.25, 0.];
+        // A wall runs almost to the far edge. The nearest origin is within
+        // attack range in XY but must be approached through the distant gap.
+        for row in 0..40 {
+            world.nav.tiles[0].squares[row * 48 + 6] = NavGridSquare::default();
+        }
+        let objective = |id, actor: &str, sites: Vec<[f32; 3]>| Objective {
+            id,
+            kind: ObjectiveKind::KillActor,
+            area: "test".into(),
+            target: actor.into(),
+            needed: sites.len() as u32,
+            sites,
+            scene: None,
+            approximation: String::new(),
+            optional: false,
+            conversation: -1,
+            text: String::new(),
+        };
+        let objectives = vec![
+            objective(
+                11,
+                "guard",
+                (0..7)
+                    .map(|i| [21.25, 11.25 + 10. * i as f32, 0.])
+                    .collect(),
+            ),
+            objective(12, "archer", vec![[91.25, 11.25, 0.]]),
+        ];
+        let mut log = QuestLog::new(Story {
+            quests: vec![Quest {
+                sno: 77,
+                id: "sites".into(),
+                act: 1,
+                title: String::new(),
+                description: String::new(),
+                first_step: 3,
+                steps: vec![Step {
+                    id: 3,
+                    title: String::new(),
+                    area: "test".into(),
+                    sets: vec![ObjectiveSet {
+                        next_step: -1,
+                        objectives,
+                    }],
+                }],
+            }],
+            ..Story::default()
+        });
+        log.on_enter_area("test");
+        let sites = log
+            .take_spawns("test")
+            .into_iter()
+            .map(|req| match req {
+                SpawnRequest::Site(site) => site,
+                _ => panic!(),
+            })
+            .collect();
+        let stats = vec![
+            MonsterStats {
+                max_hp: 1.,
+                radius: 1.,
+                ..Default::default()
+            };
+            2
+        ];
+        let actors = ["guard", "archer"]
+            .map(|id| PackedMonsterArchetype {
+                id: id.into(),
+                name: id.into(),
+                app_sno: 1,
+                weapon_app_sno: -1,
+                anims: [-1; 8],
+                max_hp: 1.,
+                damage: 0.,
+                move_speed: 0.,
+                radius: 1.,
+                aggro_range: 0.,
+                attack_range: 0.,
+                xp: 0,
+            })
+            .to_vec();
+        (world, log, stats, actors, sites)
+    }
+
+    #[test]
+    fn quest_sites_follow_a_real_detour_and_confirm_all_eight_instances() {
+        let (mut world, mut log, stats, actors, sites) = site_encounter();
+        let (event, ticks) = fight_sites(&mut world, &mut log, &stats, &actors, &sites).unwrap();
+        assert!(matches!(event, Some(QuestEvent::QuestCompleted { .. })));
+        assert!(
+            ticks > 120,
+            "expected a substantial detour, walked {ticks} ticks"
+        );
+        assert!(world.hero.pos[0] > 15.);
+        assert_eq!(world.hero.kills, 8);
+        assert!(world.defeated_sites.is_empty());
+        assert!(log.take_spawns("test").is_empty());
+    }
+
+    #[test]
+    fn site_spawns_are_atomic_and_ignore_an_identical_ambient_actor() {
+        use crate::world::{report_site_deaths, spawn_quest_sites};
+        let (mut world, mut log, stats, actors, sites) = site_encounter();
+        assert!(spawn_quest_sites(&mut world, &stats, &actors[..1], &sites).is_err());
+        world.area_id = "wrong".into();
+        assert!(spawn_quest_sites(&mut world, &stats, &actors, &sites).is_err());
+        world.area_id = "test".into();
+        let key = 4 * 48 + 36;
+        let cell = world.nav.tiles[0].squares[key];
+        world.nav.tiles[0].squares[key] = NavGridSquare::default();
+        assert!(spawn_quest_sites(&mut world, &stats, &actors, &sites).is_err());
+        world.nav.tiles[0].squares[key] = cell;
+        assert!(world.monsters.is_empty());
+        world.add_encounter(&stats, &[0], 1);
+        assert_eq!(fight_monsters(&mut world, 0).unwrap(), [0]);
+        assert!(world.defeated_sites.is_empty());
+        assert!(log.on_defeats("test", 1, ["guard"].into_iter()).is_none());
+        assert_eq!(log.progress_total(), 0);
+        let first = world.monsters.len();
+        spawn_quest_sites(&mut world, &stats, &actors, &sites).unwrap();
+        assert!(spawn_quest_sites(&mut world, &stats, &actors, &sites).is_err());
+        assert_eq!(world.monsters.len(), first + 8);
+        for (m, site) in world.monsters[first..].iter().zip(&sites) {
+            assert_eq!(m.pos, site.position());
+            assert_eq!(m.home_pos, site.position());
+            assert_eq!(actors[m.kind_idx].id, site.actor());
+            assert!(!m.is_elite);
+        }
+        let originals: Vec<_> = world.monsters[first..]
+            .iter()
+            .map(|m| (m.id, m.home_pos))
+            .collect();
+        world.spawn_wave_filtered(&stats, &[0], 1);
+        assert!(originals
+            .iter()
+            .all(|(id, _)| world.monsters.iter().any(|m| m.id == *id)));
+        // Stop after the first actual site death. An area attack may take
+        // more than one member, even if it was aimed at an ambient actor.
+        for _ in 0..2 {
+            let i = world
+                .nearest_alive_monster(world.hero.pos, f32::MAX)
+                .unwrap();
+            let target = world.monsters[i].id;
+            fight_targets(&mut world, BTreeSet::from([target])).unwrap();
+            if !world.defeated_sites.is_empty() {
+                break;
+            }
+        }
+        let survivors: Vec<_> = originals
+            .iter()
+            .filter(|(id, _)| !world.defeated_sites.iter().any(|d| d.monster_id == *id))
+            .map(|(_, pos)| *pos)
+            .collect();
+        assert!((1..8).contains(&survivors.len()));
+        assert!(report_site_deaths(&mut world, &mut log, &actors).is_none());
+        let save = crate::world::hero_snapshot(&world, &log, false);
+        let copy = opend3_sim::save::SaveData::from_json(&save.to_json()).unwrap();
+        let mut resumed = QuestLog::new(log.story);
+        assert!(resumed.restore_checkpoint(&copy.quest_checkpoint.unwrap(), "test"));
+        let remaining: Vec<_> = resumed
+            .take_spawns("test")
+            .into_iter()
+            .map(|r| match r {
+                SpawnRequest::Site(s) => s.position(),
+                _ => panic!(),
+            })
+            .collect();
+        assert_eq!(resumed.progress_total() as usize + remaining.len(), 8);
+        assert_eq!(remaining, survivors);
+    }
+
     #[test]
     fn a_channel_finishes_its_tick_without_interrupting_the_builder() {
         let mut w = encounter(0, 1.);
@@ -1517,6 +1833,7 @@ mod tests {
                             id: 2,
                             kind: ObjectiveKind::DestroyProp,
                             scene: None,
+                            sites: Vec::new(),
                             area: "test".into(),
                             target: "target".into(),
                             needed: 2,
@@ -1598,6 +1915,7 @@ mod tests {
                             id: 1,
                             kind: ObjectiveKind::Trigger,
                             scene: None,
+                            sites: Vec::new(),
                             target: "arch".into(),
                             area: "test".into(),
                             needed: 1,

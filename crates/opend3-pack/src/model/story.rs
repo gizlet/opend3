@@ -19,7 +19,9 @@ use super::quests::{
 use super::{AreaLayoutKind, DataModel};
 use crate::trigger::TriggerVolume;
 
+mod dialogue;
 mod discovery;
+mod floor;
 mod handoff;
 
 /// Monsters per "kill the group" objective.
@@ -105,7 +107,7 @@ struct Places {
 
 // Type 5 stores a group hash. A marker can belong to two groups, but
 // repeating a hash in both slots must not count the same spawn twice.
-fn group_tags(marker: &opend3_formats::markerset::Marker) -> impl Iterator<Item = i32> {
+pub(super) fn group_tags(marker: &opend3_formats::markerset::Marker) -> impl Iterator<Item = i32> {
     let tag = |key| {
         marker
             .tags
@@ -881,6 +883,7 @@ impl Builder<'_> {
     ) -> Objective {
         let mut obj = Objective {
             scene: None,
+            sites: Vec::new(),
             id: o.id,
             kind: ObjectiveKind::Scripted,
             needed: o.count.max(1) as u32,
@@ -1387,6 +1390,7 @@ impl Builder<'_> {
                         id: o.id,
                         kind: ObjectiveKind::QuestCompleted,
                         scene: None,
+                        sites: Vec::new(),
                         needed: 1,
                         optional: false,
                         target: previous.id.clone(),
@@ -1474,7 +1478,15 @@ impl Builder<'_> {
                         && obj.conversation < 0
                         && !obj.approximation.is_empty()
                     {
-                        if let Some(area) = self.discovery_room(plan, sp, &here, act) {
+                        if let Some(event) = self.floor_event(plan.sno, sp, &obj) {
+                            obj = event;
+                        } else if let Some((npc, conv)) = self.revised_talk(plan, sp, &here) {
+                            obj.kind = ObjectiveKind::Talk;
+                            obj.target.clone_from(&npc.id);
+                            obj.conversation = conv;
+                            obj.approximation = format!("marked speaker for {}", o.trigger);
+                            self.out.npcs.push(npc);
+                        } else if let Some(area) = self.discovery_room(plan, sp, &here, act) {
                             obj.kind = ObjectiveKind::EnterArea;
                             obj.target = area.clone();
                             obj.area = area;
@@ -1751,6 +1763,29 @@ pub fn build_story(
             };
             let quest = b.quest(&plan, act, &mut context);
             if !quest.steps.is_empty() {
+                let prev = b.out.story.quests.last();
+                if let Some((step, id, target, conversation)) =
+                    prev.and_then(|p| b.shared_exit(p, &quest, &plan))
+                {
+                    if let Some(o) = b
+                        .out
+                        .story
+                        .quests
+                        .last_mut()
+                        .and_then(|q| q.steps.iter_mut().find(|s| s.id == step))
+                        .and_then(|s| {
+                            s.sets
+                                .iter_mut()
+                                .flat_map(|b| &mut b.objectives)
+                                .find(|o| o.id == id)
+                        })
+                    {
+                        o.kind = ObjectiveKind::Talk;
+                        o.approximation = format!("shared entry conversation for {}", o.target);
+                        o.target = target;
+                        o.conversation = conversation;
+                    }
+                }
                 b.out.stats.quests += 1;
                 b.out.story.quests.push(quest);
             }
@@ -1879,6 +1914,7 @@ mod tests {
         assert!(death_condition(&flag));
         let trigger = Objective {
             scene: None,
+            sites: Vec::new(),
             id: 2,
             kind: ObjectiveKind::Trigger,
             needed: 1,
@@ -1978,6 +2014,7 @@ mod tests {
     fn mixed_group_requires_all_mapped_actors_and_preserves_counts() {
         let objective = Objective {
             scene: None,
+            sites: Vec::new(),
             id: 17,
             kind: ObjectiveKind::KillCount,
             needed: 3,

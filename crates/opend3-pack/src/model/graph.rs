@@ -21,6 +21,7 @@ pub struct AreaNode {
     pub aliases: Vec<i32>,
     /// A separate named encounter grid within an existing level area.
     pub(crate) quest_grid: Option<super::quest_grid::QuestGrid>,
+    pub(crate) quest_floor: Option<super::quest_floor::QuestFloor>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -51,7 +52,7 @@ impl AreaGraph {
 }
 
 /// Development, QA and alternate-mode areas reachable only through test portals.
-fn is_non_story_area(name: &str) -> bool {
+pub(super) fn is_non_story_area(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     low.split(['_', ' '])
         .any(|t| matches!(t, "qa" | "dev" | "test" | "pvp" | "p43" | "tmp" | "temp"))
@@ -59,7 +60,7 @@ fn is_non_story_area(name: &str) -> bool {
 }
 
 /// `a1trDun_Level01` → `(a1trdun_level, 1)`.
-fn numbered_stem(name: &str) -> Option<(String, u32)> {
+pub(super) fn numbered_stem(name: &str) -> Option<(String, u32)> {
     let low = name.to_ascii_lowercase();
     let digits: String = low
         .chars()
@@ -159,7 +160,12 @@ impl DataModel {
         // Numbered world chains.
         let mut chains: BTreeMap<String, Vec<(u32, usize)>> = BTreeMap::new();
         for (i, (plan, _)) in plans.iter().enumerate() {
-            if let Some((stem, n)) = self.name(plan.world_sno).and_then(numbered_stem) {
+            if let Some((stem, n)) = self
+                .quest_floors
+                .get(&(plan.world_sno, plan.level_area_sno))
+                .map(|f| f.sequence.clone())
+                .or_else(|| self.name(plan.world_sno).and_then(numbered_stem))
+            {
                 chains.entry(stem).or_default().push((n, i));
             }
         }
@@ -245,6 +251,10 @@ impl DataModel {
                     links: nb.iter().map(|&j| plans[j].0.id.clone()).collect(),
                     aliases: aliases[i].clone(),
                     quest_grid: None,
+                    quest_floor: self
+                        .quest_floors
+                        .get(&(plan.world_sno, plan.level_area_sno))
+                        .cloned(),
                 }
             })
             .collect();
