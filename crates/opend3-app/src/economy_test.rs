@@ -1,8 +1,8 @@
 //! Exercise the packaged rules, independently of the CASC coverage scan. A
 //! decoder passing is insufficient if the simulation cannot consume its rows.
 use opend3_sim::items::{
-    try_roll_item_for_slot, AffixDef, CraftRecipe, CraftingMaterials, DropPolicy, EquipSlot,
-    GemDef, GemRecipe, Inventory, ItemInstance, ItemRarity, ItemTemplate,
+    try_roll_item_for_slot, AffixDef, AffixKind, CraftRecipe, CraftingMaterials, DerivedStats,
+    DropPolicy, EquipSlot, GemDef, GemRecipe, Inventory, ItemInstance, ItemRarity, ItemTemplate,
 };
 use std::collections::HashMap;
 
@@ -90,6 +90,7 @@ pub fn verify(
         return Err("duplicate item ids".into());
     }
     let mut intrinsic_rows = 0;
+    let mut shield_rows = 0;
     let mut intrinsic_rng = 1619;
     for t in items.iter().filter(|t| !t.intrinsic.is_empty()) {
         let level = u32::from(t.item_level.max(t.req_level));
@@ -104,6 +105,31 @@ pub fn verify(
         )
         .ok_or_else(|| format!("{}: intrinsic template did not roll", t.id))?;
         verify_roll(&instance, level, &table, affixes)?;
+        if t.intrinsic.iter().any(|m| m.kind.is_shield()) {
+            let block = instance
+                .shield_block()
+                .ok_or_else(|| format!("{}: incomplete shield", t.id))?;
+            let expected = instance
+                .affixes
+                .iter()
+                .filter(|m| {
+                    matches!(
+                        m.kind,
+                        AffixKind::BlockChancePct | AffixKind::ShieldBlockChancePct
+                    )
+                })
+                .map(|m| m.value)
+                .sum::<f32>();
+            let mut inv = Inventory::new();
+            if !inv.add_to_bag(instance) || inv.equip_from_bag_at_level(0, level).is_none() {
+                return Err(format!("{}: failed to equip shield", t.id));
+            }
+            let stats = DerivedStats::compute(level, &inv, -1);
+            if stats.shield_block != Some(block) || stats.block_chance != expected {
+                return Err(format!("{}: shield roll changed on equip", t.id));
+            }
+            shield_rows += 1;
+        }
         intrinsic_rows += 1;
     }
     let mut salvage_tiers = 0;
@@ -268,6 +294,6 @@ pub fn verify(
             bad.iter().take(12).cloned().collect::<Vec<_>>().join(", ")
         ));
     }
-    println!("PASS --test-economy | catalog_items={} affixes={} rolls={rolled} offers={offered} crafted={} upgrades={upgrades} combines={} socket_checks={effects} intrinsic_rows={intrinsic_rows} salvage_tiers={salvage_tiers}",items.len(),affixes.len(),recipes.len(),combines.len());
+    println!("PASS --test-economy | catalog_items={} affixes={} rolls={rolled} offers={offered} crafted={} upgrades={upgrades} combines={} socket_checks={effects} intrinsic_rows={intrinsic_rows} salvage_tiers={salvage_tiers} shields={shield_rows}",items.len(),affixes.len(),recipes.len(),combines.len());
     Ok(())
 }

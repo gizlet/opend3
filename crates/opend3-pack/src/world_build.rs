@@ -204,6 +204,80 @@ fn to_props(
         .collect()
 }
 
+/// Arrival hint shared by fixed-area packing and scene objective validation.
+fn fixed_spawn(model: &DataModel, node: &AreaNode) -> Option<[f32; 2]> {
+    let plan = &node.plan;
+    let wanted: BTreeSet<i32> = model
+        .scenes
+        .portals()
+        .filter(|p| {
+            p.dest_world == plan.world_sno
+                && (p.dest_level_area <= 0
+                    || p.dest_level_area == plan.level_area_sno
+                    || node.aliases.contains(&p.dest_level_area))
+        })
+        .map(|p| p.dest_start_id)
+        .filter(|&id| id >= 0)
+        .collect();
+    let mut spawn: Option<(bool, [f32; 2])> = None;
+    for t in &plan.tiles {
+        let Some(s) = model.scenes.get(t.scene_sno) else {
+            continue;
+        };
+        for st in &s.starts {
+            let pos = [st.pos[0] + t.origin[0], st.pos[1] + t.origin[1]];
+            let preferred = wanted.contains(&st.id);
+            if spawn.is_none_or(|(p, _)| preferred && !p) {
+                spawn = Some((preferred, pos));
+            }
+        }
+    }
+    spawn.map(|(_, p)| p)
+}
+
+/// A pool member has no guaranteed origin. A fixed scene can be an exact
+/// target only if there is a walkable route from the normal arrival point.
+pub(crate) fn fixed_scene_target(
+    arc: &CascArchive,
+    model: &DataModel,
+    node: &AreaNode,
+    sno: i32,
+) -> Option<opend3_sim::story::SceneTarget> {
+    let plan = &node.plan;
+    if matches!(plan.kind, AreaLayoutKind::Stitched { .. }) {
+        return None;
+    }
+    let mut matches = plan.tiles.iter().filter(|t| t.scene_sno == sno);
+    let origin = matches.next()?.origin;
+    if matches.next().is_some() {
+        return None;
+    }
+    let scene = model.scenes.get(sno)?;
+    let target = opend3_sim::story::SceneTarget {
+        sno,
+        appearance: scene.appearance_sno,
+        origin,
+        cells: [
+            u16::try_from(scene.squares.0).ok()?,
+            u16::try_from(scene.squares.1).ok()?,
+        ],
+    };
+    let mut nav = opend3_sim::NavWorld::default();
+    for tile in &plan.tiles {
+        let s = Scene::parse(&arc.read_sno(tile.scene_sno).ok()?).ok()?;
+        if s.walkable_count() != 0 || plan.tiles.len() == 1 {
+            nav.push_tile(opend3_sim::NavTile::from_scene(
+                &s,
+                tile.origin[0],
+                tile.origin[1],
+            ));
+        }
+    }
+    let spawn = nav.find_spawn(fixed_spawn(model, node))?;
+    target.reachable_point(&nav, spawn)?;
+    Some(target)
+}
+
 fn pack_fixed_area(
     arc: &CascArchive,
     model: &DataModel,
@@ -237,8 +311,7 @@ fn pack_fixed_area(
     }
     let props = to_props(collect_scene_props(arc, &parsed), needed_apps, needed_clips);
 
-    // Where travellers arrive: the start locations portals into this area target, preferring
-    // the ones used by the way back (`links[0]`), then any start location.
+    // Identify the return portal through the first graph link.
     let back_la: Vec<i32> = node
         .links
         .first()
@@ -249,31 +322,11 @@ fn pack_fixed_area(
             v
         })
         .unwrap_or_default();
-    let wanted: BTreeSet<i32> = model
-        .scenes
-        .portals()
-        .filter(|p| {
-            p.dest_world == plan.world_sno
-                && (p.dest_level_area <= 0
-                    || p.dest_level_area == plan.level_area_sno
-                    || node.aliases.contains(&p.dest_level_area))
-        })
-        .map(|p| p.dest_start_id)
-        .filter(|&id| id >= 0)
-        .collect();
-    let mut spawn: Option<(bool, [f32; 2])> = None;
     let mut portals = Vec::new();
     for t in &plan.tiles {
         let Some(s) = model.scenes.get(t.scene_sno) else {
             continue;
         };
-        for st in &s.starts {
-            let pos = [st.pos[0] + t.origin[0], st.pos[1] + t.origin[1]];
-            let preferred = wanted.contains(&st.id);
-            if spawn.is_none_or(|(p, _)| preferred && !p) {
-                spawn = Some((preferred, pos));
-            }
-        }
         for p in &s.portals {
             let Some(target) = graph.by_level_area(p.dest_level_area) else {
                 continue;
@@ -302,7 +355,7 @@ fn pack_fixed_area(
         id: plan.id.clone(),
         title: plan.title.clone(),
         clear_rgba: DEFAULT_CLEAR,
-        spawn_hint: spawn.map(|(_, p)| p),
+        spawn_hint: fixed_spawn(model, node),
         default_yaw: 45.0,
         default_pitch: 46.0,
         default_dist: 42.0,

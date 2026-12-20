@@ -245,7 +245,7 @@ fn effect(spec: &opend3_formats::gamebalance::AffixSpec) -> Option<AffixModifier
 
 fn affix_data(row: &AffixRow, legendary_hash: i32) -> Option<AffixData> {
     let modifiers = row.specs.iter().map(effect).collect::<Option<Vec<_>>>()?;
-    if !AffixModifier::is_valid_row(&modifiers) {
+    if !AffixModifier::is_valid_row(&modifiers) || modifiers[0].kind.is_shield() {
         return None;
     }
     let AffixModifier { kind, min, max, .. } = *modifiers.first()?;
@@ -361,6 +361,7 @@ pub fn build_economy_with_recipe_rules(
     let mut excluded_items = Category::new("excluded_items");
     let mut excluded_affixes = Category::new("excluded_affixes");
     let mut tables = Category::new("balance_table_reads");
+    let mut formula_tables = Vec::new();
     let mut entries = arc.all_in_group(SnoGroup::GameBalance as i32);
     entries.sort_by_key(|e| e.sno_id);
     for e in entries {
@@ -434,6 +435,7 @@ pub fn build_economy_with_recipe_rules(
                     }
                 }
             }
+            GameBalanceTable::PowerFormulaTables(rows) => formula_tables.push(rows),
             GameBalanceTable::Affixes(rows) => affix_rows.extend(rows),
             GameBalanceTable::SocketedEffects(rows) => socket_rows.extend(rows),
             GameBalanceTable::Recipes(rows) => {
@@ -455,6 +457,13 @@ pub fn build_economy_with_recipe_rules(
         }
     }
 
+    // A second source would make the association ambiguous. Keep the
+    // affected specs unresolved instead of choosing by file order.
+    if let [curves] = formula_tables.as_slice() {
+        for (row, _) in &mut item_rows {
+            row.resolve_curves(curves);
+        }
+    }
     // Items.
     let mut items_cov = Category::new("items");
     let mut items: Vec<ItemData> = Vec::new();
@@ -527,6 +536,9 @@ pub fn build_economy_with_recipe_rules(
         });
     }
     let mut intrinsic_cov = Category::new("item_intrinsic_rows");
+    let mut bounds_cov = Category::new("item_formula_bounds");
+    let mut literal_cov = Category::new("item_curve_literal");
+    let mut inferred_cov = Category::new("item_curve_inferred_level");
     let mut links_cov = Category::new("item_material_links");
     for (row, hint) in &item_rows {
         if is_junk(&row.name) {
@@ -602,6 +614,22 @@ pub fn build_economy_with_recipe_rules(
         } else {
             *hint
         };
+        for spec in &row.inline_specs {
+            bounds_cov.add(spec.range.is_some(), || {
+                format!("{} (attribute {})", row.name, spec.attribute)
+            });
+        }
+        for roll in &row.curve_rolls {
+            let category = if roll.literal_level.is_some() {
+                &mut literal_cov
+            } else {
+                &mut inferred_cov
+            };
+            let spec = &row.inline_specs[roll.slot];
+            category.add(spec.range.is_some(), || {
+                format!("{} (attribute {})", row.name, spec.attribute)
+            });
+        }
         // Keep partial attribute blocks out of combat. A usable base item and
         // a complete embedded modifier row are separate coverage claims.
         let intrinsic = row
@@ -611,6 +639,7 @@ pub fn build_economy_with_recipe_rules(
             .collect::<Option<Vec<_>>>()
             .filter(|mods| {
                 AffixModifier::is_valid_row(mods)
+                    && (!mods[0].kind.is_shield() || slot == EquipSlot::Offhand as u8)
                     && mods.iter().all(|m| supports_modifier(m, &active_skills))
             })
             .unwrap_or_default();
@@ -917,6 +946,9 @@ pub fn build_economy_with_recipe_rules(
         coverage: vec![
             items_cov,
             intrinsic_cov,
+            bounds_cov,
+            literal_cov,
+            inferred_cov,
             links_cov,
             affix_cov,
             gem_cov,

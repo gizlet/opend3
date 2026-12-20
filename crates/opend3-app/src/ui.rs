@@ -1304,12 +1304,12 @@ pub fn draw_modal_panel(
             );
             iy += 14.0 * scale;
         }
-        for af in &it.affixes {
+        for line in item_affix_lines(it, world) {
             hud.text(
                 right_x + 8.0 * scale,
                 iy,
                 sc * 0.82,
-                &affix_text(af, world),
+                &line,
                 [122, 168, 255, 255],
             );
             iy += 13.5 * scale;
@@ -4089,11 +4089,8 @@ fn draw_switch_radial_inventory(
             scale,
         );
         if !cand.affixes.is_empty() {
-            let af_str: String = cand
-                .affixes
-                .iter()
+            let af_str: String = item_affix_lines(cand, world)
                 .take(2)
-                .map(|a| affix_text(a, world))
                 .collect::<Vec<_>>()
                 .join("  ·  ");
             hud.text(
@@ -4200,6 +4197,25 @@ pub(crate) fn available_recipes(
         .collect();
     unlocked.sort_by_key(|r| (std::cmp::Reverse(r.level), r.slot as u8, r.rarity as u8));
     unlocked
+}
+
+fn item_affix_lines<'a>(
+    item: &'a ItemInstance,
+    world: &'a CombatWorld,
+) -> impl Iterator<Item = String> + 'a {
+    let block = item.shield_block();
+    let lines = block.into_iter().flat_map(|b| {
+        [
+            format!("{:.1}% 格挡几率", b.chance_pct),
+            format!("{:.0}–{:.0} 格挡值", b.min, b.min + b.delta),
+        ]
+    });
+    lines.chain(
+        item.affixes
+            .iter()
+            .filter(|a| !a.kind.is_shield())
+            .map(|a| affix_text(a, world)),
+    )
 }
 
 fn affix_text(af: &opend3_sim::items::ItemAffix, world: &CombatWorld) -> String {

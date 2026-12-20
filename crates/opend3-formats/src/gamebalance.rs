@@ -25,6 +25,7 @@ pub mod gb_type {
     pub const ITEM_LEVELS: i32 = 29;
     pub const RECIPES: i32 = 32;
     pub const SET_ITEM_BONUSES: i32 = 33;
+    pub const POWER_FORMULA_TABLES: i32 = 36;
     pub const SOCKETED_EFFECTS: i32 = 21;
 }
 
@@ -91,6 +92,8 @@ pub struct ItemRow {
     /// Populated slots in the first inline attribute block, in source order.
     /// A missing or unsupported expression keeps its slot with a `None` range.
     pub inline_specs: Vec<AffixSpec>,
+    /// Deferred references to a separate GameBalance table, in inline slot order.
+    pub curve_rolls: Vec<ItemCurveRoll>,
     pub weapon_dmg_min: f32,
     pub weapon_dmg_delta: f32,
     pub attacks_per_sec: f32,
@@ -99,6 +102,150 @@ pub struct ItemRow {
     pub power_sno: i32,
     /// Base item GBID a legendary / set item inherits its base stats from (`-1` none).
     pub base_item: i32,
+}
+
+const CURVE_NAME_BYTES: usize = 1024;
+const CURVE_CELLS: usize = 76;
+const CURVE_STRIDE: usize = CURVE_NAME_BYTES + 4 * CURVE_CELLS;
+
+/// Named arrays indexed by the level itself, including a cell at index zero.
+/// Rows are keyed by name, not by position in a particular installation.
+#[derive(Clone, Debug)]
+pub struct PowerFormulaTables {
+    rows: std::collections::BTreeMap<String, [f32; CURVE_CELLS]>,
+}
+
+impl PowerFormulaTables {
+    fn parse(buf: &[u8]) -> Result<Self> {
+        let slot = SerData::read(buf, 0x10 + 0x198)?;
+        let data = slot.slice(buf)?;
+        let (chunks, tail) = data.as_chunks::<CURVE_STRIDE>();
+        if slot.offset as usize != BALANCE_HEADER_SIZE
+            || chunks.is_empty()
+            || !tail.is_empty()
+            || buf.len() != 0x10 + BALANCE_HEADER_SIZE + data.len()
+        {
+            return Err(FormatError::Invalid(
+                "invalid power formula table bounds".into(),
+            ));
+        }
+        let mut rows = std::collections::BTreeMap::new();
+        for chunk in chunks {
+            let key = read_fixed_str(chunk, 0, CURVE_NAME_BYTES)?;
+            let mut cells = [0.; CURVE_CELLS];
+            for (index, cell) in cells.iter_mut().enumerate() {
+                *cell = read_f32(chunk, CURVE_NAME_BYTES + index * 4)?;
+            }
+            if key.is_empty()
+                || key.len() >= CURVE_NAME_BYTES
+                || !key.is_ascii()
+                || rows.insert(key, cells).is_some()
+            {
+                return Err(FormatError::Invalid(
+                    "invalid or duplicate formula table name".into(),
+                ));
+            }
+        }
+        Ok(Self { rows })
+    }
+
+    pub fn value(&self, name: &str, index: usize) -> Option<f32> {
+        self.rows
+            .get(name)?
+            .get(index)
+            .copied()
+            .filter(|v| v.is_finite())
+    }
+}
+
+/// A complete Rand(Table(...)/k, Table(...)/k) expression. Only the observed
+/// typed item inputs are allowed. Unresolved expressions never become zeroes.
+#[derive(Clone, Debug)]
+pub struct ItemCurveRoll {
+    pub slot: usize,
+    /// A literal index, or None for the item-level input (reference 2).
+    pub literal_level: Option<usize>,
+    tables: [&'static str; 2],
+    divisors: [f32; 2],
+}
+
+impl ItemCurveRoll {
+    fn parse(code: &[u8], spec: &AffixSpec, slot: usize) -> Option<Self> {
+        // In v2469 the table references follow the named LegendaryProcDmg
+        // input. Check both the destination property and the input pair.
+        let (ids, tables) = match (spec.attribute, spec.param) {
+            (214, 0) => ([103, 104], ["OffhandDmgMinMin", "OffhandDmgMinMax"]),
+            (212, 0) => ([105, 106], ["OffhandDmgDeltaMin", "OffhandDmgDeltaMax"]),
+            (277, -1) => ([107, 108], ["ShieldBlockMinMin", "ShieldBlockMinMax"]),
+            (278, -1) => ([109, 110], ["ShieldBlockDeltaMin", "ShieldBlockDeltaMax"]),
+            (339, 0) | (1149 | 1150, -1) => ([102, 102], ["LegendaryProcDmg"; 2]),
+            _ => return None,
+        };
+        let (words, tail) = code.as_chunks::<4>();
+        if !tail.is_empty() {
+            return None;
+        }
+        let mut words = words.iter().map(|w| i32::from_le_bytes(*w)).peekable();
+        let mut levels = [None; 2];
+        let mut divisors = [1.; 2];
+        for i in 0..2 {
+            if !words.by_ref().take(5).eq([5, ids[i], 0, 0, 0]) {
+                return None;
+            }
+            levels[i] = match words.next()? {
+                5 if words.by_ref().take(4).eq([2, 0, 0, 0]) => None,
+                6 => {
+                    let level = f32::from_bits(words.next()? as u32);
+                    if !(1.0..CURVE_CELLS as f32).contains(&level) || level.fract() != 0. {
+                        return None;
+                    }
+                    Some(level as usize)
+                }
+                _ => return None,
+            };
+            if !words.by_ref().take(2).eq([1, 11]) {
+                return None;
+            }
+            if words.next_if_eq(&6).is_some() {
+                let k = f32::from_bits(words.next()? as u32);
+                if !k.is_finite() || k <= 0. || words.next()? != 14 {
+                    return None;
+                }
+                divisors[i] = k;
+            }
+        }
+        (levels[0] == levels[1] && words.eq([1, 4, 0])).then_some(Self {
+            slot,
+            literal_level: levels[0],
+            tables,
+            divisors,
+        })
+    }
+
+    fn range(&self, curves: &PowerFormulaTables, item_level: i32) -> Option<(f32, f32)> {
+        let level = self
+            .literal_level
+            .or_else(|| usize::try_from(item_level).ok())?;
+        if level == 0 {
+            return None;
+        }
+        let lo = curves.value(self.tables[0], level)? / self.divisors[0];
+        let hi = curves.value(self.tables[1], level)? / self.divisors[1];
+        // Empty cells at the end of shorter curves are zero-filled.
+        (lo > 0. && lo <= hi && hi.is_finite()).then_some((lo, hi))
+    }
+}
+
+impl ItemRow {
+    /// Bind after all tables have been read so TOC order cannot affect rolls.
+    /// Reference 2 is interpreted as the template item level, never hero level.
+    pub fn resolve_curves(&mut self, curves: &PowerFormulaTables) {
+        for roll in &self.curve_rolls {
+            if let Some(spec) = self.inline_specs.get_mut(roll.slot) {
+                spec.range = roll.range(curves, self.item_level);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -205,23 +352,31 @@ pub fn eval_affix_formula(code: &[u8]) -> Option<(f32, f32)> {
 }
 
 fn read_spec(buf: &[u8], row: &[u8], base: usize) -> Result<AffixSpec> {
-    read_spec_after(buf, row, base, 0)
+    read_spec_after(buf, row, base, 0).map(|(spec, _)| spec)
 }
 
-fn read_spec_after(buf: &[u8], row: &[u8], base: usize, start_offset: usize) -> Result<AffixSpec> {
+fn read_spec_after<'a>(
+    buf: &'a [u8],
+    row: &[u8],
+    base: usize,
+    start_offset: usize,
+) -> Result<(AffixSpec, Option<&'a [u8]>)> {
     let offset = read_i32(row, base + 16)?;
     let size = read_i32(row, base + 20)?;
-    let range = (offset > 0 && offset as usize >= start_offset && size > 0)
+    let code = (offset > 0 && offset as usize >= start_offset && size > 0)
         .then(|| {
             let start = 0x10usize.checked_add(offset as usize)?;
-            eval_affix_formula(buf.get(start..start.checked_add(size as usize)?)?)
+            buf.get(start..start.checked_add(size as usize)?)
         })
         .flatten();
-    Ok(AffixSpec {
-        attribute: read_i32(row, base)?,
-        param: read_i32(row, base + 4)?,
-        range,
-    })
+    Ok((
+        AffixSpec {
+            attribute: read_i32(row, base)?,
+            param: read_i32(row, base + 4)?,
+            range: code.and_then(eval_affix_formula),
+        },
+        code,
+    ))
 }
 
 /// What a gem grants when socketed into an item type (`SocketedEffects`).
@@ -325,6 +480,7 @@ pub enum GameBalanceTable {
     MonsterNames(Vec<NamedRow>),
     HandicapLevels(Vec<HandicapRow>),
     ItemLevels(Vec<ItemLevelRow>),
+    PowerFormulaTables(PowerFormulaTables),
     Recipes(Vec<RecipeRow>),
     SocketedEffects(Vec<SocketedEffectRow>),
     Other { gb_type: i32, table_bytes: usize },
@@ -345,8 +501,10 @@ impl GameBalance {
             return Err(FormatError::Invalid("GameBalance SNO too short".into()));
         }
         let kind = read_i32(buf, 0x10 + 0x0C)?;
-        if matches!(kind, gb_type::ITEMS | gb_type::ITEM_LEVELS)
-            && version != EXPECTED_GAMEBALANCE_VERSION
+        if matches!(
+            kind,
+            gb_type::ITEMS | gb_type::ITEM_LEVELS | gb_type::POWER_FORMULA_TABLES
+        ) && version != EXPECTED_GAMEBALANCE_VERSION
         {
             return Err(FormatError::Unsupported(format!(
                 "GameBalance type {kind} version {version}"
@@ -376,6 +534,9 @@ impl GameBalance {
                     });
                 }
                 GameBalanceTable::ItemTypes(rows)
+            }
+            gb_type::POWER_FORMULA_TABLES => {
+                GameBalanceTable::PowerFormulaTables(PowerFormulaTables::parse(buf)?)
             }
             gb_type::ITEM_LEVELS => {
                 let slot = SerData::read(buf, 0x10 + 0x148)?;
@@ -416,6 +577,7 @@ impl GameBalance {
                         continue;
                     }
                     let hash = gbid_hash(&name);
+                    let (inline_specs, curve_rolls) = item_specs(buf, chunk, formula_start)?;
                     rows.push(ItemRow {
                         name,
                         hash,
@@ -429,7 +591,8 @@ impl GameBalance {
                         required_level: read_i32(chunk, 0x150)?.max(0),
                         level_154: read_i32(chunk, 0x154)?,
                         material_lists: [0x470, 0x4a4].map(|base| item_materials(chunk, base)),
-                        inline_specs: item_specs(buf, chunk, formula_start)?,
+                        inline_specs,
+                        curve_rolls,
                         weapon_dmg_min: finite_pos(read_f32(chunk, 0x1BC)?),
                         weapon_dmg_delta: finite_pos(read_f32(chunk, 0x1C0)?),
                         attacks_per_sec: finite_pos(read_f32(chunk, 0x1CC)?),
@@ -649,16 +812,27 @@ fn item_materials(row: &[u8], base: usize) -> Option<Vec<(i32, u32)>> {
         .collect()
 }
 
-fn item_specs(buf: &[u8], row: &[u8], formula_start: usize) -> Result<Vec<AffixSpec>> {
+fn item_specs(
+    buf: &[u8],
+    row: &[u8],
+    formula_start: usize,
+) -> Result<(Vec<AffixSpec>, Vec<ItemCurveRoll>)> {
     let mut specs = Vec::new();
+    let mut rolls = Vec::new();
     for base in (0x1f8..0x378).step_by(24) {
         if read_i32(row, base)? == -1 {
             continue;
         }
         // Formula offsets are relative to the SNO body, after all item rows.
-        specs.push(read_spec_after(buf, row, base, formula_start)?);
+        let (spec, code) = read_spec_after(buf, row, base, formula_start)?;
+        if spec.range.is_none() {
+            if let Some(roll) = code.and_then(|c| ItemCurveRoll::parse(c, &spec, specs.len())) {
+                rolls.push(roll);
+            }
+        }
+        specs.push(spec);
     }
-    Ok(specs)
+    Ok((specs, rolls))
 }
 
 fn read_slot(buf: &[u8], rel_offset: usize) -> Result<&[u8]> {
@@ -710,6 +884,173 @@ mod tests {
         put(&mut buf, slot, 0x238);
         put(&mut buf, slot + 4, size as i32);
         buf
+    }
+
+    fn table_fixture(names: &[&str]) -> Vec<u8> {
+        let mut buf = balance(36, 0x1a8, names.len() * CURVE_STRIDE);
+        for (index, name) in names.iter().enumerate() {
+            let start = 0x248 + index * CURVE_STRIDE;
+            buf[start..start + name.len()].copy_from_slice(name.as_bytes());
+            for level in 1..=3 {
+                let v = (index * 10 + level) as f32;
+                put(
+                    &mut buf,
+                    start + CURVE_NAME_BYTES + 4 * level,
+                    v.to_bits() as i32,
+                );
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn power_formula_table_needs_aligned_unique_rows_and_known_version() {
+        let good = table_fixture(&["One", "Two"]);
+        let GameBalanceTable::PowerFormulaTables(table) = GameBalance::parse(&good).unwrap().table
+        else {
+            panic!()
+        };
+        assert_eq!(table.value("Two", 3), Some(13.));
+        assert_eq!(table.value("One", 76), None);
+        assert_eq!(table.value("Missing", 1), None);
+        assert!(GameBalance::parse(&table_fixture(&["One", "One"])).is_err());
+        assert!(GameBalance::parse(&table_fixture(&[""])).is_err());
+        assert!(GameBalance::parse(&good[..good.len() - 1]).is_err());
+        for (offset, value) in [(4, 2000), (0x1a8, 32), (0x1ac, 1327)] {
+            let mut bad = good.clone();
+            put(&mut bad, offset, value);
+            assert!(GameBalance::parse(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn indexed_roll_needs_both_names_same_level_and_exact_end() {
+        let GameBalanceTable::PowerFormulaTables(mut table) =
+            GameBalance::parse(&table_fixture(&[
+                "OffhandDmgMinMin",
+                "OffhandDmgMinMax",
+                "LegendaryProcDmg",
+            ]))
+            .unwrap()
+            .table
+        else {
+            panic!()
+        };
+        let spec = AffixSpec {
+            attribute: 214,
+            param: 0,
+            range: None,
+        };
+        let code = [
+            5, 103, 0, 0, 0, 5, 2, 0, 0, 0, 1, 11, 5, 104, 0, 0, 0, 5, 2, 0, 0, 0, 1, 11, 1, 4, 0,
+        ];
+        let parse = |code: &[i32]| {
+            ItemCurveRoll::parse(
+                &code
+                    .iter()
+                    .flat_map(|i| i.to_le_bytes())
+                    .collect::<Vec<_>>(),
+                &spec,
+                0,
+            )
+        };
+        let roll = parse(&code).unwrap();
+        assert_eq!(roll.range(&table, 2), Some((2., 12.)));
+        for i in [-1, 0, 4, 76] {
+            assert_eq!(roll.range(&table, i), None);
+        }
+        for i in 0..code.len() {
+            assert!(parse(&code[..i]).is_none());
+        }
+        for (i, value) in [
+            (0, 6),
+            (1, 107),
+            (6, 3),
+            (8, 1),
+            (10, 0),
+            (11, 10),
+            (13, 105),
+            (26, 5),
+        ] {
+            let mut bad = code;
+            bad[i] = value;
+            assert!(parse(&bad).is_none());
+        }
+        let f = |v: f32| v.to_bits() as i32;
+        let mut fixed = [
+            5,
+            103,
+            0,
+            0,
+            0,
+            6,
+            f(3.),
+            1,
+            11,
+            5,
+            104,
+            0,
+            0,
+            0,
+            6,
+            f(3.),
+            1,
+            11,
+            1,
+            4,
+            0,
+        ];
+        assert_eq!(parse(&fixed).unwrap().range(&table, 1), Some((3., 13.)));
+        for bad in [1., 0., 1.5, f32::NAN] {
+            fixed[6] = f(bad);
+            assert!(parse(&fixed).is_none());
+        }
+        let scaled = [
+            5,
+            102,
+            0,
+            0,
+            0,
+            5,
+            2,
+            0,
+            0,
+            0,
+            1,
+            11,
+            6,
+            f(4.),
+            14,
+            5,
+            102,
+            0,
+            0,
+            0,
+            5,
+            2,
+            0,
+            0,
+            0,
+            1,
+            11,
+            6,
+            f(2.),
+            14,
+            1,
+            4,
+            0,
+        ]
+        .map(i32::to_le_bytes);
+        let spec = AffixSpec {
+            attribute: 339,
+            ..spec
+        };
+        let proc_roll = ItemCurveRoll::parse(scaled.as_flattened(), &spec, 0).unwrap();
+        assert_eq!(proc_roll.range(&table, 2), Some((5.5, 11.)));
+        table.rows.get_mut("OffhandDmgMinMax").unwrap()[2] = f32::NAN;
+        assert_eq!(roll.range(&table, 2), None);
+        table.rows.remove("OffhandDmgMinMax");
+        assert_eq!(roll.range(&table, 3), None);
     }
 
     #[test]

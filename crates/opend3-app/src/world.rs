@@ -944,6 +944,15 @@ pub(crate) fn run_session(
         let mut total_actors = 0usize;
         let mut available_zones = 0usize;
         let mut active_zones = 0usize;
+        let mut scenes = 0usize;
+        let scene_targets: Vec<_> = story
+            .quests
+            .iter()
+            .flat_map(|q| &q.steps)
+            .flat_map(|s| &s.sets)
+            .flat_map(|s| &s.objectives)
+            .filter_map(|o| Some((o.area.as_str(), o.scene?)))
+            .collect();
         let mut waves = 0usize;
         let mut spawns = 0usize;
         let mut borrowed = 0usize;
@@ -954,6 +963,20 @@ pub(crate) fn run_session(
                 .nav
                 .run_walk_smoke(meta.spawn_hint)
                 .map_err(|e| format!("{}: {e}", n.id))?;
+            for &(_, scene) in scene_targets.iter().filter(|(area, _)| *area == n.id) {
+                let found = meta
+                    .tile_apps_meta
+                    .iter()
+                    .filter(|&&(app, x, y)| app == scene.appearance && [x, y] == scene.origin)
+                    .count();
+                if n.is_drlg || found != 1 || scene.reachable_point(&meta.nav, sp).is_none() {
+                    return Err(format!(
+                        "{}: missing or unreachable quest scene {}",
+                        n.id, scene.sno
+                    ));
+                }
+                scenes += 1;
+            }
             let mut npcs = town_npcs_base.clone();
             let mut gizmos = gizmos_base.clone();
             let zone_count = |rows: &[PackedGizmo]| {
@@ -1028,8 +1051,11 @@ pub(crate) fn run_session(
                 spawns += world.monsters.len();
             }
         }
+        if scenes != scene_targets.len() {
+            return Err("missing area for quest scene".into());
+        }
         println!(
-            "PASS --test-world-graph | walked={} portals={total_portals} actors={total_actors} triggers={active_zones}/{available_zones} ambient_waves={waves} borrowed={borrowed} spawned={spawns} kinds={}",
+            "PASS --test-world-graph | walked={} portals={total_portals} actors={total_actors} triggers={active_zones}/{available_zones} ambient_waves={waves} borrowed={borrowed} spawned={spawns} kinds={} quest_scenes={scenes}",
             nodes.len(), kinds.len()
         );
         return Ok(());
@@ -3033,8 +3059,13 @@ pub(crate) fn run_session(
             if rk != 0 || ui.is_open() {
                 return None;
             }
-            let trigger = active_volume(&gizmos, &world, &qlog)?;
-            qlog.on_trigger(&trigger.id)
+            if !world.hero.is_alive() {
+                return None;
+            }
+            if let Some(trigger) = active_volume(&gizmos, &world, &qlog) {
+                return qlog.on_trigger(&trigger.id);
+            }
+            qlog.on_scene_position(&world.area_id, &world.nav, world.hero.pos)
         });
         if let Some(ev) = ev {
             if handle_quest_event(&mut world, ev) {

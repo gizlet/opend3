@@ -1189,6 +1189,7 @@ mod tests {
     fn only_targeted_concrete_events_are_direct_or_inferred() {
         use opend3_sim::story::{Objective, ObjectiveKind, ObjectiveSet, Quest, Step};
         let obj = |id, kind, target: &str, approximation: &str| Objective {
+            scene: None,
             id,
             kind,
             target: target.into(),

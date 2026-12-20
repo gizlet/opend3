@@ -303,10 +303,13 @@ pub enum AffixKind {
     RootResistPct = 127,
     FreezeResistPct = 128,
     StunRootFreezeResistPct = 129,
+    ShieldBlockChancePct = 130,
+    ShieldBlockMin = 131,
+    ShieldBlockDelta = 132,
 }
 
 impl AffixKind {
-    pub const ALL: [Self; 130] = [
+    pub const ALL: [Self; 133] = [
         Self::Strength,
         Self::Dexterity,
         Self::Intelligence,
@@ -437,6 +440,9 @@ impl AffixKind {
         Self::RootResistPct,
         Self::FreezeResistPct,
         Self::StunRootFreezeResistPct,
+        Self::ShieldBlockChancePct,
+        Self::ShieldBlockMin,
+        Self::ShieldBlockDelta,
     ];
 
     pub const fn from_u8(v: u8) -> Option<Self> {
@@ -473,6 +479,9 @@ impl AffixKind {
             Self::Thorns => format!("+{:.0} 荆棘伤害", value),
             Self::SingleResist => format!("+{:.0} 元素抗性", value),
             Self::BlockChancePct => format!("+{:.0}% 格挡几率", value),
+            Self::ShieldBlockChancePct => format!("{value:.1}% 格挡几率"),
+            Self::ShieldBlockMin => format!("最低格挡值 {value:.0}"),
+            Self::ShieldBlockDelta => format!("格挡值浮动 0–{value:.0}"),
             Self::DamageReductionPct => format!("受到伤害降低 {:.0}%", value),
             Self::GoldFindPct => format!("+{:.0}% 金币获取", value),
             Self::MagicFindPct => format!("+{:.0}% 寻宝几率", value),
@@ -605,6 +614,7 @@ impl AffixKind {
                 | Self::AttackSpeedPct
                 | Self::LifeStealPct
                 | Self::BlockChancePct
+                | Self::ShieldBlockChancePct
                 | Self::DamageReductionPct
                 | Self::GoldFindPct
                 | Self::MagicFindPct
@@ -661,6 +671,16 @@ impl AffixKind {
         )
     }
 
+    const SHIELD: [Self; 3] = [
+        Self::ShieldBlockChancePct,
+        Self::ShieldBlockMin,
+        Self::ShieldBlockDelta,
+    ];
+
+    pub fn is_shield(self) -> bool {
+        Self::SHIELD.contains(&self)
+    }
+
     const FLAT_BLEED: [Self; 3] = [Self::BleedChancePct, Self::BleedMin, Self::BleedDelta];
     const WEAPON_BLEED: [Self; 3] = [
         Self::WeaponBleedChancePct,
@@ -676,13 +696,17 @@ impl AffixKind {
         valid_range(min, max)
             && match self {
                 Self::BleedChancePct
+                | Self::ShieldBlockChancePct
                 | Self::WeaponBleedChancePct
                 | Self::DamageToLifePct
                 | Self::RootResistPct
                 | Self::FreezeResistPct
                 | Self::StunRootFreezeResistPct => min > 0. && max <= 100.,
-                Self::BleedMin | Self::WeaponBleedDamagePct | Self::WeaponBleedSeconds => min > 0.,
-                Self::BleedDelta => min >= 0.,
+                Self::BleedMin
+                | Self::ShieldBlockMin
+                | Self::WeaponBleedDamagePct
+                | Self::WeaponBleedSeconds => min > 0.,
+                Self::BleedDelta | Self::ShieldBlockDelta => min >= 0.,
                 _ => true,
             }
     }
@@ -728,6 +752,9 @@ impl AffixModifier {
             (253, -1) => K::CritChancePct,
             (258, -1) => K::CritDamagePct,
             (268, -1) => K::BlockChancePct,
+            (269, -1) => K::ShieldBlockChancePct,
+            (277, -1) => K::ShieldBlockMin,
+            (278, -1) => K::ShieldBlockDelta,
             (339, 0) => K::Thorns,
             (345, -1) => K::LifeStealPct,
             (352, -1) => K::LifeOnHit,
@@ -833,11 +860,22 @@ impl AffixModifier {
             && self.kind.valid_values(self.min, self.max)
     }
 
-    /// Rolled items retain ordered tags but no row boundaries. Only admit a
-    /// complete, unambiguous bleed row before flattening it into a save.
+    /// Rolled items retain ordered tags but no row boundaries. Require a
+    /// complete shield prefix or a complete bleed row before flattening.
     pub fn is_valid_row(row: &[Self]) -> bool {
         if row.is_empty() || !row.iter().all(Self::is_valid) {
             return false;
+        }
+        if row.iter().any(|m| m.kind.is_shield()) {
+            let [chance, min, delta, rest @ ..] = row else {
+                return false;
+            };
+            if [chance.kind, min.kind, delta.kind] != AffixKind::SHIELD
+                || !(min.max + delta.max).is_finite()
+                || rest.iter().any(|m| m.kind.is_shield())
+            {
+                return false;
+            }
         }
         if !row.iter().any(|m| m.kind.is_bleed()) {
             return true;
@@ -923,7 +961,54 @@ pub struct ItemInstance {
     pub gems: Vec<String>,
 }
 
+/// Values rolled once on the item. Only the absorption amount is sampled per hit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShieldBlock {
+    pub chance_pct: f32,
+    pub min: f32,
+    pub delta: f32,
+}
+
+impl ShieldBlock {
+    /// Expected fraction of a hit absorbed, including the cap at its damage.
+    fn expected_fraction(self, hit: f32) -> f32 {
+        if hit <= self.min {
+            1.
+        } else if hit >= self.min + self.delta || self.delta == 0. {
+            (self.min + self.delta * 0.5) / hit
+        } else {
+            let excess = hit - self.min;
+            1. - 0.5 * (excess / self.delta) * (excess / hit)
+        }
+    }
+}
+
 impl ItemInstance {
+    /// Intrinsics precede recipe, random and socket effects. Reject partial,
+    /// repeated or misplaced shield fields, including in imported saves.
+    pub fn shield_block(&self) -> Option<ShieldBlock> {
+        if self.slot != EquipSlot::Offhand {
+            return None;
+        }
+        let [chance, min, delta, rest @ ..] = self.affixes.as_slice() else {
+            return None;
+        };
+        if [chance.kind, min.kind, delta.kind] != AffixKind::SHIELD
+            || rest.iter().any(|m| m.kind.is_shield())
+            || !(min.value + delta.value).is_finite()
+            || [chance, min, delta]
+                .iter()
+                .any(|m| m.power_sno != -1 || !m.kind.valid_values(m.value, m.value))
+        {
+            return None;
+        }
+        Some(ShieldBlock {
+            chance_pct: chance.value,
+            min: min.value,
+            delta: delta.value,
+        })
+    }
+
     /// Coarse item power score used for quick upgrade hints and headless smoke tests.
     pub fn power_score(&self) -> f32 {
         let base_dps = (self.dmg_min + self.dmg_max) * 0.5 * self.aps.max(1.0);
@@ -931,7 +1016,9 @@ impl ItemInstance {
             .affixes
             .iter()
             .map(|a| match a.kind {
-                AffixKind::ProcPower => 0.0,
+                AffixKind::ProcPower | AffixKind::ShieldBlockMin | AffixKind::ShieldBlockDelta => {
+                    0.0
+                }
                 AffixKind::BonusDamage => a.value * 2.4,
                 AffixKind::Strength | AffixKind::Dexterity | AffixKind::Intelligence => {
                     a.value * 1.2
@@ -1640,7 +1727,9 @@ pub struct DerivedStats {
     pub life_regen: f32,
     pub life_steal: f32,
     pub thorns: f32,
+    /// Total percentage including the equipped shield and bonus affixes.
     pub block_chance: f32,
+    pub shield_block: Option<ShieldBlock>,
     pub damage_reduction: f32,
     pub cooldown_reduction: f32,
     pub pickup_radius: f32,
@@ -1768,6 +1857,10 @@ impl DerivedStats {
         let mut ms_pct = 0.0f32;
 
         for item in inv.active_items(level) {
+            if let Some(block) = item.shield_block() {
+                s.block_chance += block.chance_pct;
+                s.shield_block = Some(block);
+            }
             let mut armor_pct = 0.0f32;
             let mut armor = item.armor;
             let mut weapon_pct = 0.0f32;
@@ -1815,6 +1908,10 @@ impl DerivedStats {
                     AffixKind::LifeStealPct => s.life_steal += af.value,
                     AffixKind::Thorns => s.thorns += af.value,
                     AffixKind::BlockChancePct => s.block_chance += af.value,
+                    // Evaluated together by ItemInstance::shield_block above.
+                    AffixKind::ShieldBlockChancePct
+                    | AffixKind::ShieldBlockMin
+                    | AffixKind::ShieldBlockDelta => {}
                     AffixKind::DamageReductionPct => s.damage_reduction += af.value,
                     AffixKind::GoldFindPct => s.gold_find += af.value,
                     AffixKind::MagicFindPct => s.magic_find += af.value,
@@ -1968,7 +2065,14 @@ impl DerivedStats {
     pub fn toughness(&self) -> f32 {
         let armor_dr = self.armor / (self.armor + 120.0);
         let res_dr = self.all_resist / (self.all_resist + 120.0);
-        let block = (self.block_chance * 0.01).clamp(0.0, 0.75) * 0.5;
+        // Flat mitigation is hit-size dependent. Compare against one health
+        // pool of post-mitigation damage. Legacy chance-only rolls halve hits.
+        let block = match self.shield_block {
+            Some(shield) => {
+                (self.block_chance * 0.01).clamp(0., 1.) * shield.expected_fraction(self.max_hp)
+            }
+            None => (self.block_chance * 0.01).clamp(0.0, 0.75) * 0.5,
+        };
         let dr = (self.damage_reduction * 0.01).clamp(0.0, 0.5);
         let mitig = ((1.0 - armor_dr) * (1.0 - res_dr) * (1.0 - block) * (1.0 - dr)).max(0.10);
         self.max_hp / mitig
@@ -2506,6 +2610,7 @@ fn valid_range(min: f32, max: f32) -> bool {
 impl AffixDef {
     fn valid_range(&self) -> bool {
         !self.id.is_empty()
+            && !self.kind.is_shield()
             && match self.modifiers.first() {
                 None => !self.kind.is_bleed() && self.kind.valid_values(self.min, self.max),
                 Some(m) => {
@@ -2640,11 +2745,17 @@ fn exact_template<'a>(
 }
 
 impl ItemTemplate {
+    fn valid_intrinsic(&self) -> bool {
+        self.intrinsic.is_empty()
+            || (AffixModifier::is_valid_row(&self.intrinsic)
+                && (self.slot == EquipSlot::Offhand || !self.intrinsic[0].kind.is_shield()))
+    }
+
     fn available(&self, level: u32, rarity: ItemRarity) -> bool {
         self.usable
             && (self.rarity_hint < ItemRarity::Set || self.rarity_hint == rarity)
             && !self.id.is_empty()
-            && (self.intrinsic.is_empty() || AffixModifier::is_valid_row(&self.intrinsic))
+            && self.valid_intrinsic()
             && u32::from(self.req_level) <= level
             && u32::from(self.item_level) <= level.saturating_add(3)
     }
@@ -2777,7 +2888,7 @@ fn instantiate_item(
     );
     let mut affixes = Vec::new();
     if let Some(t) = chosen {
-        if !t.intrinsic.is_empty() && !AffixModifier::is_valid_row(&t.intrinsic) {
+        if !t.valid_intrinsic() {
             return None;
         }
         affixes.extend(t.intrinsic.iter().map(|m| m.roll(rng)));
@@ -2944,6 +3055,72 @@ mod tests {
             modifiers,
             ..affix()
         }
+    }
+
+    #[test]
+    fn shield_prefix_is_atomic_and_bonus_chance_is_distinct() {
+        let mut t = template();
+        t.slot = EquipSlot::Offhand;
+        let modifier = |attribute, value| AffixModifier {
+            attribute,
+            param: -1,
+            kind: AffixModifier::kind_for(attribute, -1).unwrap(),
+            min: value,
+            max: value,
+        };
+        let row = vec![
+            modifier(269, 20.),
+            modifier(277, 7.),
+            modifier(278, 5.),
+            modifier(268, 2.),
+        ];
+        t.intrinsic = row.clone();
+        let mut item = try_roll_item_for_slot(
+            &mut 1,
+            3,
+            8,
+            t.slot,
+            t.rarity_hint,
+            std::slice::from_ref(&t),
+            &[],
+        )
+        .unwrap();
+        let block = item.shield_block().unwrap();
+        assert_eq!((block.chance_pct, block.min, block.delta), (20., 7., 5.));
+        assert_eq!(block.expected_fraction(6.), 1.);
+        assert!((block.expected_fraction(10.) - 0.91).abs() < 1e-6);
+        assert_eq!(block.expected_fraction(19.), 0.5);
+        let mut inv = Inventory::new();
+        assert!(inv.add_to_bag(item.clone()));
+        inv.equip_from_bag_at_level(0, 8).unwrap();
+        let stats = DerivedStats::compute(8, &inv, -1);
+        assert_eq!(stats.block_chance, 22.);
+        assert_eq!(stats.shield_block, Some(block));
+        assert_eq!(DerivedStats::compute(4, &inv, -1).shield_block, None);
+        let mut other = stats;
+        other.shield_block.as_mut().unwrap().min *= 2.;
+        assert!(other.toughness() > stats.toughness());
+        item.affixes[1].power_sno = 7;
+        assert_eq!(item.shield_block(), None);
+        item.affixes[1].power_sno = -1;
+        item.affixes.push(item.affixes[0]);
+        assert_eq!(item.shield_block(), None);
+        t.slot = EquipSlot::Boots;
+        assert!(!t.valid_intrinsic());
+        assert!(!AffixModifier::is_valid_row(&row[..2]));
+        assert!(!AffixModifier::is_valid_row(&row[1..]));
+        for (i, bad) in [(0, 0.), (0, 101.), (1, 0.), (2, -1.), (2, f32::INFINITY)] {
+            let mut malformed = row.clone();
+            malformed[i] = modifier(row[i].attribute, bad);
+            assert!(!AffixModifier::is_valid_row(&malformed));
+        }
+        let mut repeated = row.clone();
+        repeated.push(row[0]);
+        assert!(!AffixModifier::is_valid_row(&repeated));
+        let mut overflow = row;
+        overflow[1].max = f32::MAX;
+        overflow[2].max = f32::MAX;
+        assert!(!AffixModifier::is_valid_row(&overflow));
     }
 
     #[test]

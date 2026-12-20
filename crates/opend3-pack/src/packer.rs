@@ -407,11 +407,21 @@ pub fn refresh_story<P: AsRef<Path>>(
     let mut apps = BTreeMap::new();
     let mut clips = BTreeSet::new();
     let mut aset_cache = HashMap::new();
+    let scenes: Vec<_> = story
+        .story
+        .quests
+        .iter()
+        .flat_map(|q| &q.steps)
+        .flat_map(|s| &s.sets)
+        .flat_map(|s| &s.objectives)
+        .filter_map(|o| Some((o.area.as_str(), o.scene?)))
+        .collect();
     let actor_areas = story
         .npcs
         .iter()
         .chain(&story.gizmos)
         .map(|a| a.area_id.as_str())
+        .chain(scenes.iter().map(|(area, _)| *area))
         .collect::<BTreeSet<_>>();
     let fixed_areas = graph
         .nodes
@@ -422,6 +432,26 @@ pub fn refresh_story<P: AsRef<Path>>(
         })
         .map(|n| pack.world.read_area(&n.plan.id).map_err(|e| e.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
+    // A matching graph alone cannot establish that an old pack contains
+    // the same fixed tile. Check before replacing any catalog data.
+    for (area, scene) in scenes {
+        let matches = fixed_areas
+            .iter()
+            .filter(|a| a.id == area)
+            .flat_map(|a| &a.tiles)
+            .filter(|t| {
+                [t.origin_x, t.origin_y] == scene.origin
+                    && t.app_sno == scene.appearance
+                    && [t.squares_x, t.squares_y] == scene.cells
+            })
+            .count();
+        if matches != 1 {
+            return Err(format!(
+                "story refresh needs scene {} in {area}, run a full pack",
+                scene.sno
+            ));
+        }
+    }
     let (npcs, gizmos) = crate::catalog::story_actors_to_packed(
         &arc,
         &story,
