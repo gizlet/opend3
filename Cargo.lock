@@ -228,6 +228,7 @@ dependencies = [
  "flate2",
  "game-kit-pack",
  "opend3-formats",
+ "opend3-sim",
 ]
 
 [[package]]

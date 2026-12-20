@@ -18,6 +18,7 @@ pub mod powers;
 pub mod quests;
 pub mod resolve;
 pub mod scenes;
+pub mod story;
 
 use std::collections::{BTreeMap, HashMap};
 

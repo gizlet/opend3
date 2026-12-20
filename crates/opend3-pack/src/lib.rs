@@ -19,6 +19,7 @@ pub mod mesh;
 pub mod model;
 pub mod packer;
 pub mod preset;
+pub mod story_io;
 pub mod ui_atlas;
 pub mod video;
 pub mod world_build;
@@ -35,15 +36,14 @@ pub use archive::{
 pub use audio::{AudioAsset, AudioPack, AUDIO_CODEC_FSB5, AUDIO_CODEC_OGG, AUDIO_CODEC_WAV};
 pub use catalog::{
     npc_role, portal_kind, CatalogPack, PackedAreaContent, PackedAreaLight, PackedAreaWeather,
-    PackedBossDef, PackedDialogue, PackedDialogueLine, PackedDrlgPoolTile, PackedGizmo,
-    PackedHeroAnims, PackedHeroDef, PackedInteractProp, PackedItemTemplate, PackedLore,
-    PackedMonsterAffix, PackedMonsterMeta, PackedMonsterSkills, PackedPortal, PackedPowerInfo,
-    PackedQuestSummary, PackedShake, PackedSkill, PackedSkillEntry, PackedSkillKit, PackedTownNpc,
-    PackedUiSprite, PackedVfxPreset, PackedWorldNode, TAG_AREA_CONTENT, TAG_BOSSES,
-    TAG_CONVERSATIONS, TAG_DRLG_POOLS, TAG_EXP, TAG_GIZMOS, TAG_HANDICAP, TAG_HEROES,
+    PackedBossDef, PackedDrlgPoolTile, PackedGizmo, PackedHeroAnims, PackedHeroDef,
+    PackedInteractProp, PackedItemTemplate, PackedLore, PackedMonsterAffix, PackedMonsterMeta,
+    PackedMonsterSkills, PackedPortal, PackedPowerInfo, PackedShake, PackedSkill, PackedSkillEntry,
+    PackedSkillKit, PackedTownNpc, PackedUiSprite, PackedVfxPreset, PackedWorldNode,
+    TAG_AREA_CONTENT, TAG_BOSSES, TAG_DRLG_POOLS, TAG_EXP, TAG_GIZMOS, TAG_HANDICAP, TAG_HEROES,
     TAG_HERO_ANIMS, TAG_ITEMS, TAG_LIGHTS, TAG_LORE, TAG_MONSTER_AFFIXES, TAG_MONSTER_LEVELS,
     TAG_MONSTER_META, TAG_MONSTER_SKILLS, TAG_PARTICLES, TAG_PORTALS, TAG_POWERS,
-    TAG_PROPS_INTERACT, TAG_QUESTS, TAG_SHAKES, TAG_SKILLKITS, TAG_SKILL_CATALOG, TAG_TOWN_NPCS,
+    TAG_PROPS_INTERACT, TAG_SHAKES, TAG_SKILLKITS, TAG_SKILL_CATALOG, TAG_STORY, TAG_TOWN_NPCS,
     TAG_UI_SPRITES, TAG_WEATHER, TAG_WORLD_NODES,
 };
 pub use manifest::{find_pack_dir, PackManifest};

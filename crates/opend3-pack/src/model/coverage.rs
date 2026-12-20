@@ -82,7 +82,7 @@ fn check_quests(arc: &CascArchive, model: &DataModel, act: u8, c: &mut Category)
         return;
     };
     for &q in &a.quests {
-        let ok = super::quests::decode(arc, q).is_some();
+        let ok = super::quests::decode(arc, q).is_some_and(|p| !p.chain().is_empty());
         c.add(ok, || model.name(q).unwrap_or("?").to_string());
     }
 }
@@ -92,7 +92,8 @@ fn check_conversations(arc: &CascArchive, model: &DataModel, act: u8, c: &mut Ca
         return;
     };
     for conv in super::quests::act_conversations(arc, model, &a.quests) {
-        let ok = super::quests::decode_conversation(arc, conv).is_some();
+        let ok = super::quests::decode_conversation(arc, conv)
+            .is_some_and(|p| p.lines.iter().any(|l| !l.texts.is_empty()));
         c.add(ok, || model.name(conv).unwrap_or("?").to_string());
     }
 }

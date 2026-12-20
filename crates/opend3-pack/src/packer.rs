@@ -269,6 +269,56 @@ impl PackRuntime {
     }
 }
 
+/// Development shortcut: rebuild only the story (quests, conversations, story NPCs and
+/// gizmos) of an existing pack from the CASC data, leaving meshes, textures and audio as
+/// they are. New voice clips are not added; run a full pack for those.
+pub fn refresh_story<P: AsRef<Path>>(
+    casc_dir: P,
+    out_dir: P,
+    opts: &PackOptions,
+) -> Result<String, String> {
+    let arc = CascArchive::open(casc_dir.as_ref(), opts.locale.as_deref())
+        .map_err(|e| format!("failed to open CASC archive: {e}"))?;
+    let pack = PackRuntime::try_open(out_dir.as_ref())?
+        .ok_or_else(|| "--story-only needs an existing pack in --out".to_string())?;
+    let pack_dir = find_pack_dir(out_dir.as_ref()).ok_or("pack dir not found")?;
+    let model = crate::model::DataModel::build(&arc);
+    let graph = model.area_graph(&opts.acts);
+    let content =
+        crate::model::content::build_content(&arc, &model, &graph, opts.monsters_per_area);
+    let story = crate::model::story::build_story(&arc, &model, &graph, &content, &opts.acts);
+    let mut apps = BTreeMap::new();
+    let mut clips = BTreeSet::new();
+    let mut aset_cache = HashMap::new();
+    let (npcs, gizmos) = crate::catalog::story_actors_to_packed(
+        &arc,
+        &story,
+        pack.world.areas(),
+        &mut apps,
+        &mut clips,
+        &mut aset_cache,
+    );
+    let mut catalog = pack.catalog;
+    catalog.set_town_npcs(&npcs);
+    catalog.set_gizmos(&gizmos);
+    catalog.set_story(&story.story);
+    catalog
+        .write_to_file(pack_dir.join(PACK_CATALOG_FILE))
+        .map_err(|e| format!("failed to write {PACK_CATALOG_FILE}: {e}"))?;
+    let st = &story.stats;
+    Ok(format!(
+        "story: {} quests, {} steps, {}/{} objectives bound ({} scripted), {} conversations, {} NPCs, {} gizmos",
+        st.quests,
+        st.steps,
+        st.concrete,
+        st.objectives,
+        st.scripted,
+        st.conversations,
+        npcs.len(),
+        gizmos.len()
+    ))
+}
+
 /// Compile a read-only CASC installation into `<out_dir>/.opend3/`.
 pub fn build_pack<P: AsRef<Path>>(
     casc_dir: P,
@@ -525,6 +575,36 @@ pub fn build_pack<P: AsRef<Path>>(
         t_content.elapsed().as_secs_f32()
     );
     cat_summary.catalog.set_monster_meta(&monster_meta);
+
+    let t_story = Instant::now();
+    let story = crate::model::story::build_story(&arc, &model, &built.graph, &content, &opts.acts);
+    let (story_npcs, story_gizmos) = crate::catalog::story_actors_to_packed(
+        &arc,
+        &story,
+        &areas,
+        &mut needed_apps,
+        &mut needed_clips,
+        &mut aset_cache,
+    );
+    cat_summary.npc_count = story_npcs.len();
+    cat_summary.catalog.set_town_npcs(&story_npcs);
+    cat_summary.catalog.set_gizmos(&story_gizmos);
+    cat_summary.catalog.set_story(&story.story);
+    let st = &story.stats;
+    eprintln!(
+        "Pack: story from data: {} quests, {} steps, {}/{} objectives bound ({} scripted), {} conversations ({} lines, {} voiced), {} NPCs, {} gizmos in {:.2}s",
+        st.quests,
+        st.steps,
+        st.concrete,
+        st.objectives,
+        st.scripted,
+        st.conversations,
+        st.lines,
+        st.voiced_lines,
+        story_npcs.len(),
+        story_gizmos.len(),
+        t_story.elapsed().as_secs_f32()
+    );
 
     if opts.mode == PackMode::Full {
         let mut extra = 0usize;
@@ -828,7 +908,7 @@ pub fn build_pack<P: AsRef<Path>>(
         .map_err(|e| format!("failed to write {PACK_CATALOG_FILE}: {e}"))?;
 
     let t_aud = Instant::now();
-    let audio_assets = collect_core_audio(&arc);
+    let audio_assets = collect_core_audio(&arc, &story.voices);
     let audio_count = audio_assets.len();
     let audio_bytes = write_audio_pack(pack_dir.join(PACK_AUDIO_FILE), &audio_assets)
         .map_err(|e| format!("failed to write {PACK_AUDIO_FILE}: {e}"))?;

@@ -5,6 +5,7 @@ mod audio;
 mod coverage_cmd;
 mod coverage_cmd_dump;
 mod missing_data;
+mod story_test;
 mod ui;
 mod video;
 mod world;
@@ -76,7 +77,8 @@ fn usage() -> ! {
            --test-skills         Run headless 7-class skill/affix smoke test and exit\n\
            --test-skills-all     Exercise every catalog active skill & rune across all 7 classes\n\
            --test-props          Test destructibles, chests, shrines & all 8 monster behaviors\n\
-           --test-quest          Run headless Act I quest chain + 3-phase Skeleton King smoke test\n\
+           --test-quest          Play the first data quest step that asks for a boss: wave, 3-phase boss, reward, save\n\
+           --test-story          Drive every packed quest (or `--act N`) through its data steps headlessly\n\
            --test-audio          Decode every packed SFX/BGM clip and verify non-silent PCM\n\
            --test-video          Decode sample cutscene frames + audio from video.od3vid\n\
            --test-drlg           Run headless seeded DRLG generation & NavMesh connectivity test\n\
@@ -142,6 +144,8 @@ pub(crate) struct Opts {
     pub(crate) test_skills_all: bool,
     pub(crate) test_props: bool,
     pub(crate) test_quest: bool,
+    pub(crate) test_story: bool,
+    pub(crate) story_only: bool,
     pub(crate) test_audio: bool,
     pub(crate) test_video: bool,
     pub(crate) test_drlg: bool,
@@ -218,6 +222,8 @@ fn parse_opts(args: &[String]) -> Opts {
             "--test-skills-all" => o.test_skills_all = true,
             "--test-props" => o.test_props = true,
             "--test-quest" => o.test_quest = true,
+            "--test-story" => o.test_story = true,
+            "--story-only" => o.story_only = true,
             "--test-audio" => o.test_audio = true,
             "--test-video" => o.test_video = true,
             "--test-drlg" => o.test_drlg = true,
@@ -339,6 +345,7 @@ fn main() {
                 || opts.test_skills_all
                 || opts.test_props
                 || opts.test_quest
+                || opts.test_story
                 || opts.test_audio
                 || opts.test_video
                 || opts.test_drlg
@@ -476,6 +483,11 @@ fn run_pack(data: &str, opts: &Opts) -> Result<(), String> {
         po.acts = acts.clone();
     }
 
+    if opts.story_only {
+        let msg = opend3_pack::packer::refresh_story(data, out, &po)?;
+        println!("PASS pack --story-only -> {out} | {msg}");
+        return Ok(());
+    }
     let report = build_pack(data, out, &po)?;
     let m = &report.manifest;
     println!(

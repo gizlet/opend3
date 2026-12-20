@@ -14,9 +14,9 @@ use opend3_formats::NAV_CELL_SIZE;
 use opend3_pack::preset::resolve_hero_appearance_sno;
 use opend3_pack::{
     npc_role, portal_kind, PackRuntime, PackedAnimClip, PackedAreaLight, PackedAreaWeather,
-    PackedBossDef, PackedDialogue, PackedDrlgPoolTile, PackedGizmo, PackedHeroAnims,
-    PackedItemTemplate, PackedMonsterArchetype, PackedPortal, PackedTownNpc, PackedWorldNode,
-    ANIM_IDLE, ANIM_SLOT_COUNT,
+    PackedBossDef, PackedDrlgPoolTile, PackedGizmo, PackedHeroAnims, PackedItemTemplate,
+    PackedMonsterArchetype, PackedPortal, PackedTownNpc, PackedWorldNode, ANIM_IDLE,
+    ANIM_SLOT_COUNT,
 };
 use opend3_render::hud::MINIMAP_SIZE;
 use opend3_render::math::{
@@ -34,12 +34,13 @@ use opend3_sim::combat::{
 };
 use opend3_sim::drlg::{generate_dungeon, verify_nav_connected, DrlgTileDef};
 use opend3_sim::items::{DropKind, EquipSlot, Inventory, ItemRarity, ItemTemplate};
-use opend3_sim::quest::{filter_dialogue_for_class, LoreEntry, QuestEvent, QuestLog};
+use opend3_sim::quest::{LoreEntry, QuestEvent, QuestLog};
 use opend3_sim::save::{SaveData, DEFAULT_SAVE_FILE, SAVE_FORMAT_VERSION};
 use opend3_sim::skills::{
     rune_modifier, synthesize_skill_spec, HeroClass, PassiveSpec, SkillEffect, SkillSpec,
     ACTIVE_SKILL_SLOTS,
 };
+use opend3_sim::story::{SpawnRequest, Story};
 use opend3_sim::{NavTile, NavWorld};
 
 use crate::audio::{verify_audio_pack, GameAudio};
@@ -94,10 +95,10 @@ struct PropInstance {
     phase_offset: f32,
 }
 
-struct AreaMeta {
+pub(crate) struct AreaMeta {
     area_id: String,
     area_title: String,
-    spawn_hint: Option<[f32; 2]>,
+    pub(crate) spawn_hint: Option<[f32; 2]>,
     default_yaw: f32,
     default_pitch: f32,
     default_dist: f32,
@@ -105,7 +106,7 @@ struct AreaMeta {
     tile_apps_meta: Vec<(i32, f32, f32)>,
     props: Vec<PropInstance>,
     portals: Vec<PackedPortal>,
-    nav: NavWorld,
+    pub(crate) nav: NavWorld,
 }
 
 fn canonical_area(name: &str) -> String {
@@ -135,7 +136,7 @@ fn role_from_u8(v: u8) -> SceneRole {
     }
 }
 
-fn prepare_area_with_seed(
+pub(crate) fn prepare_area_with_seed(
     source: &WorldSource,
     area_name: &str,
     no_props: bool,
@@ -185,7 +186,7 @@ fn prepare_area_with_seed(
                     .collect()
             };
             for (ni, npc) in pack.catalog.town_npcs().into_iter().enumerate() {
-                if npc.area_id == area.id && npc.app_sno > 0 {
+                if npc.area_id == area.id && npc.app_sno > 0 && npc.pos[0].is_finite() {
                     props.push(PropInstance {
                         app_sno: npc.app_sno,
                         model: from_quat_pos_scale(rotation_z(npc.yaw), npc.pos, 1.0),
@@ -197,7 +198,7 @@ fn prepare_area_with_seed(
                 }
             }
             for gz in pack.catalog.gizmos() {
-                if gz.area_id == area.id && gz.app_sno > 0 {
+                if gz.area_id == area.id && gz.app_sno > 0 && gz.pos[0].is_finite() {
                     props.push(PropInstance {
                         app_sno: gz.app_sno,
                         model: from_quat_pos_scale(rotation_z(0.0), gz.pos, 1.0),
@@ -554,7 +555,7 @@ fn load_area_from_meta(
     renderer: &mut Renderer,
     gpu: &mut GfxDevice,
     opts: &Opts,
-    meta: AreaMeta,
+    mut meta: AreaMeta,
     existing_hero: Option<HeroSim>,
     skin_templates: &mut HashMap<i32, SkinTemplate>,
     clips: &mut HashMap<(i32, i32), PackedAnimClip>,
@@ -567,6 +568,35 @@ fn load_area_from_meta(
         .find_spawn(meta.spawn_hint)
         .ok_or_else(|| "no walkable spawn square".to_string())?;
     let mut world = CombatWorld::new(meta.nav, meta.area_id.clone(), spawn, existing_hero);
+    if let WorldSource::Pack(pack) = source {
+        let mut npcs = pack.catalog.town_npcs();
+        let mut gizmos = pack.catalog.gizmos();
+        place_unanchored(&mut npcs, &mut gizmos, &world.area_id, &world.nav, spawn);
+        for (ni, npc) in npcs.iter().enumerate() {
+            if npc.area_id == world.area_id && npc.app_sno > 0 && npc.placed_at_runtime() {
+                meta.props.push(PropInstance {
+                    app_sno: npc.app_sno,
+                    model: from_quat_pos_scale(rotation_z(npc.yaw), npc.pos, 1.0),
+                    pos: npc.pos,
+                    has_shadow: true,
+                    idle_anim_sno: npc.idle_anim_sno,
+                    phase_offset: (ni as f32) * 0.9,
+                });
+            }
+        }
+        for gz in &gizmos {
+            if gz.area_id == world.area_id && gz.app_sno > 0 && gz.placed_at_runtime() {
+                meta.props.push(PropInstance {
+                    app_sno: gz.app_sno,
+                    model: from_quat_pos_scale(rotation_z(0.0), gz.pos, 1.0),
+                    pos: gz.pos,
+                    has_shadow: true,
+                    idle_anim_sno: -1,
+                    phase_offset: 0.0,
+                });
+            }
+        }
+    }
     let flags = crate::areas::dir().flags(&world.area_id);
     world.set_safe(flags.safe);
     world.area_outdoor = flags.outdoor;
@@ -779,7 +809,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         town_npcs,
         hero_anims_map,
         power_names,
-        dialogues,
+        story,
         lore_entries,
         all_bosses,
         gizmos,
@@ -813,11 +843,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     .map(|h| (h.hero_id.clone(), h))
                     .collect::<HashMap<String, PackedHeroAnims>>(),
                 pnames,
-                pack.catalog
-                    .dialogues()
-                    .into_iter()
-                    .map(|d| (d.id.clone(), d))
-                    .collect::<HashMap<String, PackedDialogue>>(),
+                pack.catalog.story(),
                 pack.catalog
                     .lore()
                     .into_iter()
@@ -842,7 +868,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             Vec::new(),
             HashMap::new(),
             HashMap::new(),
-            HashMap::new(),
+            Story::default(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -852,6 +878,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             Vec::new(),
         ),
     };
+    let town_npcs_base = town_npcs.clone();
+    let gizmos_base = gizmos.clone();
+    let mut town_npcs = town_npcs;
+    let mut gizmos = gizmos;
     let mut boss_def = crate::areas::dir()
         .boss(&all_bosses, &canonical_area(&start_area))
         .cloned();
@@ -1032,6 +1062,19 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         return Ok(());
     }
 
+    if opts.test_story {
+        return crate::story_test::run_story_test(
+            &source,
+            &story,
+            &all_bosses,
+            &town_npcs,
+            &gizmos,
+            opts.act,
+            opts.drlg_seed,
+            &canonical_area(&start_area),
+        );
+    }
+
     if opts.test_quest {
         if monster_stats.is_empty() {
             return Err("--test-quest requires a packed `.opend3/` dataset".into());
@@ -1044,15 +1087,45 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         world.item_templates = item_templates;
         world.exp_table = exp_table;
         world.hero.refresh_skill_names(&power_names);
-        let r = world.run_quest_boss_smoke(&monster_stats)?;
+        // Walk the story from data until a step wants a packed boss killed.
+        let mut qlog = QuestLog::new(story.clone());
+        let mut boss = None;
+        for _ in 0..4096 {
+            if let Some(id) = qlog.wants_boss_in_area(qlog.step_area()) {
+                if let Some(b) = all_bosses.iter().find(|b| b.id == id) {
+                    boss = Some(b.clone());
+                    break;
+                }
+            }
+            if qlog.all_done() || qlog.force_complete_step().is_none() {
+                break;
+            }
+        }
+        let b =
+            boss.ok_or_else(|| "no quest step in the pack asks for a packed boss".to_string())?;
+        let quest = qlog
+            .active_quest()
+            .map(|q| q.title.clone())
+            .unwrap_or_default();
+        let spawn = opend3_sim::combat::BossSpawn {
+            id: b.id.clone(),
+            name: b.name.clone(),
+            max_hp: b.max_hp,
+            damage: b.damage,
+            radius: b.radius,
+            scale: b.scale,
+            xp: b.xp,
+        };
+        let r = world.run_quest_boss_smoke(&monster_stats, &mut qlog, &spawn)?;
         println!(
-            "PASS --test-quest | kills={} boss_phases=0b{:03b} reward=`{}` gold={} completed={} dialogues={} lore={}",
+            "PASS --test-quest | quest=`{quest}` boss=`{}` kills={} boss_phases=0b{:03b} reward=`{}` gold={} completed={} conversations={} lore={}",
+            b.id,
             r.kills,
             r.boss_phases_mask,
             r.reward_name,
             r.gold,
             r.completed_count,
-            dialogues.len(),
+            story.conversations.len(),
             lore_entries.len()
         );
         return Ok(());
@@ -1441,10 +1514,23 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     world.hero.default_weapon_app_sno = hero_weapon_sno;
     world.hero.recompute_stats(&world.exp_table);
     world.hero.hp = world.hero.max_hp;
-    let mut qlog = QuestLog::new();
+    let mut qlog = QuestLog::new(story.clone());
     qlog.lore = lore_entries;
     if let Some(ref sv) = loaded_save {
         qlog.restore_completed(&sv.completed_quests);
+    }
+    if let Some(b) = quest_boss(&qlog, &all_bosses, &world.area_id) {
+        boss_def = Some(b);
+    }
+    place_unanchored(
+        &mut town_npcs,
+        &mut gizmos,
+        &world.area_id,
+        &world.nav,
+        world.hero.pos,
+    );
+    if let Some(ev) = qlog.on_enter_area(&world.area_id) {
+        handle_quest_event(&mut world, ev);
     }
     if let (WorldSource::Pack(pack), Some(ref bd)) = (&source, &boss_def) {
         if opts.spawn_boss || qlog.wants_boss_in_area(&world.area_id).is_some() {
@@ -1645,12 +1731,11 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         world.hero.skill_runes[3] = 2;
         world.not_ready_msg = Some(("该技能尚未就绪。".to_string(), 1.3));
         if world.active_boss().is_some() {
-            world.show_voice_banner(
-                "骷髅王李奥瑞克",
-                "menu:npc_sking",
-                "愚蠢的凡人！你们竟敢踏入我的王座殿堂？",
-                8.0,
-            );
+            let bname = boss_def
+                .as_ref()
+                .map(|b| b.name.clone())
+                .unwrap_or_default();
+            world.show_voice_banner(&bname, "", &area_gpu.area_title, 8.0);
             if let Some(b) = world.active_boss() {
                 let bp = b.pos;
                 world.popups.push(opend3_sim::combat::DamagePopup {
@@ -1768,12 +1853,12 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 ui.cursor = world_map_cursor(&ui, &world.area_id);
             }
             if p == UiPanel::Dialogue {
-                let cid = if opts.spawn_boss {
-                    "sk_taunt"
-                } else {
-                    "leah_intro"
-                };
-                let lines = build_dialogue_lines(&dialogues, cid, world.hero.class);
+                let conv = qlog
+                    .first_talk_conversation()
+                    .or_else(|| qlog.story.conversations.first().map(|c| c.sno));
+                let lines = conv
+                    .map(|c| conv_lines(&qlog.story, c, world.hero.class, &town_npcs))
+                    .unwrap_or_default();
                 qlog.start_dialogue(lines, None);
             }
         }
@@ -2032,7 +2117,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                                 qlog.close_dialogue();
                                 if let Some(npc_id) = qlog.pending_talk_npc.take() {
                                     if let Some(ev) = qlog.on_talk_npc(&npc_id) {
-                                        if handle_quest_event(&mut world, ev, boss_def.as_ref()) {
+                                        if handle_quest_event(&mut world, ev) {
                                             silent_save = true;
                                         }
                                     }
@@ -2198,7 +2283,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                         qlog.close_dialogue();
                         if let Some(npc_id) = qlog.pending_talk_npc.take() {
                             if let Some(ev) = qlog.on_talk_npc(&npc_id) {
-                                if handle_quest_event(&mut world, ev, boss_def.as_ref()) {
+                                if handle_quest_event(&mut world, ev) {
                                     silent_save = true;
                                 }
                             }
@@ -2380,7 +2465,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 world.summons.clear();
                 world.drops.clear();
                 let saved_lore = std::mem::take(&mut qlog.lore);
-                qlog = QuestLog::new();
+                qlog = QuestLog::new(story.clone());
                 qlog.lore = saved_lore;
                 ui.has_save = false;
                 ui.confirm_new_game = false;
@@ -2421,7 +2506,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                         ui.close();
                         if let Some(npc_id) = qlog.pending_talk_npc.take() {
                             if let Some(ev) = qlog.on_talk_npc(&npc_id) {
-                                if handle_quest_event(&mut world, ev, boss_def.as_ref()) {
+                                if handle_quest_event(&mut world, ev) {
                                     silent_save = true;
                                 }
                             }
@@ -2538,21 +2623,29 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     WorldSource::Casc(_) => None,
                 };
                 match npc.role {
-                    npc_role::BLACKSMITH => {
-                        audio.play_voice_key("voice_blacksmith_tristram", aud_pack);
-                        ui.open(UiPanel::Blacksmith, &mut world);
-                    }
+                    npc_role::BLACKSMITH => ui.open(UiPanel::Blacksmith, &mut world),
                     npc_role::MERCHANT => ui.open(UiPanel::Merchant, &mut world),
                     npc_role::QUEST_GIVER => {
-                        let cid = qlog.dialogue_id_for_npc(&npc.id);
-                        let lines = build_dialogue_lines(&dialogues, cid, world.hero.class);
-                        if let Some(vk) = qlog
-                            .start_dialogue(lines, Some(npc.id.clone()))
-                            .map(str::to_string)
-                        {
-                            audio.play_voice_key(&vk, aud_pack);
+                        let quest_conv = qlog.talk_conversation(&npc.id);
+                        let conv = quest_conv.or_else(|| qlog.idle_conversation(&npc.id));
+                        let lines = conv
+                            .map(|c| conv_lines(&qlog.story, c, world.hero.class, &town_npcs))
+                            .unwrap_or_default();
+                        let talk = quest_conv.map(|_| npc.id.clone());
+                        if lines.is_empty() {
+                            if let Some(id) = talk {
+                                if let Some(ev) = qlog.on_talk_npc(&id) {
+                                    if handle_quest_event(&mut world, ev) {
+                                        silent_save = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            if let Some(vk) = qlog.start_dialogue(lines, talk).map(str::to_string) {
+                                audio.play_voice_key(&vk, aud_pack);
+                            }
+                            ui.open(UiPanel::Dialogue, &mut world);
                         }
-                        ui.open(UiPanel::Dialogue, &mut world);
                     }
                     _ => {}
                 }
@@ -2568,7 +2661,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     [1.0, 0.88, 0.42, 1.0],
                 );
                 if let Some(ev) = qlog.on_interact_gizmo(&gid) {
-                    if handle_quest_event(&mut world, ev, boss_def.as_ref()) {
+                    if handle_quest_event(&mut world, ev) {
                         silent_save = true;
                     }
                 }
@@ -2629,13 +2722,17 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                             &mut weapon_apps,
                         );
                         let next_is_town = crate::areas::dir().flags(&next_canon).safe;
-                        boss_def = crate::areas::dir().boss(&all_bosses, &next_canon).cloned();
-                        let need_boss = qlog.wants_boss_in_area(&next_canon).is_some();
+                        let quest_b = quest_boss(&qlog, &all_bosses, &next_canon);
+                        let need_boss = quest_b.is_some();
+                        boss_def = quest_b.or_else(|| {
+                            crate::areas::dir().boss(&all_bosses, &next_canon).cloned()
+                        });
                         let next_allowed = crate::areas::dir().allowed_monsters(&next_canon);
+                        let quest_wave = !qlog.pending_spawns(&next_canon).is_empty();
                         if let WorldSource::Pack(pack) = &source {
-                            if !next_is_town || need_boss {
-                                let subset =
-                                    filter_archetypes(pack.world.monsters(), &next_allowed);
+                            if !next_is_town || need_boss || quest_wave {
+                                let pool = area_monster_pool(pack, &next_canon);
+                                let subset = filter_archetypes(pack.world.monsters(), &pool);
                                 ensure_combat_skins_loaded(
                                     pack,
                                     &source,
@@ -2688,10 +2785,36 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                                 if let Some(ref sp) = save_path {
                                     let _ = write_hero_save(sp, &world, &qlog, audio.is_muted());
                                 }
-                                if need_boss {
-                                    spawn_configured_boss(&mut world, boss_def.as_ref());
+                                place_unanchored(
+                                    &mut town_npcs,
+                                    &mut gizmos,
+                                    &world.area_id,
+                                    &world.nav,
+                                    world.hero.pos,
+                                );
+                                for (n, b) in town_npcs.iter_mut().zip(&town_npcs_base) {
+                                    if n.area_id != world.area_id && !b.pos[0].is_finite() {
+                                        n.pos = b.pos;
+                                    }
+                                }
+                                for (g, b) in gizmos.iter_mut().zip(&gizmos_base) {
+                                    if g.area_id != world.area_id && !b.pos[0].is_finite() {
+                                        g.pos = b.pos;
+                                    }
                                 }
                                 announce_area(&mut world, &area_gpu.area_title);
+                                if let Some(ev) = qlog.on_enter_area(&world.area_id) {
+                                    if handle_quest_event(&mut world, ev) {
+                                        if let Some(ref sp) = save_path {
+                                            let _ = write_hero_save(
+                                                sp,
+                                                &world,
+                                                &qlog,
+                                                audio.is_muted(),
+                                            );
+                                        }
+                                    }
+                                }
                                 particles.clear();
                                 prewarm_particles(
                                     &mut particles,
@@ -2802,44 +2925,85 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         perf_sim_ms += t_sim0.elapsed().as_secs_f32() * 1000.0;
 
         let rk = std::mem::take(&mut world.recent_kills);
-        if let Some(ev) = qlog.on_kill_monster(rk) {
-            if handle_quest_event(&mut world, ev, boss_def.as_ref()) {
+        let mut quest_events = Vec::new();
+        let here = world.area_id.clone();
+        if let Some(ev) = qlog.on_kill_monster(&here, rk) {
+            quest_events.push(ev);
+        }
+        for bid in std::mem::take(&mut world.boss_defeated_ids) {
+            if let Some(ev) = qlog.on_defeat_boss(&bid) {
+                quest_events.push(ev);
+            }
+        }
+        if !ui.is_open() {
+            let scripted_conv = qlog.scripted_conversation();
+            if let Some(ev) = qlog.tick(&here, dt) {
+                if let Some(c) = scripted_conv {
+                    let lines = conv_lines(&qlog.story, c, world.hero.class, &town_npcs);
+                    if let Some(l) = lines.first() {
+                        let aud_pack = match &source {
+                            WorldSource::Pack(pack) => pack.audio.as_ref(),
+                            WorldSource::Casc(_) => None,
+                        };
+                        if !l.voice_key.is_empty() {
+                            audio.play_voice_key(&l.voice_key, aud_pack);
+                        }
+                        world.show_voice_banner(&l.speaker, "", &l.text, 5.0);
+                    }
+                }
+                quest_events.push(ev);
+            }
+        }
+        for ev in quest_events {
+            if handle_quest_event(&mut world, ev) {
                 if let Some(ref sp) = save_path {
                     let _ = write_hero_save(sp, &world, &qlog, audio.is_muted());
                     ui.has_save = true;
                 }
             }
         }
-        let defeated = std::mem::take(&mut world.boss_defeated_ids);
-        for bid in defeated {
-            if let Some(ev) = qlog.on_defeat_boss(&bid) {
-                if handle_quest_event(&mut world, ev, boss_def.as_ref()) {
-                    if let Some(ref sp) = save_path {
-                        let _ = write_hero_save(sp, &world, &qlog, audio.is_muted());
-                        ui.has_save = true;
+        if let WorldSource::Pack(pack) = &source {
+            for req in qlog.take_spawns(&here) {
+                match req {
+                    SpawnRequest::Actor(id) => {
+                        if let Some(b) = all_bosses.iter().find(|b| b.id == id) {
+                            boss_def = Some(b.clone());
+                            ensure_combat_skins_loaded(
+                                pack,
+                                &source,
+                                &mut renderer,
+                                &mut gpu,
+                                &[],
+                                Some(b),
+                                true,
+                                &mut skin_templates,
+                                &mut clips,
+                                &mut weapon_apps,
+                                view_max_tex,
+                            );
+                            spawn_configured_boss(&mut world, Some(b));
+                        } else if let Some(idx) =
+                            pack.world.monsters().iter().position(|m| m.id == id)
+                        {
+                            world.spawn_wave_filtered(&monster_stats, &[idx], 1);
+                        }
+                    }
+                    SpawnRequest::Wave(n) => {
+                        let pool = area_monster_pool(pack, &here);
+                        world.spawn_wave_filtered(&monster_stats, &pool, n as usize);
                     }
                 }
             }
         }
-        if world.pending_boss_phase_event.take() == Some(1) {
-            let lines = build_dialogue_lines(&dialogues, "sk_taunt", world.hero.class);
-            let taunt_text = lines
-                .first()
-                .map(|l| l.text.clone())
-                .unwrap_or_else(|| "愚蠢的凡人！你们竟敢踏入李奥瑞克王的领地？".to_string());
-            if let Some(vk) = lines
-                .first()
-                .map(|l| l.voice_key.clone())
-                .filter(|k| !k.is_empty())
-            {
-                let aud_pack = match &source {
-                    WorldSource::Pack(pack) => pack.audio.as_ref(),
-                    WorldSource::Casc(_) => None,
-                };
-                audio.play_voice_key(&vk, aud_pack);
+        if let Some(phase) = world.pending_boss_phase_event.take() {
+            if let Some(b) = world.active_boss() {
+                let _ = b;
+                let name = boss_def
+                    .as_ref()
+                    .map(|d| d.name.clone())
+                    .unwrap_or_default();
+                world.show_voice_banner(&name, "", format!("进入第 {} 阶段", phase + 1), 4.0);
             }
-            // Non-blocking Switch-style NPC voice banner so boss combat stays uninterrupted!
-            world.show_voice_banner("骷髅王李奥瑞克", "menu:npc_sking", taunt_text, 6.2);
         }
 
         let reveal_cell = (
@@ -5660,35 +5824,6 @@ fn find_nearby_gizmo<'a>(
     best
 }
 
-fn build_dialogue_lines(
-    dialogues: &HashMap<String, PackedDialogue>,
-    conv_id: &str,
-    class: HeroClass,
-) -> Vec<opend3_sim::quest::DialogueLine> {
-    if let Some(d) = dialogues.get(conv_id) {
-        let lines = filter_dialogue_for_class(
-            d.lines.iter().map(|l| {
-                (
-                    l.speaker.as_str(),
-                    l.class_filter.as_str(),
-                    l.text.as_str(),
-                    l.voice_key.as_str(),
-                )
-            }),
-            class,
-            || {},
-        );
-        if !lines.is_empty() {
-            return lines;
-        }
-    }
-    vec![opend3_sim::quest::DialogueLine {
-        speaker: "向导".into(),
-        text: "请依照右侧任务追踪继续推进。".into(),
-        voice_key: String::new(),
-    }]
-}
-
 /// Area-entry banner with the area's localized title from data.
 fn announce_area(world: &mut CombatWorld, title: &str) {
     if !title.is_empty() {
@@ -5705,51 +5840,15 @@ fn spawn_configured_boss(world: &mut CombatWorld, boss_def: Option<&PackedBossDe
     }
 }
 
-fn handle_quest_event(
-    world: &mut CombatWorld,
-    ev: QuestEvent,
-    boss_def: Option<&PackedBossDef>,
-) -> bool {
+fn handle_quest_event(world: &mut CombatWorld, ev: QuestEvent) -> bool {
     match ev {
         QuestEvent::StepAdvanced {
-            next_step_id,
-            next_step_title,
-            should_spawn_boss,
-            ..
+            quest_title,
+            step_title,
         } => {
             world.sound_events.push(SoundEvent::QuestUpdate);
-            world.push_toast(
-                format!("任务更新：{next_step_title}"),
-                [1.0, 0.88, 0.38, 1.0],
-            );
-            if next_step_id == "talk_leah" {
-                world.show_voice_banner_voiced(
-                    "拉姆福德队长",
-                    "menu:npc_blacksmith",
-                    "我从没见过这么英勇的战士！守卫，打开大门！莉娅就在新崔斯特姆。",
-                    "voice_rumford_open",
-                    6.2,
-                );
-            } else if next_step_id == "activate_seal" || next_step_id == "defeat_sk" {
-                world.show_voice_banner_voiced(
-                    "迪卡·凯恩",
-                    "menu:npc_cain",
-                    next_step_title,
-                    "voice_cain_sk_quest",
-                    5.2,
-                );
-            } else {
-                world.show_voice_banner_voiced(
-                    "莉亚",
-                    "menu:npc_leah",
-                    next_step_title,
-                    "voice_leah_intro_1",
-                    5.0,
-                );
-            }
-            if should_spawn_boss.is_some() && world.area_id == "cathedral" {
-                spawn_configured_boss(world, boss_def);
-            }
+            world.push_toast(format!("任务更新：{step_title}"), [1.0, 0.88, 0.38, 1.0]);
+            world.show_voice_banner(&quest_title, "", &step_title, 4.5);
             false
         }
         QuestEvent::QuestCompleted {
@@ -5770,6 +5869,97 @@ fn handle_quest_event(
             true
         }
     }
+}
+
+/// Boss the active quest step wants killed in `area_id`, if packed.
+fn quest_boss(qlog: &QuestLog, bosses: &[PackedBossDef], area_id: &str) -> Option<PackedBossDef> {
+    let id = qlog.wants_boss_in_area(area_id)?;
+    bosses.iter().find(|b| b.id == id).cloned()
+}
+
+/// Monster kinds for quest waves in `area_id`: the area's own, else the nearest area's
+/// by graph links and portals (towns borrow from the wilds next to them).
+pub(crate) fn area_monster_pool(pack: &PackRuntime, area_id: &str) -> Vec<usize> {
+    let dir = crate::areas::dir();
+    let portals = pack.catalog.portals();
+    let mut seen = vec![area_id.to_string()];
+    let mut frontier = vec![area_id.to_string()];
+    for _ in 0..6 {
+        let mut next = Vec::new();
+        for a in &frontier {
+            let own = dir.allowed_monsters(a);
+            if !own.is_empty() {
+                return own;
+            }
+            let linked = dir.node(a).map(|n| n.links.clone()).unwrap_or_default();
+            let through_portals = portals
+                .iter()
+                .filter(|p| &p.from_area == a || &p.to_area == a)
+                .map(|p| {
+                    if &p.from_area == a {
+                        p.to_area.clone()
+                    } else {
+                        p.from_area.clone()
+                    }
+                });
+            for other in linked.into_iter().chain(through_portals) {
+                if !seen.contains(&other) {
+                    seen.push(other.clone());
+                    next.push(other);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    Vec::new()
+}
+
+/// Where a story actor without a marker position (stitched areas) stands: around the
+/// arrival point.
+fn unanchored_pos(nav: &NavWorld, spawn: [f32; 3], k: usize) -> [f32; 3] {
+    let ang = k as f32 * 1.3;
+    let hint = [spawn[0] + 9.0 * ang.cos(), spawn[1] + 9.0 * ang.sin()];
+    nav.find_spawn(Some(hint)).unwrap_or(spawn)
+}
+
+pub(crate) fn place_unanchored(
+    npcs: &mut [PackedTownNpc],
+    gizmos: &mut [PackedGizmo],
+    area_id: &str,
+    nav: &NavWorld,
+    spawn: [f32; 3],
+) {
+    for (k, n) in npcs.iter_mut().enumerate() {
+        if n.area_id == area_id && n.placed_at_runtime() {
+            n.pos = unanchored_pos(nav, spawn, k);
+        }
+    }
+    for (k, g) in gizmos.iter_mut().enumerate() {
+        if g.area_id == area_id && g.placed_at_runtime() {
+            g.pos = unanchored_pos(nav, spawn, k + 64);
+        }
+    }
+}
+
+/// A conversation's lines for the hero's class, with speakers named from the NPC list.
+pub(crate) fn conv_lines(
+    story: &Story,
+    conv: i32,
+    class: HeroClass,
+    npcs: &[PackedTownNpc],
+) -> Vec<opend3_sim::quest::DialogueLine> {
+    let Some(c) = story.conversation(conv) else {
+        return Vec::new();
+    };
+    opend3_sim::story::dialogue_lines(c, class, class.name_zh(), |id| {
+        npcs.iter()
+            .find(|n| n.id == id)
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| id.to_string())
+    })
 }
 
 fn world_map_cursor(ui: &UiState, area_id: &str) -> usize {

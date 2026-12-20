@@ -11,3 +11,4 @@ publish.workspace = true
 flate2.workspace = true
 game-kit-pack.workspace = true
 opend3-formats.workspace = true
+opend3-sim.workspace = true

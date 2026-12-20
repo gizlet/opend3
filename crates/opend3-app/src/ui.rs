@@ -793,16 +793,16 @@ pub fn draw_world_overlays(
 
     // Borderless Switch/Console-style Quest Tracker on mid-left (with purple progress bar)
     if !hide_labels {
-        if let Some(ref q) = qlog.active {
-            if let Some(step) = q.current_step() {
+        if let Some(q) = qlog.active_quest() {
+            if let Some(step) = qlog.current_step() {
                 let qx = 14.0 * scale;
                 let qy = (sh * 0.20).clamp(52.0 * scale, 132.0 * scale);
                 let qx_w = (158.0 * scale).min(sw * 0.28);
                 let qsc = scale * 0.68;
-                let body = step.progress_label();
-                let hint = format!("位置：{}", step.hint_area);
-                let frac =
-                    ((q.step_idx as f32 + 0.35) / q.steps.len().max(1) as f32).clamp(0.08, 1.0);
+                let body = qlog.step_label();
+                let hint = format!("位置：{}", area_title(&step.area));
+                let frac = ((qlog.step_index() as f32 + 0.35) / q.steps.len().max(1) as f32)
+                    .clamp(0.08, 1.0);
                 // Soft borderless gradient scrim (keeps 3D scene open like Switch HUD)
                 hud.rect(qx - 6.0, qy - 4.0, qx_w + 10.0, 74.0 * scale, [6, 5, 8, 94]);
                 hud.rect(qx - 6.0, qy - 4.0, 2.0, 74.0 * scale, [215, 174, 78, 185]);
@@ -1508,7 +1508,7 @@ pub fn draw_modal_panel(
             [248, 220, 118, 255],
         );
     } else if ui.panel == UiPanel::Quests && ui.tab == 0 {
-        if let Some(ref q) = qlog.active {
+        if let Some(q) = qlog.active_quest() {
             hud.text(
                 right_x + 8.0 * scale,
                 iy,
@@ -1521,18 +1521,23 @@ pub fn draw_modal_panel(
                 right_x + 8.0 * scale,
                 iy,
                 sc * 0.80,
-                &format!("奖励: +{} XP · {}G · 传奇装备", q.reward.xp, q.reward.gold),
+                &truncate_chars(&q.description, 40),
                 [255, 168, 68, 255],
             );
             iy += 16.0 * scale;
-            if let Some(step) = q.steps.get(ui.cursor).or_else(|| q.current_step()) {
+            if let Some(step) = q.steps.get(ui.cursor).or_else(|| qlog.current_step()) {
+                let label = if step.id == qlog.step_id {
+                    qlog.step_label()
+                } else {
+                    step.title.clone()
+                };
                 draw_wrapped_text(
                     hud,
                     right_x + 8.0 * scale,
                     iy,
                     right_w - 16.0 * scale,
                     sc * 0.82,
-                    &format!("目标: {}\n位置: {}", step.progress_label(), step.hint_area),
+                    &format!("目标: {}\n位置: {}", label, area_title(&step.area)),
                     [232, 226, 212, 255],
                 );
             }
@@ -1541,7 +1546,7 @@ pub fn draw_modal_panel(
                 right_x + 8.0 * scale,
                 iy,
                 sc * 0.90,
-                "第一幕主线已全部完成！",
+                "主线任务已全部完成！",
                 [132, 236, 158, 255],
             );
         }
@@ -2563,7 +2568,11 @@ fn draw_world_map(
     );
     hud.rect(mx + mw * 0.60, my + 12.0, 1.0, mh - 24.0, [74, 62, 44, 160]);
 
-    let q_hint = qlog.current_step().map_or("", |s| s.hint_area);
+    let q_hint_title = qlog
+        .current_step()
+        .map(|s| area_title(&s.area))
+        .unwrap_or_default();
+    let q_hint = q_hint_title.as_str();
     let has_dynamic = !ui.world_nodes.is_empty();
     let cols = if has_dynamic { 2usize } else { 1usize };
     let left_pad = 12.0 * scale;
@@ -2584,7 +2593,7 @@ fn draw_world_map(
             let by = top_y + r as f32 * (bh + gap_y);
             let sel = i == ui.cursor;
             let is_cur = world.area_id == node.id;
-            let has_q = q_hint.contains(node.title.trim_start_matches("新"));
+            let has_q = !q_hint.is_empty() && node.title == q_hint;
             let bg = if sel {
                 [68, 46, 22, 245]
             } else if is_cur {
@@ -2684,12 +2693,13 @@ fn draw_quest_steps_list(
 ) {
     let unit = sc / 0.72;
     let rh = 28.0 * unit;
-    if let Some(ref q) = qlog.active {
+    if let Some(q) = qlog.active_quest() {
+        let cur_idx = qlog.step_index();
         for (i, step) in q.steps.iter().enumerate() {
             let ry = y + i as f32 * (rh + 4.0);
             let sel = i == cursor;
-            let done = i < q.step_idx;
-            let cur = i == q.step_idx;
+            let done = i < cur_idx;
+            let cur = i == cur_idx;
             let col = if done {
                 [128, 224, 148, 255]
             } else if cur {
@@ -2723,7 +2733,12 @@ fn draw_quest_steps_list(
             } else {
                 "·"
             };
-            let txt = format!("{mark} {}", truncate_chars(&step.progress_label(), 16));
+            let label = if cur {
+                qlog.step_label()
+            } else {
+                step.title.clone()
+            };
+            let txt = format!("{mark} {}", truncate_chars(&label, 16));
             hud.text(x + 8.0, ry + 6.0, sc * 0.78, &txt, col);
         }
     } else {
@@ -4012,4 +4027,12 @@ fn rgba_u8(c: [f32; 4]) -> [u8; 4] {
         (c[2].clamp(0.0, 1.0) * 255.0) as u8,
         (c[3].clamp(0.0, 1.0) * 255.0) as u8,
     ]
+}
+
+/// Display title of an area id (falls back to the id).
+fn area_title(id: &str) -> String {
+    crate::areas::dir()
+        .node(id)
+        .map(|n| n.title.clone())
+        .unwrap_or_else(|| id.to_string())
 }
