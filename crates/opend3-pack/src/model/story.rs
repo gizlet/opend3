@@ -127,28 +127,53 @@ pub(super) fn group_tags(marker: &opend3_formats::markerset::Marker) -> impl Ite
 pub(super) struct FixedGroup {
     pub(super) members: Vec<i32>,
     pub(super) uses_spawner: bool,
+    /// World-space origins for one typed, non-spawner marker per member.
+    /// An empty vector means that the group must use ordinary area spawning.
+    pub(super) sites: Vec<[f32; 3]>,
     unresolved: bool,
+    unresolved_sites: bool,
 }
 
 impl FixedGroup {
-    fn add(&mut self, source: Option<super::actors::FixedSpawn>) {
+    fn add_at(&mut self, source: Option<super::actors::FixedSpawn>, pos: Option<[f32; 3]>) {
         let Some((actor, count, spawner)) =
             source.and_then(|s| Some((s.actor_sno, s.count?, s.from_spawner)))
         else {
             self.unresolved = true;
+            self.unresolved_sites = true;
             return;
         };
         if actor <= 0 || count == 0 || count as usize > 256 - self.members.len() {
             self.unresolved = true;
+            self.unresolved_sites = true;
             return;
         }
         self.uses_spawner |= spawner;
+        let exact =
+            !spawner && count == 1 && pos.is_some_and(|p| p.into_iter().all(f32::is_finite));
+        if exact {
+            self.sites.push(pos.expect("exact fixed marker position"));
+        } else {
+            self.sites.clear();
+            self.unresolved_sites = true;
+        }
         self.members
             .extend(std::iter::repeat_n(actor, count as usize));
     }
 
     pub(super) fn complete(&self) -> bool {
         !self.unresolved && !self.members.is_empty()
+    }
+
+    fn sites_complete(&self) -> bool {
+        if self.unresolved_sites || self.sites.len() != self.members.len() {
+            return false;
+        }
+        !self
+            .sites
+            .iter()
+            .enumerate()
+            .any(|(i, p)| self.sites[..i].contains(p))
     }
 }
 
@@ -158,7 +183,8 @@ pub(super) type FixedGroups = HashMap<i32, BTreeMap<String, FixedGroup>>;
 /// A candidate dungeon pool is never a live wave. If a marker set is
 /// unreadable, do not bind a subset of a potentially larger group.
 pub(super) fn fixed_groups(arc: &CascArchive, model: &DataModel, graph: &AreaGraph) -> FixedGroups {
-    use opend3_formats::markerset::MarkerSet;
+    use opend3_formats::{markerset::MarkerSet, scene::Scene};
+    use opend3_sim::{NavTile, NavWorld};
     let mut groups = FixedGroups::new();
     for act in model
         .acts
@@ -186,6 +212,16 @@ pub(super) fn fixed_groups(arc: &CascArchive, model: &DataModel, graph: &AreaGra
             n.act == act.number && !matches!(n.plan.kind, AreaLayoutKind::Stitched { .. })
         }) {
             let mut area = BTreeMap::<i32, FixedGroup>::new();
+            let nav = node
+                .plan
+                .tiles
+                .iter()
+                .try_fold(NavWorld::default(), |mut nav, t| {
+                    let raw = arc.read_sno(t.scene_sno).ok()?;
+                    let scene = Scene::parse(&raw).ok()?;
+                    nav.push_tile(NavTile::from_scene(&scene, t.origin[0], t.origin[1]));
+                    Some(nav)
+                });
             let complete = node.plan.tiles.iter().all(|t| {
                 let Some(sc) = model.scenes.get(t.scene_sno) else {
                     return false;
@@ -198,10 +234,16 @@ pub(super) fn fixed_groups(arc: &CascArchive, model: &DataModel, graph: &AreaGra
                         return false;
                     }
                     for marker in &ms.markers {
+                        let pos = nav.as_ref().and_then(|nav| {
+                            let x = marker.pos[0] + t.origin[0];
+                            let y = marker.pos[1] + t.origin[1];
+                            let height = nav.height_at(x, y)?;
+                            (nav.is_walkable(x, y) && height.is_finite()).then_some([x, y, height])
+                        });
                         for hash in group_tags(marker).filter(|h| hashes.contains(h)) {
                             area.entry(hash)
                                 .or_default()
-                                .add(super::actors::fixed_spawn(arc, model, marker));
+                                .add_at(super::actors::fixed_spawn(arc, model, marker), pos);
                         }
                     }
                     true
@@ -550,25 +592,34 @@ fn condition_subject(key: &str) -> Option<&str> {
 /// A mixed, fixed group needs a separate counter per actor. The checkpoint
 /// stores these in catalog order, so retain the original source objective ID.
 /// Do not bind a partial group or collapse a spawner into one enemy.
-fn group_counters<'a>(
+fn group_counters_with_sites<'a>(
     objective: &Objective,
     members: &[i32],
+    sites: Option<&[[f32; 3]]>,
     resolve: impl Fn(i32) -> Option<&'a str>,
 ) -> Option<Vec<Objective>> {
-    if members.is_empty() || members.len() != objective.needed as usize {
+    if members.is_empty()
+        || members.len() != objective.needed as usize
+        || sites.is_some_and(|positions| positions.len() != members.len())
+    {
         return None;
     }
-    let mut counts = BTreeMap::new();
-    for &actor in members {
-        *counts.entry(resolve(actor)?).or_insert(0u32) += 1;
+    let mut counts: BTreeMap<&'a str, (u32, Vec<[f32; 3]>)> = BTreeMap::new();
+    for (i, &actor) in members.iter().enumerate() {
+        let entry = counts.entry(resolve(actor)?).or_insert((0, Vec::new()));
+        entry.0 += 1;
+        if let Some(positions) = sites {
+            entry.1.push(positions[i]);
+        }
     }
     Some(
         counts
             .into_iter()
-            .map(|(id, needed)| Objective {
+            .map(|(id, (needed, sites))| Objective {
                 kind: ObjectiveKind::KillActor,
                 target: id.to_owned(),
                 needed,
+                sites,
                 approximation: String::new(),
                 ..objective.clone()
             })
@@ -1527,14 +1578,21 @@ impl Builder<'_> {
                             .and_then(|areas| areas.get(&obj.area))
                             .filter(|g| g.complete())
                             .and_then(|group| {
-                                let mut counters = group_counters(&obj, &group.members, |actor| {
-                                    self.places.enemies.contains(&actor).then_some(())?;
-                                    self.content
-                                        .monsters
-                                        .iter()
-                                        .find(|m| m.info.actor_sno == actor)
-                                        .map(|m| m.id.as_str())
-                                })?;
+                                let sites =
+                                    group.sites_complete().then_some(group.sites.as_slice());
+                                let mut counters = group_counters_with_sites(
+                                    &obj,
+                                    &group.members,
+                                    sites,
+                                    |actor| {
+                                        self.places.enemies.contains(&actor).then_some(())?;
+                                        self.content
+                                            .monsters
+                                            .iter()
+                                            .find(|m| m.info.actor_sno == actor)
+                                            .map(|m| m.id.as_str())
+                                    },
+                                )?;
                                 if group.uses_spawner {
                                     for c in &mut counters {
                                         c.approximation =
@@ -2031,7 +2089,7 @@ mod tests {
             2 => Some("b"),
             _ => None,
         };
-        let exact = group_counters(&objective, &[2, 1, 2], resolve).unwrap();
+        let exact = group_counters_with_sites(&objective, &[2, 1, 2], None, resolve).unwrap();
         assert_eq!(exact.len(), 2);
         assert_eq!((exact[0].target.as_str(), exact[0].needed), ("a", 1));
         assert_eq!((exact[1].target.as_str(), exact[1].needed), ("b", 2));
@@ -2039,8 +2097,17 @@ mod tests {
             && o.id == 17
             && o.area == "area"
             && o.approximation.is_empty()));
-        assert!(group_counters(&objective, &[2, 3, 2], resolve).is_none());
-        assert!(group_counters(&objective, &[1, 2], resolve).is_none());
+        assert!(group_counters_with_sites(&objective, &[2, 3, 2], None, resolve).is_none());
+        assert!(group_counters_with_sites(&objective, &[1, 2], None, resolve).is_none());
+
+        let sites = [[20., 0., 0.], [10., 0., 0.], [30., 0., 0.]];
+        let exact =
+            group_counters_with_sites(&objective, &[2, 1, 2], Some(&sites), resolve).unwrap();
+        assert_eq!(exact[0].sites, vec![[10., 0., 0.]]);
+        assert_eq!(exact[1].sites, vec![[20., 0., 0.], [30., 0., 0.]]);
+        assert!(
+            group_counters_with_sites(&objective, &[2, 1, 2], Some(&sites[..2]), resolve).is_none()
+        );
     }
 
     #[test]
@@ -2054,13 +2121,13 @@ mod tests {
         };
         let mut mixed = FixedGroup::default();
         assert!(!mixed.complete());
-        mixed.add(spawn(1, Some(1), false));
-        mixed.add(spawn(2, Some(3), true));
+        mixed.add_at(spawn(1, Some(1), false), None);
+        mixed.add_at(spawn(2, Some(3), true), None);
         assert_eq!(mixed.members, [1, 2, 2, 2]);
         assert!(mixed.complete() && mixed.uses_spawner);
-        mixed.add(spawn(1, Some(252), true));
+        mixed.add_at(spawn(1, Some(252), true), None);
         assert!(mixed.complete());
-        mixed.add(spawn(1, Some(1), false));
+        mixed.add_at(spawn(1, Some(1), false), None);
         assert!(!mixed.complete());
         assert_eq!(mixed.members.len(), 256);
         for bad in [
@@ -2071,8 +2138,8 @@ mod tests {
             spawn(1, Some(u32::MAX), true),
         ] {
             let mut group = FixedGroup::default();
-            group.add(bad);
-            group.add(spawn(1, Some(1), false));
+            group.add_at(bad, None);
+            group.add_at(spawn(1, Some(1), false), None);
             assert!(!group.complete());
         }
     }

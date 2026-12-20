@@ -808,6 +808,12 @@ pub(crate) struct Transition {
     pub hero: Option<SaveData>,
 }
 
+fn is_fixed_encounter_site(o: &opend3_sim::story::Objective) -> bool {
+    o.kind == opend3_sim::story::ObjectiveKind::KillActor
+        && !o.sites.is_empty()
+        && o.approximation.starts_with("marked group for ")
+}
+
 pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     run_session(source, opts, &mut Transition::default())
 }
@@ -1221,7 +1227,7 @@ pub(crate) fn run_session(
             .flat_map(|q| &q.steps)
             .flat_map(|s| &s.sets)
             .flat_map(|s| &s.objectives)
-            .filter(|o| !o.sites.is_empty())
+            .filter(|o| is_fixed_encounter_site(o))
             .map(|o| &o.area)
         {
             let floor = nodes
