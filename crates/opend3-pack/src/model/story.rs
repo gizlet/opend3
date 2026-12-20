@@ -636,6 +636,33 @@ impl Builder<'_> {
         }
     }
 
+    fn scene_destination(
+        &self,
+        o: &ObjectivePlan,
+        act: u8,
+    ) -> Option<(String, opend3_sim::story::SceneTarget)> {
+        if o.kind != ot::ENTER_SCENE
+            || o.group1 != SnoGroup::Scene as i32
+            || o.count != 1
+            || self.model.group_of(o.sno1) != Some(SnoGroup::Scene as i32)
+        {
+            return None;
+        }
+        let mut nodes = self
+            .places
+            .by_scene
+            .get(&o.sno1)?
+            .iter()
+            .filter_map(|id| self.graph.get(id))
+            .filter(|n| n.act == act);
+        let node = nodes.next()?;
+        if nodes.next().is_some() {
+            return None;
+        }
+        let scene = crate::world_build::fixed_scene_target(self.arc, self.model, node, o.sno1)?;
+        Some((node.plan.id.clone(), scene))
+    }
+
     fn destination(
         &self,
         o: &quests::ObjectivePlan,
@@ -693,6 +720,7 @@ impl Builder<'_> {
         next: i32,
     ) -> Objective {
         let mut obj = Objective {
+            scene: None,
             id: o.id,
             kind: ObjectiveKind::Scripted,
             needed: o.count.max(1) as u32,
@@ -981,7 +1009,12 @@ impl Builder<'_> {
                 }
             }
             ot::ENTER_LEVEL_AREA | ot::ENTER_SCENE | ot::ENTER_WORLD if o.sno1 > 0 => {
-                if let Some((a, approx)) = self.destination(o, act, context) {
+                if let Some((area, scene)) = self.scene_destination(o, act) {
+                    obj.kind = ObjectiveKind::EnterScene;
+                    obj.target = format!("scene:{}", scene.sno);
+                    obj.scene = Some(scene);
+                    obj.area = area;
+                } else if let Some((a, approx)) = self.destination(o, act, context) {
                     obj.kind = ObjectiveKind::EnterArea;
                     obj.target = a.clone();
                     obj.area = a;
@@ -1438,6 +1471,7 @@ mod tests {
         flag.trigger = "GuardKilled".into();
         assert!(death_condition(&flag));
         let trigger = Objective {
+            scene: None,
             id: 2,
             kind: ObjectiveKind::Trigger,
             needed: 1,
@@ -1536,6 +1570,7 @@ mod tests {
     #[test]
     fn mixed_group_requires_all_mapped_actors_and_preserves_counts() {
         let objective = Objective {
+            scene: None,
             id: 17,
             kind: ObjectiveKind::KillCount,
             needed: 3,

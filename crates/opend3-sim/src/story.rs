@@ -26,6 +26,8 @@ pub enum ObjectiveKind {
     CollectItem = 6,
     /// A named event, optionally represented by an interactive world marker.
     Trigger = 7,
+    /// Enter the walkable cells of a particular fixed scene within an area.
+    EnterScene = 8,
 }
 
 impl ObjectiveKind {
@@ -38,6 +40,7 @@ impl ObjectiveKind {
             4 => Self::KillCount,
             6 => Self::CollectItem,
             7 => Self::Trigger,
+            8 => Self::EnterScene,
             _ => Self::Scripted,
         }
     }
@@ -48,10 +51,58 @@ impl ObjectiveKind {
     }
 }
 
+/// A single fixed tile, identified by its source scene and grid footprint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneTarget {
+    pub sno: i32,
+    pub appearance: i32,
+    pub origin: [f32; 2],
+    pub cells: [u16; 2],
+}
+
+impl SceneTarget {
+    pub fn valid(self) -> bool {
+        self.sno > 0
+            && self.appearance > 0
+            && self.origin.into_iter().all(f32::is_finite)
+            && !self.cells.contains(&0)
+    }
+
+    /// Use the same half-open tile coordinates as movement. A shared edge
+    /// belongs to one tile only. An overlapping grid is ambiguous.
+    pub fn contains(self, nav: &crate::NavWorld, pos: [f32; 3]) -> bool {
+        if !self.valid() || !pos.into_iter().all(f32::is_finite) {
+            return false;
+        }
+        let mut tiles = nav
+            .tiles
+            .iter()
+            .filter_map(|tile| Some((tile, tile.square_at(pos[0], pos[1])?)));
+        let Some((tile, square)) = tiles.next() else {
+            return false;
+        };
+        [tile.origin_x, tile.origin_y] == self.origin
+            && [tile.squares_x, tile.squares_y] == self.cells.map(usize::from)
+            && square.is_walkable()
+            && square.height.is_finite()
+            && tiles.next().is_none()
+    }
+
+    pub fn reachable_point(self, nav: &crate::NavWorld, from: [f32; 3]) -> Option<[f32; 3]> {
+        let center = std::array::from_fn(|i| {
+            self.origin[i] + f32::from(self.cells[i]) * crate::NAV_CELL_SIZE * 0.5
+        });
+        nav.component(from)
+            .ok()?
+            .nearest_where(center, |p| self.contains(nav, p))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Objective {
     pub id: i32,
     pub kind: ObjectiveKind,
+    pub scene: Option<SceneTarget>,
     pub needed: u32,
     /// Does not gate its set (count `0` in data).
     pub optional: bool,
@@ -815,6 +866,37 @@ impl QuestLog {
         })
     }
 
+    /// Check the actual navigation cell. An area transition, a named trigger
+    /// and manual interaction cannot satisfy this kind of objective.
+    pub fn on_scene_position(
+        &mut self,
+        area: &str,
+        nav: &crate::NavWorld,
+        pos: [f32; 3],
+    ) -> Option<QuestEvent> {
+        if area != self.current_area || self.current_dialogue_line().is_some() {
+            return None;
+        }
+        let matches = |o: &Objective| {
+            o.kind == ObjectiveKind::EnterScene
+                && o.area == area
+                && o.needed == 1
+                && o.scene.is_some_and(|s| s.contains(nav, pos))
+        };
+        // Do not allocate the event runner's live-set list on ordinary frames.
+        if !self
+            .current_step()?
+            .sets
+            .iter()
+            .filter(|s| s.is_live())
+            .flat_map(|s| &s.objectives)
+            .any(matches)
+        {
+            return None;
+        }
+        self.bump(1, matches)
+    }
+
     pub fn on_interact_gizmo(&mut self, gizmo_id: &str) -> Option<QuestEvent> {
         if !self.wants_gizmo(gizmo_id) {
             return None;
@@ -951,6 +1033,7 @@ mod tests {
         Objective {
             id: 0,
             kind,
+            scene: None,
             needed,
             optional: false,
             target: target.into(),
@@ -974,6 +1057,51 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn scene_entry_requires_the_unique_walkable_tile_in_the_correct_area() {
+        use opend3_formats::scene::{NavGridSquare, NAV_FLAG_ALLOW_WALK};
+        let mut nav = crate::NavWorld::default();
+        for x in [0., 5., 10.] {
+            nav.push_tile(crate::NavTile {
+                origin_x: x,
+                origin_y: 0.,
+                squares_x: 2,
+                squares_y: 1,
+                squares: [
+                    NAV_FLAG_ALLOW_WALK,
+                    if x == 5. { 0 } else { NAV_FLAG_ALLOW_WALK },
+                ]
+                .map(|flags| NavGridSquare { flags, height: 0. })
+                .to_vec(),
+            });
+        }
+        let scene = SceneTarget {
+            sno: 55,
+            appearance: 77,
+            origin: [5., 0.],
+            cells: [2, 1],
+        };
+        let mut requirement = obj(ObjectiveKind::EnterScene, "scene:55", 1);
+        requirement.area = "town".into();
+        requirement.scene = Some(scene);
+        let mut log = one_step(vec![requirement], -1);
+        assert!(log.on_enter_area("town").is_none());
+        assert!(log.on_trigger("scene:55").is_none());
+        assert!(log.on_interact_gizmo("scene:55").is_none());
+        assert!(log.on_scene_position("other", &nav, [5., 1., 0.]).is_none());
+        for x in [4.99, 7.5, 10., f32::NAN] {
+            assert!(log.on_scene_position("town", &nav, [x, 1., 0.]).is_none());
+        }
+        assert!(scene.reachable_point(&nav, [11., 1., 0.]).is_none());
+        assert!(scene.reachable_point(&nav, [1., 1., 0.]).is_some());
+        nav.push_tile(nav.tiles[1].clone());
+        assert!(!scene.contains(&nav, [5., 1., 0.]));
+        nav.tiles.pop();
+        assert!(log.on_scene_position("town", &nav, [5., 1., 0.]).is_some());
+        assert!(log.all_done());
+        assert!(log.on_scene_position("town", &nav, [5., 1., 0.]).is_none());
     }
 
     fn sample() -> Story {

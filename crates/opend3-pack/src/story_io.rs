@@ -2,10 +2,10 @@
 
 use game_kit_pack::binio::{BinReader, BinWriter};
 use opend3_sim::story::{
-    ConvLine, Conversation, Objective, ObjectiveKind, ObjectiveSet, Quest, Step, Story,
+    ConvLine, Conversation, Objective, ObjectiveKind, ObjectiveSet, Quest, SceneTarget, Step, Story,
 };
 
-const STORY_VERSION: u32 = 2;
+const STORY_VERSION: u32 = 3;
 
 fn write_pairs(w: &mut BinWriter, v: &[(String, String)]) {
     w.write_u32(v.len() as u32);
@@ -25,7 +25,14 @@ fn read_pairs(r: &mut BinReader) -> Option<Vec<(String, String)>> {
 }
 
 pub fn encode_story(s: &Story) -> Vec<u8> {
-    encode_version(s, STORY_VERSION)
+    let scene_entry = s
+        .quests
+        .iter()
+        .flat_map(|q| &q.steps)
+        .flat_map(|s| &s.sets)
+        .flat_map(|set| &set.objectives)
+        .any(|o| o.kind == ObjectiveKind::EnterScene);
+    encode_version(s, if scene_entry { STORY_VERSION } else { 2 })
 }
 
 fn encode_version(s: &Story, version: u32) -> Vec<u8> {
@@ -59,6 +66,17 @@ fn encode_version(s: &Story, version: u32) -> Vec<u8> {
                     if version >= 2 {
                         w.write_str(&o.area);
                         w.write_str(&o.approximation);
+                    }
+                    if version >= 3 && o.kind == ObjectiveKind::EnterScene {
+                        let scene = o.scene.expect("scene entry requires a tile");
+                        w.write_i32(scene.sno);
+                        w.write_i32(scene.appearance);
+                        for x in scene.origin {
+                            w.write_f32(x);
+                        }
+                        for n in scene.cells {
+                            w.write_u16(n);
+                        }
                     }
                 }
             }
@@ -111,7 +129,8 @@ pub fn decode_story(buf: &[u8]) -> Option<Story> {
                 let no = r.read_u32().ok()?;
                 let mut objectives = Vec::with_capacity(no as usize);
                 for _ in 0..no {
-                    objectives.push(Objective {
+                    let mut objective = Objective {
+                        scene: None,
                         id: r.read_i32().ok()?,
                         kind: ObjectiveKind::from_u8(r.read_u8().ok()?),
                         needed: r.read_u32().ok()?,
@@ -129,7 +148,23 @@ pub fn decode_story(buf: &[u8]) -> Option<Story> {
                         } else {
                             "legacy binding".into()
                         },
-                    });
+                    };
+                    if objective.kind == ObjectiveKind::EnterScene {
+                        if version < 3 || objective.needed != 1 || objective.area.is_empty() {
+                            return None;
+                        }
+                        let scene = SceneTarget {
+                            sno: r.read_i32().ok()?,
+                            appearance: r.read_i32().ok()?,
+                            origin: [r.read_f32().ok()?, r.read_f32().ok()?],
+                            cells: [r.read_u16().ok()?, r.read_u16().ok()?],
+                        };
+                        if !scene.valid() || objective.target != format!("scene:{}", scene.sno) {
+                            return None;
+                        }
+                        objective.scene = Some(scene);
+                    }
+                    objectives.push(objective);
                 }
                 sets.push(ObjectiveSet {
                     next_step,
@@ -221,6 +256,7 @@ mod tests {
                         objectives: vec![Objective {
                             id: 1,
                             kind: ObjectiveKind::KillCount,
+                            scene: None,
                             needed: 5,
                             optional: false,
                             target: "a".into(),
@@ -250,5 +286,22 @@ mod tests {
         assert_eq!(obj.kind, ObjectiveKind::KillCount);
         assert!(obj.area.is_empty());
         assert!(!obj.approximation.is_empty());
+        assert_eq!(encode_story(&s), encode_version(&s, 2));
+        let mut scenes = s;
+        let obj = &mut scenes.quests[0].steps[0].sets[0].objectives[0];
+        obj.kind = ObjectiveKind::EnterScene;
+        obj.target = "scene:9".into();
+        obj.needed = 1;
+        obj.scene = Some(SceneTarget {
+            sno: 9,
+            appearance: 12,
+            origin: [-15., 0.],
+            cells: [2, 8],
+        });
+        assert!(decode_story(&encode_version(&scenes, 2)).is_none());
+        let bytes = encode_story(&scenes);
+        assert_eq!(decode_story(&bytes), Some(scenes.clone()));
+        scenes.quests[0].steps[0].sets[0].objectives[0].target = "scene:99".into();
+        assert!(decode_story(&encode_story(&scenes)).is_none());
     }
 }

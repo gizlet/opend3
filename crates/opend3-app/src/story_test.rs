@@ -803,6 +803,39 @@ impl Driver<'_> {
                 qlog.on_talk_npc(&npc)
             }
             ObjectiveKind::EnterArea => None, // travel already dispatched the event once
+            ObjectiveKind::EnterScene => {
+                let scene = o.scene?;
+                let Some(dest) = scene.reachable_point(&self.world.nav, self.world.hero.pos) else {
+                    self.t
+                        .problems
+                        .push(format!("unreachable {target} in {area}"));
+                    return None;
+                };
+                let ticks = match walk_to(&mut self.world, dest, |w| {
+                    scene.contains(&w.nav, w.hero.pos)
+                }) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.t.problems.push(e);
+                        return None;
+                    }
+                };
+                if !self.world.hero.is_alive()
+                    || !scene.contains(&self.world.nav, self.world.hero.pos)
+                {
+                    self.t
+                        .problems
+                        .push(format!("failed to enter {target} in {area}"));
+                    return None;
+                }
+                *self.t.actions.entry("walk_ticks").or_default() += ticks;
+                *self.t.actions.entry("entered_scene").or_default() += 1;
+                println!(
+                    "  entered {target} @ {area} ticks={ticks} pos={:?}",
+                    self.world.hero.pos
+                );
+                qlog.on_scene_position(&area, &self.world.nav, self.world.hero.pos)
+            }
             ObjectiveKind::Interact | ObjectiveKind::CollectItem | ObjectiveKind::Trigger => {
                 if !self.gizmos.iter().any(|g| g.area_id == area && g.id == gid)
                     || !qlog.wants_gizmo(&gid)
@@ -1229,6 +1262,7 @@ mod tests {
                         objectives: vec![Objective {
                             id: 1,
                             kind: ObjectiveKind::Trigger,
+                            scene: None,
                             target: "arch".into(),
                             area: "test".into(),
                             needed: 1,
