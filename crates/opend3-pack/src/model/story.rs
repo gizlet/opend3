@@ -20,6 +20,7 @@ use super::{AreaLayoutKind, DataModel};
 use crate::trigger::TriggerVolume;
 
 mod discovery;
+mod handoff;
 
 /// Monsters per "kill the group" objective.
 pub const WAVE_SIZE: u32 = 5;
@@ -84,6 +85,8 @@ struct ItemMarker {
 }
 
 struct Places {
+    /// Fixed hub actors with one complete, unambiguous quest interval.
+    hub_actors: HashMap<String, Vec<handoff::HubActor>>,
     /// actor sno → (area id, position when the area has a fixed layout).
     by_actor: HashMap<i32, Vec<Placement>>,
     /// Fixed actor placements starting at an explicit (quest, step, actor).
@@ -241,6 +244,7 @@ impl Places {
         let mut by_step: HashMap<_, Vec<Placement>> = HashMap::new();
         let mut ending: HashMap<_, Vec<_>> = HashMap::new();
         let mut item_markers = HashMap::new();
+        let mut hub_actors: HashMap<_, Vec<_>> = HashMap::new();
         let mut ranges = HashMap::new();
         let mut links = HashMap::new();
         for n in &graph.nodes {
@@ -265,8 +269,8 @@ impl Places {
                 let Some(s) = model.scenes.get(scene) else {
                     continue;
                 };
-                for &id in &s.marker_sets {
-                    let Ok(ms) = arc.read_sno(id).and_then(|b| MarkerSet::parse(&b)) else {
+                for set_id in &s.marker_sets {
+                    let Ok(ms) = arc.read_sno(*set_id).and_then(|b| MarkerSet::parse(&b)) else {
                         continue;
                     };
                     for marker in &ms.markers {
@@ -312,9 +316,24 @@ impl Places {
                         {
                             let rows = ranges.entry(id).or_insert_with(|| {
                                 arc.read_sno(id)
-                                    .map(|raw| quests::encounter_ranges(&raw))
+                                    .ok()
+                                    .and_then(|raw| {
+                                        opend3_formats::quest::QuestRange::parse(&raw).ok()
+                                    })
+                                    .filter(|r| r.sno_id == id)
+                                    .map(|r| r.intervals)
                                     .unwrap_or_default()
                             });
+                            if n.plan.is_hub && ms.sno_id == *set_id {
+                                if let Some(entry) = handoff::HubActor::from_marker(
+                                    marker,
+                                    (scene, ms.sno_id),
+                                    pos,
+                                    rows,
+                                ) {
+                                    hub_actors.entry(n.plan.id.clone()).or_default().push(entry);
+                                }
+                            }
                             for &[q, step, end_q, end_step] in rows.iter() {
                                 if q > 0 && q == end_q && end_step >= 0 {
                                     if !marker.name.is_empty()
@@ -374,6 +393,7 @@ impl Places {
             .map(|m| m.actor_sno)
             .collect();
         Self {
+            hub_actors,
             enemies,
             triggers,
             item_markers,
@@ -1460,6 +1480,25 @@ impl Builder<'_> {
                             obj.area = area;
                             obj.approximation =
                                 format!("arrival at marked encounter for {}", o.trigger);
+                        } else if let Some(event) = self.hub_handoff(plan, sp, &steps, &here, act) {
+                            match event {
+                                handoff::Event::Return(area) => {
+                                    obj.kind = ObjectiveKind::EnterArea;
+                                    obj.target = area.clone();
+                                    obj.area = area;
+                                    obj.approximation =
+                                        format!("return to marked hub for {}", o.trigger);
+                                }
+                                handoff::Event::Talk(npc, conv) => {
+                                    obj.kind = ObjectiveKind::Talk;
+                                    obj.area.clone_from(&npc.area_id);
+                                    obj.target.clone_from(&npc.id);
+                                    obj.conversation = conv;
+                                    obj.approximation =
+                                        format!("hub transition dialogue for {}", o.trigger);
+                                    self.out.npcs.push(npc);
+                                }
+                            }
                         }
                     }
                     if o.kind == ot::KILL_GROUP

@@ -1258,6 +1258,80 @@ mod tests {
     use opend3_sim::NavTile;
 
     #[test]
+    fn step_speaker_is_visible_and_selectable_only_for_the_active_talk() {
+        use opend3_sim::story::{Objective, ObjectiveSet, Quest, Step};
+        let person = PackedTownNpc {
+            area_id: "town".into(),
+            id: "guide".into(),
+            name: String::new(),
+            title: String::new(),
+            role: opend3_pack::npc_role::STEP_SPEAKER,
+            pos: [0.; 3],
+            yaw: 0.,
+            app_sno: 4,
+            idle_anim_sno: 7,
+        };
+        let step = |id, next_step, kind, target: &str, conversation| Step {
+            id,
+            title: String::new(),
+            area: "town".into(),
+            sets: vec![ObjectiveSet {
+                next_step,
+                objectives: vec![Objective {
+                    id,
+                    kind,
+                    target: target.into(),
+                    area: "town".into(),
+                    needed: 1,
+                    optional: false,
+                    scene: None,
+                    approximation: String::new(),
+                    conversation,
+                    text: String::new(),
+                }],
+            }],
+        };
+        let mut log = QuestLog::new(Story {
+            quests: vec![Quest {
+                sno: 1,
+                id: "leave".into(),
+                act: 1,
+                title: String::new(),
+                description: String::new(),
+                first_step: 1,
+                steps: vec![
+                    step(1, 2, ObjectiveKind::Talk, "guard", 8),
+                    step(2, -1, ObjectiveKind::Talk, "guide", 10),
+                ],
+            }],
+            ..Story::default()
+        });
+        let check = |log: &QuestLog, shown| {
+            assert_eq!(crate::world::npc_visible(&person, log), shown);
+            let near =
+                |x| interaction_at(std::slice::from_ref(&person), &[], "town", [x, 0., 0.], log);
+            assert_eq!(matches!(near(0.), Some(Interaction::Npc(_))), shown);
+            assert!(near(18.).is_none());
+        };
+        log.on_enter_area("town");
+        check(&log, false);
+        assert!(log.on_talk_npc("guide").is_none());
+        assert!(log.on_talk_npc("guard").is_some());
+        check(&log, true);
+        log.on_enter_area("camp");
+        check(&log, false);
+        assert!(log.on_talk_npc("guide").is_none());
+        log.on_enter_area("town");
+        assert_eq!(log.talk_conversation("guide"), Some(10));
+        assert!(matches!(
+            log.on_talk_npc("guide"),
+            Some(QuestEvent::QuestCompleted { .. })
+        ));
+        assert!(log.on_talk_npc("guide").is_none());
+        check(&log, false);
+    }
+
+    #[test]
     fn nav_reachability_repairs_islands_and_preserves_authored_points() {
         let floor = NavGridSquare {
             height: 4.,

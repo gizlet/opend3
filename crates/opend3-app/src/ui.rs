@@ -520,7 +520,7 @@ pub fn draw_world_overlays(
             .flatten();
         // Town NPC overhead nameplates (clean obsidian plates + circular (A) prompt + golden quest `!`)
         for npc in town_npcs {
-            if npc.area_id != world.area_id {
+            if npc.area_id != world.area_id || !crate::world::npc_visible(npc, qlog) {
                 continue;
             }
             if let Some([sx, sy]) = project_to_screen(
