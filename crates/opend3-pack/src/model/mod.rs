@@ -12,6 +12,7 @@
 
 pub mod actors;
 pub mod affix_groups;
+mod aftermath;
 pub mod casts;
 pub mod content;
 pub mod coverage;
@@ -57,6 +58,7 @@ pub struct ActInfo {
 /// Everything the packer needs to know about the game's worlds, built from data.
 pub struct DataModel {
     pub acts: Vec<ActInfo>,
+    aftermaths: Vec<aftermath::Aftermath>,
     quest_floors: BTreeMap<(i32, i32), quest_floor::QuestFloor>,
     pub scenes: SceneIndex,
     pub worlds: HashMap<i32, WorldRecord>,
@@ -221,6 +223,7 @@ impl DataModel {
             area_titles,
             inferred_pairs,
             quest_floors: BTreeMap::new(),
+            aftermaths: vec![],
             names,
             level_areas: HashMap::new(),
             idf: HashMap::new(),
@@ -235,6 +238,7 @@ impl DataModel {
         }
         model.idf = model.token_idf();
         model.quest_floors = quest_floor::discover(arc, &model);
+        model.aftermaths = aftermath::discover(arc, &model);
         model
     }
 

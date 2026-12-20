@@ -118,11 +118,13 @@ pub(crate) fn verify_quest_rooms(
     story: &StoryBuild,
     world: &WorldPack,
 ) -> Result<(), String> {
-    for node in graph
-        .nodes
-        .iter()
-        .filter(|n| n.quest_grid.is_some() || n.quest_floor.is_some())
-    {
+    for node in graph.nodes.iter().filter(|n| {
+        n.quest_grid.is_some()
+            || n.quest_floor.is_some()
+            || model
+                .aftermath_map(n.plan.world_sno, n.plan.level_area_sno)
+                .is_some()
+    }) {
         let id = &node.plan.id;
         let valid = world.read_area(id).is_ok_and(|area| {
             area.spawn_hint == super::fixed_spawn(model, node)

@@ -403,6 +403,7 @@ mod tests {
             acts: vec![],
             inferred_pairs: Default::default(),
             quest_floors: Default::default(),
+            aftermaths: vec![],
             worlds: HashMap::new(),
             level_areas: HashMap::new(),
             area_titles: HashMap::new(),
