@@ -650,15 +650,33 @@ impl HeroSim {
     }
 
     fn equipment_stats(&self, gear: &Inventory, set_affixes: &[ItemAffix]) -> DerivedStats {
-        let (base, growth) = self.class.base_and_growth_stats();
+        let active_rule = |p: &PassiveSpec| {
+            p.rule.filter(|rule| {
+                rule.valid()
+                    && rule.class == self.class
+                    && (self.equipped_passives.contains(&p.power_sno)
+                        || rule
+                            .grant
+                            .is_some_and(|id| gear.grants_passive(self.level, id)))
+            })
+        };
+        let strength_per_gem = self
+            .passive_pool
+            .iter()
+            .filter(|p| {
+                p.rule
+                    .is_some_and(|r| r.kind == crate::passives::Kind::GemStrength)
+            })
+            .find_map(active_rule)
+            .map_or(0., |r| r.value);
         let mut s = DerivedStats::compute_with_sets(
             self.level,
             gear,
             self.default_weapon_app_sno,
             self.class.primary_attr_idx(),
-            base,
-            growth,
+            self.class.base_and_growth_stats(),
             set_affixes,
+            strength_per_gem,
         );
         // Apply lightweight class passive stat bonuses.
         match self.class {
@@ -680,18 +698,9 @@ impl HeroSim {
         // A passive is evaluated once even when both an item and a selected
         // skill grant it. Only the current hero kit can activate a grant.
         for p in &self.passive_pool {
-            let selected = self.equipped_passives.contains(&p.power_sno);
-            if let Some(rule) = p.rule {
-                if rule.valid()
-                    && rule.class == self.class
-                    && (selected
-                        || rule
-                            .grant
-                            .is_some_and(|id| gear.grants_passive(self.level, id)))
-                {
-                    rule.apply(&mut s);
-                }
-            } else if selected {
+            if let Some(rule) = active_rule(p) {
+                rule.apply(&mut s);
+            } else if p.rule.is_none() && self.equipped_passives.contains(&p.power_sno) {
                 match p.kind {
                     1 => s.armor *= 1.10,
                     2 => {
@@ -2768,8 +2777,8 @@ impl CombatWorld {
         self.step_bleeds(dt);
 
         if self.hero.is_alive() {
-            self.hero.hp =
-                (self.hero.hp + self.hero.stats.life_regen.max(0.0) * dt).min(self.hero.max_hp);
+            let regen = self.life_per_second();
+            self.hero.hp = (self.hero.hp + regen * dt).min(self.hero.max_hp);
             if self.is_town {
                 self.hero.hp = (self.hero.hp + self.hero.max_hp * 0.25 * dt).min(self.hero.max_hp);
                 self.hero.fury = (self.hero.fury + 30.0 * dt).min(self.hero.max_fury);
@@ -3838,6 +3847,40 @@ impl CombatWorld {
         }
     }
 
+    /// Apply the proximity rule only to regeneration, never to a globe,
+    /// potion, hit, kill or the separate town recovery rate.
+    fn life_per_second(&self) -> f32 {
+        let base = self.hero.stats.life_regen.max(0.);
+        let Some((radius2, bonus)) = self.hero.stats.passives.nearby_regen.filter(|_| base > 0.)
+        else {
+            return base;
+        };
+        let pos = [self.hero.pos[0], self.hero.pos[1]];
+        let enemies = self
+            .monsters
+            .iter()
+            .filter(|m| {
+                m.is_alive()
+                    && m.behavior != MonsterBehavior::Destructible
+                    && dist2_xy(pos, [m.pos[0], m.pos[1]]) <= radius2
+            })
+            .count();
+        base * (1. + enemies as f32 * bonus)
+    }
+
+    fn control_multiplier(&self, idx: usize) -> f32 {
+        let m = &self.monsters[idx];
+        if m.behavior == MonsterBehavior::Destructible {
+            return 1.;
+        }
+        self.hero.stats.passives.control(
+            m.chill_timer > 0.,
+            m.freeze_timer > 0.,
+            m.blind_timer > 0.,
+            m.stun_timer > 0.,
+        )
+    }
+
     fn damage_monster(
         &mut self,
         idx: usize,
@@ -3903,6 +3946,7 @@ impl CombatWorld {
         let jitter = 0.90 + self.next_f32() * 0.20;
         let dmg = (raw_dmg
             * passive
+            * self.control_multiplier(idx)
             * type_multiplier
             * elite_multiplier
             * jitter
@@ -4011,7 +4055,9 @@ impl CombatWorld {
                 return false;
             };
             let damage = bleed.total * ((through - previous) / bleed.duration);
-            self.resolve_monster_damage(idx, damage, None);
+            // A periodic tick observes current control, independently of the
+            // weapon snapshot taken on the original direct hit.
+            self.resolve_monster_damage(idx, damage * self.control_multiplier(idx), None);
             !done && self.monsters[idx].is_alive()
         });
         self.bleeds = bleeds;
@@ -6965,6 +7011,199 @@ mod damage_tests {
             w.damage_with_skill_crit(0, 100., [0.; 2], 0., false, -0.05);
             assert_eq!(1000. - w.monsters[0].hp > 150., crit);
         }
+    }
+
+    #[test]
+    fn occupied_sockets_modify_primary_damage_and_armor_together() {
+        use crate::passives::{Kind, Rule};
+        let mut w = encounter();
+        w.hero.set_class(HeroClass::Crusader, &HashMap::new(), &[]);
+        let mut p = PassiveSpec::from_catalog(21, "", "gem", 1);
+        p.rule = Some(Rule {
+            class: HeroClass::Crusader,
+            kind: Kind::GemStrength,
+            value: 0.015,
+            secondary: 0.,
+            grant: None,
+        });
+        w.hero.set_skill_pools(vec![], vec![p]);
+        equip_effects(&mut w, EquipSlot::Weapon, &[(391, 2.)]);
+        w.hero.recompute_stats(&[]);
+        let plain = w.hero.stats;
+        let test = |w: &mut CombatWorld, gems: &[&str]| {
+            w.hero.inventory.equipped[EquipSlot::Weapon as usize]
+                .as_mut()
+                .unwrap()
+                .gems = gems.iter().map(|s| s.to_string()).collect();
+            w.hero.recompute_stats(&[]);
+            w.hero.stats
+        };
+        assert_eq!(test(&mut w, &["one", "two", "three"]), plain);
+        assert_eq!(test(&mut w, &[""]), plain);
+        let one = test(&mut w, &["one"]);
+        assert_eq!(one.strength, plain.strength * 1.015);
+        let two = test(&mut w, &["one", "one"]);
+        assert_eq!(two.strength, plain.strength * 1.03);
+        assert!(
+            two.dps > one.dps
+                && one.dps > plain.dps
+                && two.armor > one.armor
+                && one.armor > plain.armor
+        );
+        assert_eq!(test(&mut w, &[]), plain);
+    }
+
+    #[test]
+    fn shield_passive_uses_the_equipped_offhand_and_discounted_cost() {
+        use crate::passives::{Kind, Rule};
+        let mut w = encounter();
+        w.hero.set_class(HeroClass::Barbarian, &HashMap::new(), &[]);
+        let mut p = PassiveSpec::from_catalog(20, "", "guard", 1);
+        p.rule = Some(Rule {
+            class: HeroClass::Barbarian,
+            kind: Kind::ShieldGuard,
+            value: 0.30,
+            secondary: 0.20,
+            grant: None,
+        });
+        w.hero.set_skill_pools(vec![], vec![p]);
+        let stats = |world: &mut CombatWorld| {
+            world.hero.recompute_stats(&[]);
+            let s = world.hero.stats;
+            (s.damage_reduction, s.resource_cost(50.))
+        };
+        assert_eq!(stats(&mut w), (0., 50.));
+        equip_effects(&mut w, EquipSlot::Offhand, &[(268, 25.)]);
+        assert_eq!(stats(&mut w), (0., 50.));
+        equip_effects(
+            &mut w,
+            EquipSlot::Offhand,
+            &[(269, 20.), (277, 7.), (278, 4.)],
+        );
+        let (dr, cost) = stats(&mut w);
+        assert!((dr - 30.).abs() < 0.0001 && (cost - 40.).abs() < 0.0001);
+        w.hero.inventory.equipped[EquipSlot::Offhand as usize]
+            .as_mut()
+            .unwrap()
+            .req_level = 2;
+        assert_eq!(stats(&mut w), (0., 50.));
+        w.hero.level = 2;
+        assert_eq!(stats(&mut w).1, 40.);
+        assert!(w.hero.inventory.unequip_slot(EquipSlot::Offhand));
+        assert_eq!(stats(&mut w), (0., 50.));
+    }
+
+    #[test]
+    fn control_bonus_is_once_per_target_and_rechecked_at_each_bleed_tick() {
+        use crate::passives::{Kind, Rule};
+        for (kind, class, value) in [
+            (Kind::DisabledTarget, HeroClass::Monk, 0.20),
+            (Kind::ColdTarget, HeroClass::Wizard, 0.10),
+        ] {
+            for flags in 0..16 {
+                let mut w = encounter();
+                let rule = Rule {
+                    kind,
+                    class,
+                    value,
+                    secondary: 0.,
+                    grant: None,
+                };
+                rule.apply(&mut w.hero.stats);
+                let m = &mut w.monsters[0];
+                m.chill_timer = f32::from(flags & 1 != 0);
+                m.freeze_timer = f32::from(flags & 2 != 0);
+                m.blind_timer = f32::from(flags & 4 != 0);
+                m.stun_timer = f32::from(flags & 8 != 0);
+                m.slow_timer = 1.;
+                m.fear_timer = 1.;
+                let active = if kind == Kind::ColdTarget {
+                    flags & 3 != 0
+                } else {
+                    flags & 14 != 0
+                };
+                let mult = if active { 1. + value } else { 1. };
+                assert_eq!(w.control_multiplier(0), mult);
+                w.bleeds.push(Bleed {
+                    target_id: w.monsters[0].id,
+                    total: 200.,
+                    duration: 2.,
+                    age: 0.,
+                });
+                w.step_bleeds(1.);
+                assert_eq!(w.monsters[0].hp, 1000. - 100. * mult);
+                let m = &mut w.monsters[0];
+                m.chill_timer = 0.;
+                m.freeze_timer = 0.;
+                m.blind_timer = 0.;
+                m.stun_timer = 0.;
+                w.step_bleeds(1.);
+                assert_eq!(w.monsters[0].hp, 900. - 100. * mult);
+            }
+        }
+    }
+
+    #[test]
+    fn control_damage_observes_status_before_the_hit_and_never_multiplies_it_twice() {
+        use crate::passives::{Kind, Rule};
+        let amount = |already_chilled: bool, also_frozen: bool, apply_chill: bool| {
+            let mut w = encounter();
+            w.hero.crit_damage = 0.;
+            Rule {
+                kind: Kind::ColdTarget,
+                class: HeroClass::Wizard,
+                value: 0.1,
+                secondary: 0.,
+                grant: None,
+            }
+            .apply(&mut w.hero.stats);
+            w.monsters[0].chill_timer = f32::from(already_chilled);
+            w.monsters[0].freeze_timer = f32::from(also_frozen);
+            if apply_chill {
+                w.hero.stats.chill_on_hit = 100.;
+            }
+            let before = w.monsters[0].hp;
+            w.damage_monster(0, 400., [0.; 2], 0., false);
+            if apply_chill {
+                assert!(w.monsters[0].chill_timer > 0.);
+            }
+            before - w.monsters[0].hp
+        };
+        let plain = amount(false, false, false);
+        assert_eq!(amount(false, false, true), plain);
+        let boosted = amount(true, false, false);
+        assert!((boosted - plain * 1.10).abs() <= 1.);
+        assert_eq!(boosted, amount(false, true, false));
+        assert_eq!(boosted, amount(true, true, false));
+    }
+
+    #[test]
+    fn regen_counts_living_enemies_at_the_boundary_excluding_props() {
+        use crate::passives::{Kind, Rule};
+        let mut w = encounter();
+        Rule {
+            class: HeroClass::Necromancer,
+            kind: Kind::NearbyRegen,
+            value: 0.1,
+            secondary: 20.,
+            grant: None,
+        }
+        .apply(&mut w.hero.stats);
+        assert_eq!(w.life_per_second(), 0.);
+        w.hero.stats.life_regen = 10.;
+        w.monsters[0].pos = [62., 66., 20.];
+        assert_eq!(w.life_per_second(), 11.);
+        let mut second = w.monsters[0].clone();
+        second.id += 1;
+        second.pos[0] += 0.01;
+        w.monsters.push(second);
+        assert_eq!(w.life_per_second(), 11.);
+        w.monsters[1].pos[0] = 51.;
+        assert_eq!(w.life_per_second(), 12.);
+        w.monsters[1].behavior = MonsterBehavior::Destructible;
+        assert_eq!(w.life_per_second(), 11.);
+        w.monsters[0].hp = 0.;
+        assert_eq!(w.life_per_second(), 10.);
     }
 
     #[test]

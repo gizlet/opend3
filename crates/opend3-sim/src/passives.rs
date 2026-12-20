@@ -19,10 +19,15 @@ pub enum Kind {
     Wounded,
     Healthy,
     IsolatedCrit,
+    ShieldGuard,
+    ColdTarget,
+    DisabledTarget,
+    NearbyRegen,
+    GemStrength,
 }
 
 impl Kind {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 18] = [
         Self::Reduction,
         Self::Cooldown,
         Self::NonPhysical,
@@ -36,6 +41,11 @@ impl Kind {
         Self::Wounded,
         Self::Healthy,
         Self::IsolatedCrit,
+        Self::ShieldGuard,
+        Self::ColdTarget,
+        Self::DisabledTarget,
+        Self::NearbyRegen,
+        Self::GemStrength,
     ];
 }
 
@@ -71,6 +81,11 @@ impl Rule {
             Kind::Close | Kind::Distant => v <= 5. && s > 0. && s <= 200.,
             Kind::Wounded | Kind::Healthy => v <= 5. && s > 0. && s < 1.,
             Kind::IsolatedCrit => v <= 1. && s > 0. && s <= 200.,
+            Kind::ShieldGuard => class == HeroClass::Barbarian && v < 1. && s > 0. && s < 1.,
+            Kind::ColdTarget => class == HeroClass::Wizard && v <= 1. && s == 0.,
+            Kind::DisabledTarget => class == HeroClass::Monk && v <= 1. && s == 0.,
+            Kind::GemStrength => class == HeroClass::Crusader && v <= 1. && s == 0.,
+            Kind::NearbyRegen => class == HeroClass::Necromancer && v <= 1. && s > 0. && s <= 200.,
         }
     }
 
@@ -108,6 +123,18 @@ impl Rule {
             Kind::Wounded => stats.passives.wounded = Some((s, v)),
             Kind::Healthy => stats.passives.healthy = Some((s, v)),
             Kind::IsolatedCrit => stats.passives.isolated_crit = Some((s * s, v)),
+            Kind::ShieldGuard => {
+                // Only an active offhand with the complete shield prefix counts.
+                if stats.shield_block.is_some() {
+                    stats.damage_reduction = combine(stats.damage_reduction, v);
+                    stats.resource_cost_reduction = combine(stats.resource_cost_reduction, s);
+                }
+            }
+            Kind::ColdTarget => stats.passives.cold_target = v,
+            Kind::DisabledTarget => stats.passives.disabled_target = v,
+            // Applied before deriving damage and armor from the primary stat.
+            Kind::GemStrength => {}
+            Kind::NearbyRegen => stats.passives.nearby_regen = Some((s * s, v)),
         }
     }
 
@@ -129,6 +156,11 @@ impl Rule {
             Kind::Wounded => format!("敌人生命低于 {:.1}% 时伤害 +{pct:.1}%", s * 100.),
             Kind::Healthy => format!("敌人生命高于 {:.1}% 时伤害 +{pct:.1}%", s * 100.),
             Kind::IsolatedCrit => format!("目标 {s} 码内无其他敌人时暴击率 +{pct:.1}%"),
+            Kind::ShieldGuard => format!("持盾时减伤 {pct:.1}%，怒气消耗降低 {:.1}%", s * 100.),
+            Kind::ColdTarget => format!("寒冷或冰冻目标受到的伤害 +{pct:.1}%"),
+            Kind::DisabledTarget => format!("对致盲、冰冻或昏迷目标的伤害 +{pct:.1}%"),
+            Kind::GemStrength => format!("已装备的每颗镶嵌宝石使力量 +{pct:.1}%"),
+            Kind::NearbyRegen => format!("{s} 码内每个敌人使生命回复速度 +{pct:.1}%"),
         }
     }
 }
@@ -148,9 +180,26 @@ pub struct Bonuses {
     wounded: Option<(f32, f32)>,
     healthy: Option<(f32, f32)>,
     pub(crate) isolated_crit: Option<(f32, f32)>,
+    pub(crate) nearby_regen: Option<(f32, f32)>,
+    cold_target: f32,
+    disabled_target: f32,
 }
 
 impl Bonuses {
+    /// Multiple statuses in the same condition award the bonus only once.
+    pub(crate) fn control(self, chilled: bool, frozen: bool, blind: bool, stunned: bool) -> f32 {
+        let cold = if chilled || frozen {
+            self.cold_target
+        } else {
+            0.
+        };
+        let disabled = if blind || frozen || stunned {
+            self.disabled_target
+        } else {
+            0.
+        };
+        (1. + cold) * (1. + disabled)
+    }
     pub fn damage(self, distance_squared: f32, hp: f32, max_hp: f32) -> f32 {
         let mut mult = 1.;
         if let Some((limit, v)) = self.close {
