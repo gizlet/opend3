@@ -2,14 +2,15 @@
 //! NavMesh-constrained knockback/separation, floating damage popups, and VFX rings).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use opend3_formats::NAV_CELL_SIZE;
 
 use crate::formula::{eval_power_damage_mult, FormulaEnv};
 use crate::items::{
-    compare_item_deltas, default_drop_policy, try_roll_item_for_slot, BonusSource, DerivedStats,
-    DropKind, DropPolicy, EquipSlot, GroundDrop, Inventory, ItemCompareDelta, ItemInstance,
-    ItemRarity, ItemTemplate,
+    compare_equipment, default_drop_policy, try_roll_item_for_slot, BonusSource, DerivedStats,
+    DropKind, DropPolicy, EquipSlot, GroundDrop, Inventory, ItemAffix, ItemCompareDelta,
+    ItemInstance, ItemRarity, ItemTemplate, SetCatalog,
 };
 use crate::save::{SaveData, SAVE_FORMAT_VERSION};
 use crate::skills::{
@@ -263,6 +264,10 @@ pub struct HeroSim {
     pub move_speed_mult: f32,
     pub default_weapon_app_sno: i32,
     pub inventory: Inventory,
+    /// Runtime data. Recompute stats after installing a catalog or changing gear.
+    pub set_catalog: Arc<SetCatalog>,
+    /// Cache only the power targets needed at cast time, independent of skill slots.
+    set_powers: Vec<ItemAffix>,
     pub stats: DerivedStats,
 }
 
@@ -327,6 +332,8 @@ impl HeroSim {
             move_speed_mult: stats.move_speed_mult,
             default_weapon_app_sno: -1,
             inventory,
+            set_catalog: Arc::default(),
+            set_powers: Vec::new(),
             stats,
         }
     }
@@ -492,7 +499,8 @@ impl HeroSim {
     }
 
     fn bonuses(&self, spec: &SkillSpec) -> crate::items::SkillBonuses {
-        self.inventory.skill_bonuses(self.level, spec.power_sno)
+        self.inventory
+            .skill_bonuses_with_sets(self.level, spec.power_sno, &self.set_powers)
     }
 
     fn discounted_base(&self, spec: &SkillSpec, base: f32) -> f32 {
@@ -526,30 +534,22 @@ impl HeroSim {
     /// Compute Switch-style green/red comparison percentages (`伤害 / 坚韧 / 恢复`) if `item`
     /// were equipped into its matching slot.
     pub fn compare_item(&self, item: &ItemInstance) -> ItemCompareDelta {
-        let (base, growth) = self.class.base_and_growth_stats();
-        compare_item_deltas(
-            self.level,
-            &self.inventory,
-            self.default_weapon_app_sno,
-            self.class.primary_attr_idx(),
-            base,
-            growth,
-            item,
-        )
+        compare_equipment(self.level, &self.inventory, item, |gear| {
+            let bonuses = self.set_catalog.active_affixes(gear, self.level);
+            self.equipment_stats(gear, &bonuses)
+        })
     }
 
-    pub fn recompute_stats(&mut self, exp_table: &[u32]) {
-        self.inventory.ensure_slots();
-        let prev_max = self.max_hp.max(1.0);
-        let ratio = (self.hp / prev_max).clamp(0.0, 1.0);
+    fn equipment_stats(&self, gear: &Inventory, set_affixes: &[ItemAffix]) -> DerivedStats {
         let (base, growth) = self.class.base_and_growth_stats();
-        let mut s = DerivedStats::compute_for_class(
+        let mut s = DerivedStats::compute_with_sets(
             self.level,
-            &self.inventory,
+            gear,
             self.default_weapon_app_sno,
             self.class.primary_attr_idx(),
             base,
             growth,
+            set_affixes,
         );
         // Apply lightweight class passive stat bonuses.
         match self.class {
@@ -587,12 +587,23 @@ impl HeroSim {
         }
         let avg = (s.damage_min + s.damage_max) * 0.5;
         s.dps = avg * s.aps * (1.0 + s.crit_chance * s.crit_damage);
+        s
+    }
+
+    pub fn recompute_stats(&mut self, exp_table: &[u32]) {
+        self.inventory.ensure_slots();
+        let prev_max = self.max_hp.max(1.0);
+        let ratio = (self.hp / prev_max).clamp(0.0, 1.0);
+        let mut bonuses = self.set_catalog.active_affixes(&self.inventory, self.level);
+        let s = self.equipment_stats(&self.inventory, &bonuses);
+        bonuses.retain(|af| af.kind.targets_power());
+        self.set_powers = bonuses;
         self.stats = s;
         self.max_hp = s.max_hp;
         if self.hp > 0.0 {
             self.hp = (s.max_hp * ratio).clamp(1.0, s.max_hp);
         }
-        self.damage_base = avg;
+        self.damage_base = (s.damage_min + s.damage_max) * 0.5;
         self.armor = s.armor;
         self.crit_chance = s.crit_chance;
         self.crit_damage = s.crit_damage;
@@ -3210,6 +3221,8 @@ impl CombatWorld {
         let hpos = self.hero.pos;
         let hero_alive = self.hero.is_alive();
         let mut dmg_total = 0.0f32;
+        let retaliation = self.hero.stats.retaliation_damage();
+        let mut attackers = Vec::new();
         let mut alive = Vec::with_capacity(self.enemy_projectiles.len());
         let mut projs = std::mem::take(&mut self.enemy_projectiles);
         for mut p in projs.drain(..) {
@@ -3229,12 +3242,18 @@ impl CombatWorld {
                 let r = p.radius + HERO_RADIUS;
                 if dist2_xy([p.pos[0], p.pos[1]], [hpos[0], hpos[1]]) <= r * r {
                     // Apply source-specific mitigation before combining simultaneous hits.
-                    dmg_total += p.damage
+                    let contribution = p.damage
                         * p.source.map_or(1.0, |s| s.multiplier(&self.hero.stats))
                         * self
                             .hero
                             .stats
                             .resistance_multiplier(p.source.and_then(|s| s.element));
+                    dmg_total += contribution;
+                    if retaliation > 0. && contribution > 0. {
+                        if let Some(source) = p.source {
+                            attackers.push(source.id);
+                        }
+                    }
                     continue;
                 }
             }
@@ -3244,9 +3263,34 @@ impl CombatWorld {
         }
         self.enemy_projectiles = alive;
         if dmg_total > 0.0 {
+            let old_hp = self.hero.hp;
             self.apply_resisted_damage_to_hero(
                 dmg_total * (1. - self.hero.stats.missile_reduction * 0.01).max(0.),
             );
+            if self.hero.hp < old_hp {
+                // Simultaneous missiles are a single combined hit per tick.
+                // Retaliate once per distinct attacker that contributed damage.
+                attackers.sort_unstable();
+                attackers.dedup();
+                for id in attackers {
+                    self.retaliate(id, retaliation);
+                }
+            }
+        }
+    }
+
+    fn retaliate(&mut self, source_id: u32, damage: f32) {
+        if damage <= 0. || !damage.is_finite() || self.in_proc {
+            return;
+        }
+        if let Some(i) = self
+            .monsters
+            .iter()
+            .position(|m| m.id == source_id && m.is_alive())
+        {
+            self.in_proc = true;
+            self.damage_monster(i, damage, [0.; 2], 0., false);
+            self.in_proc = false;
         }
     }
 
@@ -4707,16 +4751,8 @@ impl CombatWorld {
                     * source.multiplier(&stats)
                     * stats.resistance_multiplier(source.element),
             );
-            if stats.thorns > 0. && self.hero.hp < old_hp {
-                if let Some(i) = self
-                    .monsters
-                    .iter()
-                    .position(|m| m.id == source.id && m.is_alive())
-                {
-                    self.in_proc = true;
-                    self.damage_monster(i, stats.thorns, [0., 0.], 0., false);
-                    self.in_proc = false;
-                }
+            if self.hero.hp < old_hp {
+                self.retaliate(source.id, stats.retaliation_damage());
             }
         }
 
@@ -6196,6 +6232,46 @@ mod damage_tests {
     }
 
     #[test]
+    fn typed_thorns_only_reach_live_attackers_after_actual_damage() {
+        let mut w = encounter();
+        w.monsters[0].behavior = MonsterBehavior::Ranged;
+        w.step_monsters(0.01);
+        let shot = w.enemy_projectiles[0].clone();
+        let mut other = w.monsters[0].clone();
+        other.id = w.alloc_id();
+        w.monsters.push(other);
+        w.hero.stats.fire_thorns = 40.;
+        w.hero.stats.holy_thorns = 20.;
+        w.hero.stats.element_damage[1] = 50.;
+        w.hero.stats.element_damage[6] = 100.;
+        w.hero.stats.element_damage[3] = 90.;
+        assert_eq!(w.hero.stats.retaliation_damage(), 100.);
+        w.hero.crit_damage = 0.;
+        w.hero.stats.stun_on_hit = 100.;
+        w.hero.shield_hp = 300.;
+        w.step_enemy_projectiles(0.01);
+        assert_eq!(w.monsters[0].hp, 1000.);
+        w.hero.shield_hp = 0.;
+        let mut blocked = shot.clone();
+        blocked.source = Some(MonsterSource {
+            id: w.monsters[1].id,
+            element: Some(COLD),
+            elite: false,
+        });
+        w.hero.stats.element_reduction[COLD] = 100.;
+        w.enemy_projectiles = vec![shot.clone(), shot.clone(), blocked];
+        w.step_enemy_projectiles(0.01);
+        assert!((890.0..=910.0).contains(&w.monsters[0].hp));
+        assert_eq!(control_times(&w.monsters[0]), [0.; 7]);
+        assert_eq!(w.monsters[1].hp, 1000.);
+        w.monsters.remove(0);
+        w.hero.invuln_timer = 0.;
+        w.enemy_projectiles.push(shot);
+        w.step_enemy_projectiles(0.01);
+        assert_eq!(w.monsters[0].hp, 1000.);
+    }
+
+    #[test]
     fn mixed_missiles_keep_sources_and_use_defenses_at_impact() {
         let mut w = encounter();
         w.monsters[0].behavior = MonsterBehavior::Ranged;
@@ -6673,6 +6749,208 @@ mod tests {
         assert!((hit(Some(0)) - 2. * ordinary).abs() <= 1.);
     }
 
+    fn hero_with_ring_set(mods: &[(i32, i32, f32)]) -> HeroSim {
+        use crate::items::{AffixModifier, SetTier};
+        let mut hero = HeroSim::new([0.; 3]);
+        let mut catalog = SetCatalog::default();
+        for id in ["left", "right"] {
+            let t = ItemTemplate {
+                id: id.into(),
+                rarity_hint: ItemRarity::Legendary,
+                dmg_min: 0.,
+                dmg_max: 0.,
+                armor: 0.,
+                armor_delta: 0.,
+                ..test_gear(EquipSlot::Ring1)
+            };
+            catalog.members.insert(t.id.clone(), (7, t.slot));
+            let ring =
+                try_roll_item_for_slot(&mut 1, 0, 1, t.slot, ItemRarity::Legendary, &[t], &[])
+                    .unwrap();
+            hero.inventory.add_to_bag(ring);
+        }
+        let modifiers = mods
+            .iter()
+            .map(|&(attribute, param, value)| AffixModifier {
+                attribute,
+                param,
+                kind: AffixModifier::kind_for(attribute, param).unwrap(),
+                min: value,
+                max: value,
+            })
+            .collect();
+        catalog.tiers.insert(
+            7,
+            vec![SetTier {
+                pieces: 2,
+                modifiers,
+            }],
+        );
+        hero.set_catalog = Arc::new(catalog);
+        hero
+    }
+
+    #[test]
+    fn legendary_save_uses_current_set_catalog_without_persisting_bonuses() {
+        let mut hero = hero_with_ring_set(&[(1208, -1, 12.), (1198, 42, 3.)]);
+        for _ in 0..2 {
+            hero.inventory
+                .equip_from_bag_at_level(0, hero.level)
+                .unwrap();
+        }
+        hero.recompute_stats(&[]);
+        let mut save = SaveData::from_json("{}").unwrap();
+        save.inventory = hero.inventory.clone();
+        let mut loaded = HeroSim::new([0.; 3]);
+        loaded.inventory = SaveData::from_json(&save.to_json()).unwrap().inventory;
+        assert!(loaded
+            .inventory
+            .equipped
+            .iter()
+            .flatten()
+            .all(|it| { it.rarity == ItemRarity::Legendary && it.affixes.is_empty() }));
+        loaded.recompute_stats(&[]);
+        assert_eq!(loaded.stats.strength + 12., hero.stats.strength);
+        assert!(loaded.set_powers.is_empty());
+        loaded.set_catalog = Arc::clone(&hero.set_catalog);
+        loaded.recompute_stats(&[]);
+        assert_eq!(loaded.stats, hero.stats);
+        assert_eq!(loaded.set_powers, hero.set_powers);
+        assert_eq!(loaded.inventory, save.inventory);
+    }
+
+    #[test]
+    fn fury_and_typed_thorns_from_a_set_follow_equipped_pieces() {
+        let mut w = CombatWorld::new(flat_nav(20, 20), "test".into(), [10., 10., 0.], None);
+        w.hero = hero_with_ring_set(&[(158, 2, 2.), (339, 1, 10.), (339, 6, 20.)]);
+        w.hero.class = HeroClass::Barbarian;
+        for _ in 0..2 {
+            w.hero
+                .inventory
+                .equip_from_bag_at_level(0, w.hero.level)
+                .unwrap();
+        }
+        w.hero.recompute_stats(&[]);
+        assert_eq!(w.hero.stats.resource_for(HeroClass::Barbarian).regen, 2.);
+        assert_eq!(w.hero.stats.resource_for(HeroClass::Monk).regen, 0.);
+        assert_eq!(w.hero.stats.retaliation_damage(), 30.);
+        w.hero.fury = 10.;
+        w.step(CombatInput {
+            dt: 0.02,
+            ..Default::default()
+        });
+        assert!((w.hero.fury - 10.01).abs() < 1e-5);
+        assert!(w.hero.inventory.unequip_slot(EquipSlot::Ring1));
+        w.hero.recompute_stats(&[]);
+        assert_eq!(w.hero.stats.retaliation_damage(), 0.);
+        w.step(CombatInput {
+            dt: 0.02,
+            ..Default::default()
+        });
+        assert!((w.hero.fury - 9.98).abs() < 1e-5);
+    }
+
+    #[test]
+    fn set_comparison_matches_equipping_and_removing_the_second_ring() {
+        let mut hero = hero_with_ring_set(&[
+            (1208, -1, 10.),
+            (135, -1, 25.),
+            (126, -1, 4.),
+            (152, 7, 5.),
+            (244, 1, 18.),
+        ]);
+        hero.class = HeroClass::Crusader;
+        hero.inventory
+            .equip_from_bag_at_level(0, hero.level)
+            .unwrap();
+        hero.recompute_stats(&[]);
+        let before = hero.stats;
+        let mut locked = hero.inventory.bag[0].clone();
+        locked.req_level = 2;
+        let delta = hero.compare_item(&locked);
+        assert_eq!(
+            (delta.dmg_pct, delta.tough_pct, delta.recov_pct),
+            (0., 0., 0.)
+        );
+        let up = hero.compare_item(&hero.inventory.bag[0]);
+        assert!(up.dmg_pct > 0. && up.tough_pct > 0. && up.recov_pct > 0.);
+        assert_eq!(hero.stats, before);
+        hero.inventory
+            .equip_from_bag_at_level(0, hero.level)
+            .unwrap();
+        let inventory = hero.inventory.clone();
+        hero.recompute_stats(&[]);
+        let after = hero.stats;
+        assert_eq!(after.strength, before.strength + 10.);
+        assert_eq!(after.max_hp, before.max_hp * 1.25);
+        assert_eq!(after.element_damage[1], 18.);
+        assert_eq!(hero.max_fury, hero.class.resource_max() + 5.);
+        for (a, b, delta) in [
+            (before.dps, after.dps, up.dmg_pct),
+            (before.toughness(), after.toughness(), up.tough_pct),
+            (before.recovery(), after.recovery(), up.recov_pct),
+        ] {
+            assert!((delta - (b - a) / a * 100.).abs() < 1e-4);
+        }
+        let mut replacement = inventory.equipped_at(EquipSlot::Ring1).unwrap().clone();
+        replacement.template_id = "ordinary".into();
+        replacement.rarity = ItemRarity::Set;
+        let down = hero.compare_item(&replacement);
+        assert!(down.dmg_pct < 0. && down.tough_pct < 0. && down.recov_pct < 0.);
+        hero.recompute_stats(&[]);
+        assert_eq!(hero.stats, after);
+        assert_eq!(hero.inventory, inventory);
+        assert!(hero.inventory.unequip_slot(EquipSlot::Ring2));
+        hero.recompute_stats(&[]);
+        assert_eq!(hero.stats, before);
+    }
+
+    #[test]
+    fn set_power_cost_stacks_with_item_and_global_discounts_once_for_the_matching_cast() {
+        let mut w = CombatWorld::new(flat_nav(20, 20), "test".into(), [0.; 3], None);
+        w.hero = hero_with_ring_set(&[(1198, 42, 3.), (740, -1, 25.), (1200, 42, 2.)]);
+        w.hero.inventory.bag[0].affixes.push(ItemAffix {
+            kind: crate::items::AffixKind::PowerResourceReduction,
+            power_sno: 42,
+            value: 1.,
+        });
+        for _ in 0..2 {
+            w.hero
+                .inventory
+                .equip_from_bag_at_level(0, w.hero.level)
+                .unwrap();
+            w.hero.recompute_stats(&[]);
+        }
+        let mut spec = w.hero.skills[0].clone();
+        spec.power_sno = 42;
+        spec.cooldown = 8.;
+        spec.resource_delta = -20.;
+        spec.effect = SkillEffect::Buff {
+            duration: 1.,
+            dmg_bonus: 0.,
+            armor_bonus: 0.,
+            speed_bonus: 0.,
+            shield_frac: 0.,
+        };
+        w.hero.skills[3] = spec.clone();
+        w.hero.skills[4] = spec.clone();
+        w.hero.skills[4].power_sno = 43;
+        w.hero.recompute_stats(&[]);
+        // Flat reductions first, then the hero-wide percentage: (20 - 1 - 3) * 0.75.
+        w.hero.fury = 12.;
+        assert!(w.hero.is_skill_ready(3));
+        assert!(!w.hero.is_skill_ready(4));
+        w.hero.skills.swap(3, 4);
+        assert!(!w.hero.is_skill_ready(3));
+        assert!(w.try_cast_instant_skill(4, false, 0., 0.));
+        assert_eq!((w.hero.fury, w.hero.skill_cds[4]), (0., 6.));
+        assert!(w.hero.inventory.unequip_slot(EquipSlot::Ring2));
+        w.hero.recompute_stats(&[]);
+        assert_eq!(w.hero.bonuses(&spec).cost, 1.);
+        assert_eq!(w.hero.bonuses(&spec).cooldown, 0.);
+        assert_eq!(w.hero.stats.resource_cost_reduction, 0.);
+    }
+
     #[test]
     fn modifiers_match_the_actual_cast_and_survive_delayed_damage() {
         use crate::items::{AffixKind as K, ItemAffix};
@@ -6746,6 +7024,16 @@ mod tests {
         let nav = flat_nav(40, 40);
         let mut world = CombatWorld::new(nav, "weeping_hollow".into(), [45.0, 45.0, 0.0], None);
         world.item_templates = EquipSlot::ALL.into_iter().map(test_gear).collect();
+        for (slot, rarity) in [
+            (EquipSlot::Weapon, ItemRarity::Legendary),
+            (EquipSlot::Chest, ItemRarity::Set),
+        ] {
+            world.item_templates.push(ItemTemplate {
+                id: format!("bonus-{slot:?}"),
+                rarity_hint: rarity,
+                ..test_gear(slot)
+            });
+        }
         let gid = world
             .spawn_treasure_goblin(0, Some([57.0, 45.0, 0.0]))
             .expect("goblin should spawn on walkable nav");

@@ -2,8 +2,10 @@
 //! decoder passing is insufficient if the simulation cannot consume its rows.
 use opend3_sim::items::{
     try_roll_item_for_slot, AffixDef, AffixKind, CraftRecipe, CraftingMaterials, DerivedStats,
-    DropPolicy, EquipSlot, GemDef, GemRecipe, Inventory, ItemInstance, ItemRarity, ItemTemplate,
+    DropPolicy, EquipSlot, GemDef, GemRecipe, Inventory, ItemAffix, ItemInstance, ItemRarity,
+    ItemTemplate, SetCatalog,
 };
+use opend3_sim::save::SaveData;
 use std::collections::HashMap;
 
 fn verify_intrinsic(item: &ItemInstance, template: &ItemTemplate) -> Result<(), String> {
@@ -33,6 +35,7 @@ fn verify_roll(
         .get(item.template_id.as_str())
         .ok_or_else(|| format!("unknown template {}", item.template_id))?;
     if !t.usable
+        || !t.supports_rarity(item.rarity)
         || item.item_level != t.item_level
         || u32::from(item.req_level) > level
         || item.dmg_min != t.dmg_min
@@ -68,6 +71,100 @@ fn verify_roll(
     Ok(())
 }
 
+/// Assemble only actual templates, advancing through each reachable piece
+/// threshold. A save carries the individual items, never cached set bonuses.
+fn verify_sets(sets: &SetCatalog, items: &HashMap<&str, &ItemTemplate>) -> Result<usize, String> {
+    let mut rng = 1729;
+    let mut checked = 0;
+    for (&id, tiers) in &sets.tiers {
+        let mut slots = [false; opend3_sim::items::EQUIP_SLOT_COUNT];
+        let mut gear = Vec::new();
+        for (template, &(group, slot)) in &sets.members {
+            if group != id {
+                continue;
+            }
+            let Some(&t) = items.get(template.as_str()) else {
+                return Err(format!("missing set member {template}"));
+            };
+            if !t.usable || t.slot != slot || t.rarity_hint != ItemRarity::Set {
+                return Err(format!("invalid set member {template}"));
+            }
+            let actual = if matches!(slot, EquipSlot::Ring1 | EquipSlot::Ring2) {
+                if slots[EquipSlot::Ring1 as usize] {
+                    EquipSlot::Ring2
+                } else {
+                    EquipSlot::Ring1
+                }
+            } else {
+                slot
+            };
+            if !std::mem::replace(&mut slots[actual as usize], true) {
+                gear.push(t);
+            }
+        }
+        let level = gear
+            .iter()
+            .map(|t| u32::from(t.item_level.max(t.req_level)))
+            .max()
+            .ok_or("no equippable set members")?;
+        let mut inv = Inventory::new();
+        let mut expected = Vec::new();
+        for (i, t) in gear.into_iter().enumerate() {
+            let it = try_roll_item_for_slot(
+                &mut rng,
+                inv.alloc_uid(),
+                level,
+                t.slot,
+                ItemRarity::Set,
+                std::slice::from_ref(t),
+                &[],
+            )
+            .ok_or_else(|| format!("{}: could not roll set member", t.id))?;
+            let uid = it.uid;
+            if !inv.add_to_bag(it)
+                || sets.active_affixes(&inv, level) != expected
+                || inv.equip_from_bag_at_level(0, level).is_none()
+                || sets.count(&inv, level, id) != i + 1
+            {
+                return Err(format!("set {id}: invalid activation at piece {}", i + 1));
+            }
+            let Some(tier) = tiers.iter().find(|t| usize::from(t.pieces) == i + 1) else {
+                if sets.active_affixes(&inv, level) != expected {
+                    return Err(format!("set {id}: premature bonus"));
+                }
+                continue;
+            };
+            let old_len = expected.len();
+            expected.extend(tier.modifiers.iter().map(|m| ItemAffix {
+                kind: m.kind,
+                value: m.min,
+                power_sno: if m.kind.targets_power() { m.param } else { -1 },
+            }));
+            let mut save = SaveData::from_json(r#"{"area_id":"test"}"#)?;
+            save.level = level;
+            save.inventory = inv.clone();
+            let mut restored = SaveData::from_json(&save.to_json())?.inventory;
+            if restored != inv || sets.active_affixes(&restored, level) != expected {
+                return Err(format!("set {id}: save changed pieces or effects"));
+            }
+            let slot = EquipSlot::ALL
+                .into_iter()
+                .find(|&s| restored.equipped_at(s).is_some_and(|x| x.uid == uid))
+                .ok_or("set piece missing after equip")?;
+            if !restored.unequip_slot(slot)
+                || sets.active_affixes(&restored, level) != expected[..old_len]
+            {
+                return Err(format!("set {id}: bonus remained after removing a piece"));
+            }
+            checked += 1;
+        }
+    }
+    if checked != sets.tiers.values().map(Vec::len).sum::<usize>() {
+        return Err("unreachable set tier".into());
+    }
+    Ok(checked)
+}
+
 pub fn verify(
     policy: &DropPolicy,
     items: &[ItemTemplate],
@@ -75,6 +172,7 @@ pub fn verify(
     recipes: &[CraftRecipe],
     gems: &[GemDef],
     combines: &[GemRecipe],
+    sets: &SetCatalog,
 ) -> Result<(), String> {
     if items.is_empty()
         || affixes.is_empty()
@@ -89,6 +187,8 @@ pub fn verify(
     if table.len() != items.len() {
         return Err("duplicate item ids".into());
     }
+    let tiers = verify_sets(sets, &table)?;
+    let members = sets.members.len();
     let mut intrinsic_rows = 0;
     let mut shield_rows = 0;
     let mut intrinsic_rng = 1619;
@@ -140,10 +240,7 @@ pub fn verify(
         ItemRarity::Set,
         ItemRarity::Legendary,
     ] {
-        let Some(t) = items
-            .iter()
-            .find(|t| t.usable && (t.rarity_hint == rarity || t.rarity_hint < ItemRarity::Set))
-        else {
+        let Some(t) = items.iter().find(|t| t.usable && t.supports_rarity(rarity)) else {
             return Err("no salvage input".into());
         };
         let level = u32::from(t.item_level.max(t.req_level));
@@ -172,9 +269,46 @@ pub fn verify(
         }
         salvage_tiers += 1;
     }
+    let mut special_rolls = 0;
+    let mut special_unavailable = 0;
+    let mut special_rng = 35165;
     let mut rolled = 0;
     let mut offered = 0;
     for level in 1..=70 {
+        for slot in EquipSlot::ALL {
+            for rarity in [ItemRarity::Set, ItemRarity::Legendary] {
+                let expected = items.iter().any(|t| {
+                    let ring = |s| matches!(s, EquipSlot::Ring1 | EquipSlot::Ring2);
+                    t.usable
+                        && t.rarity_hint == rarity
+                        && u32::from(t.req_level) <= level
+                        && u32::from(t.item_level) <= level + 3
+                        && (slot == t.slot || ring(slot) && ring(t.slot))
+                });
+                let reward =
+                    try_roll_item_for_slot(&mut special_rng, 1, level, slot, rarity, items, &[]);
+                if expected != reward.is_some() {
+                    return Err(format!(
+                        "level {level} {slot:?}: {rarity:?} availability mismatch"
+                    ));
+                }
+                if let Some(item) = reward {
+                    if item.rarity != rarity
+                        || table
+                            .get(item.template_id.as_str())
+                            .is_none_or(|t| t.rarity_hint != rarity)
+                        || (rarity == ItemRarity::Set
+                            && !sets.members.is_empty()
+                            && !sets.members.contains_key(&item.template_id))
+                    {
+                        return Err(format!("{}: unexpected unique template", item.template_id));
+                    }
+                    special_rolls += 1;
+                } else {
+                    special_unavailable += 1;
+                }
+            }
+        }
         for elite in [false, true] {
             for _ in 0..4 {
                 if let Some(item) = policy.roll_drop(&mut rng, rolled, level, elite, items, affixes)
@@ -294,6 +428,6 @@ pub fn verify(
             bad.iter().take(12).cloned().collect::<Vec<_>>().join(", ")
         ));
     }
-    println!("PASS --test-economy | catalog_items={} affixes={} rolls={rolled} offers={offered} crafted={} upgrades={upgrades} combines={} socket_checks={effects} intrinsic_rows={intrinsic_rows} salvage_tiers={salvage_tiers} shields={shield_rows}",items.len(),affixes.len(),recipes.len(),combines.len());
+    println!("PASS --test-economy | catalog_items={} affixes={} rolls={rolled} offers={offered} crafted={} upgrades={upgrades} combines={} socket_checks={effects} intrinsic_rows={intrinsic_rows} salvage_tiers={salvage_tiers} shields={shield_rows} set_members={members} set_tiers={tiers} special_rolls={special_rolls} unavailable={special_unavailable}",items.len(),affixes.len(),recipes.len(),combines.len());
     Ok(())
 }

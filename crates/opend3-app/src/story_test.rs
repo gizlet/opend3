@@ -318,11 +318,9 @@ fn approach_target(world: &mut CombatWorld, dest: [f32; 3]) -> Result<(usize, us
 /// Use the same comparison and inventory commands as the client. Do not
 /// discard or sell excess gear to make the route succeed.
 fn equip_upgrades(world: &mut CombatWorld, ui: &mut UiState) -> Result<usize, String> {
-    use opend3_sim::items::compare_item_deltas;
     if !world.hero.is_alive() || ui.is_open() {
         return Ok(0);
     }
-    let (base, growth) = world.hero.class.base_and_growth_stats();
     let mut changed = 0;
     // Work backwards: equipping in an empty slot shifts the rest of the bag.
     for index in (0..world.hero.inventory.bag.len()).rev() {
@@ -331,15 +329,7 @@ fn equip_upgrades(world: &mut CombatWorld, ui: &mut UiState) -> Result<usize, St
         if u32::from(candidate.req_level) > h.level {
             continue;
         }
-        let delta = compare_item_deltas(
-            h.level,
-            &h.inventory,
-            h.default_weapon_app_sno,
-            h.class.primary_attr_idx(),
-            base,
-            growth,
-            candidate,
-        );
+        let delta = h.compare_item(candidate);
         if !delta.is_net_upgrade()
             || delta.dmg_pct < 0.
             || delta.tough_pct < 0.

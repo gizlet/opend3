@@ -18,7 +18,9 @@ use opend3_formats::power::Power;
 use opend3_formats::skillkit::SkillKit;
 use opend3_formats::stringlist::StringList;
 use opend3_formats::SnoGroup;
-use opend3_sim::items::{AffixKind, AffixModifier, EquipSlot, ItemRarity};
+use opend3_sim::items::{
+    AffixKind, AffixModifier, EquipSlot, ItemRarity, ItemTemplate, SetCatalog, SetTier,
+};
 
 use crate::archive::PackedArea;
 use crate::model::story::StoryBuild;
@@ -38,6 +40,7 @@ pub const TAG_LOOT_POLICY: [u8; 4] = *b"LOOT";
 pub const TAG_ITEMS: [u8; 4] = *b"ITM2";
 const LEGACY_ITEMS: [u8; 4] = *b"ITEM";
 const TAG_INTRINSIC: [u8; 4] = *b"IATR";
+const TAG_SETS: [u8; 4] = *b"SETS";
 /// Affixes from data.
 pub const TAG_AFFIXES: [u8; 4] = *b"AFX2";
 const LEGACY_AFFIXES: [u8; 4] = *b"AFFX";
@@ -486,6 +489,49 @@ fn read_modifiers(r: &mut BinReader<'_>) -> Option<Vec<AffixModifier>> {
     (mods.is_empty() || AffixModifier::is_valid_row(&mods)).then_some(mods)
 }
 
+fn decode_sets(buf: &[u8], templates: &BTreeMap<&str, EquipSlot>) -> Option<SetCatalog> {
+    let mut r = BinReader::new(buf);
+    let count = r.read_u32().ok()? as usize;
+    if count != templates.len() {
+        return None;
+    }
+    let mut out = SetCatalog::default();
+    for _ in 0..count {
+        let id = r.read_str().ok()?;
+        let set = r.read_i32().ok()?;
+        let slot = EquipSlot::from_u8(r.read_u8().ok()?)?;
+        if set == -1
+            || id.is_empty()
+            || templates.get(id.as_str()) != Some(&slot)
+            || out.members.insert(id, (set, slot)).is_some()
+        {
+            return None;
+        }
+    }
+    let count = r.read_u32().ok()? as usize;
+    if count > out.members.len() {
+        return None;
+    }
+    for _ in 0..count {
+        let set = r.read_i32().ok()?;
+        let tier = SetTier {
+            pieces: r.read_u8().ok()?,
+            modifiers: read_modifiers(&mut r)?,
+        };
+        if !tier.valid()
+            || usize::from(tier.pieces) > crate::model::items::piece_capacity(&out, set)
+        {
+            return None;
+        }
+        let rows = out.tiers.entry(set).or_default();
+        if rows.last().is_some_and(|last| last.pieces >= tier.pieces) {
+            return None;
+        }
+        rows.push(tier);
+    }
+    (r.remaining() == 0).then_some(out)
+}
+
 impl CatalogPack {
     pub fn set_section(&mut self, tag: [u8; 4], bytes: Vec<u8>) {
         self.sections.insert(tag, bytes);
@@ -587,6 +633,47 @@ impl CatalogPack {
             write_modifiers(&mut extra, &item.intrinsic);
         }
         self.set_section(TAG_INTRINSIC, extra.into_bytes());
+    }
+
+    pub fn set_equipment_sets(&mut self, sets: &SetCatalog) {
+        let mut w = BinWriter::with_capacity(1024);
+        w.write_u32(sets.members.len() as u32);
+        for (id, &(set, slot)) in &sets.members {
+            w.write_str(id);
+            w.write_i32(set);
+            w.write_u8(slot as u8);
+        }
+        w.write_u32(sets.tiers.values().map(|v| v.len() as u32).sum());
+        for (&set, tiers) in &sets.tiers {
+            for tier in tiers {
+                w.write_i32(set);
+                w.write_u8(tier.pieces);
+                write_modifiers(&mut w, &tier.modifiers);
+            }
+        }
+        self.set_section(TAG_SETS, w.into_bytes());
+    }
+
+    /// Old catalogs have no membership data. A present section is validated
+    /// as one unit against the actual runtime templates before it can grant stats.
+    pub fn equipment_sets(
+        &self,
+        items: &[ItemTemplate],
+    ) -> std::result::Result<SetCatalog, String> {
+        let Some(buf) = self.section(TAG_SETS) else {
+            return Ok(SetCatalog::default());
+        };
+        let mut templates = BTreeMap::new();
+        let mut ids = BTreeSet::new();
+        for item in items {
+            if !ids.insert(item.id.as_str()) {
+                return Err("duplicate equipment template".to_owned());
+            }
+            if item.usable && item.rarity_hint == ItemRarity::Set {
+                templates.insert(item.id.as_str(), item.slot);
+            }
+        }
+        decode_sets(buf, &templates).ok_or_else(|| "invalid equipment set catalog".to_owned())
     }
 
     pub fn set_affixes(&mut self, rows: &[PackedAffix]) {
@@ -2660,6 +2747,7 @@ pub fn collect_game_catalog(
     let boss_count = bosses.len();
     let packed_weapon_apps = weapon_app_set.len();
     catalog.set_items(&items);
+    catalog.set_equipment_sets(&economy.sets);
     catalog.set_affixes(&affixes);
     catalog.set_recipes(&recipes);
     catalog.set_gems(&gems, &gem_recipes);
@@ -3326,6 +3414,52 @@ pub(crate) fn snap_to_area_walkable(area: &PackedArea, hint: [f32; 2]) -> [f32; 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equipment_sets_validate_members_tiers_and_legacy_absence() {
+        let mut cat = CatalogPack::default();
+        assert_eq!(cat.equipment_sets(&[]).unwrap(), SetCatalog::default());
+        let slots = BTreeMap::from([("first", EquipSlot::Ring1), ("second", EquipSlot::Ring1)]);
+        let tier = SetTier {
+            pieces: 2,
+            modifiers: vec![AffixModifier {
+                attribute: 96,
+                param: -1,
+                kind: AffixKind::AllResist,
+                min: 5.,
+                max: 5.,
+            }],
+        };
+        let mut sets = SetCatalog {
+            members: slots
+                .iter()
+                .map(|(&id, &slot)| (id.to_owned(), (-123, slot)))
+                .collect(),
+            tiers: BTreeMap::from([(-123, vec![tier.clone()])]),
+        };
+        cat.set_equipment_sets(&sets);
+        let data = cat.section(TAG_SETS).unwrap().to_vec();
+        assert_eq!(decode_sets(&data, &slots), Some(sets.clone()));
+        for end in 0..data.len() {
+            assert!(decode_sets(&data[..end], &slots).is_none());
+        }
+        assert!(decode_sets(&[data.as_slice(), &[0]].concat(), &slots).is_none());
+        let mut stale = slots.clone();
+        stale.insert("first", EquipSlot::Weapon);
+        assert!(decode_sets(&data, &stale).is_none());
+        sets.tiers.get_mut(&-123).unwrap().push(tier);
+        cat.set_equipment_sets(&sets);
+        assert!(decode_sets(cat.section(TAG_SETS).unwrap(), &slots).is_none());
+        let rows = sets.tiers.get_mut(&-123).unwrap();
+        rows.pop();
+        rows[0].pieces = 3;
+        cat.set_equipment_sets(&sets);
+        assert!(decode_sets(cat.section(TAG_SETS).unwrap(), &slots).is_none());
+        sets.tiers.get_mut(&-123).unwrap()[0].pieces = 2;
+        sets.tiers.get_mut(&-123).unwrap()[0].modifiers[0].max = 6.;
+        cat.set_equipment_sets(&sets);
+        assert!(decode_sets(cat.section(TAG_SETS).unwrap(), &slots).is_none());
+    }
 
     #[test]
     fn trigger_bounds_round_trip_and_cannot_leak_across_areas() {
