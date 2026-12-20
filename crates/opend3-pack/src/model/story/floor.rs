@@ -47,6 +47,7 @@ impl Builder<'_> {
                 obj.kind = ObjectiveKind::KillActor;
                 obj.target.clone_from(&m.id);
                 obj.needed = sites.len() as u32;
+                obj.sites.clone_from(sites);
                 let (when, who, pos) = floor.observer;
                 if step.id == when {
                     self.out.npcs.push(StoryActor {

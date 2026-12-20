@@ -81,7 +81,7 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 /// No jumps or position edits. Each segment goes through the same movement and
 /// collision logic as gameplay. A blocked segment is a failure, not a teleport.
-fn walk_to(
+pub(crate) fn walk_to(
     world: &mut CombatWorld,
     dest: [f32; 3],
     stop: impl Fn(&CombatWorld) -> bool,

@@ -1174,6 +1174,29 @@ pub(crate) fn run_session(
             return Err("pack has 0 world graph nodes".into());
         }
         let mut total_portals = 0usize;
+        // A generated neighbor may have more than two links. Verify that
+        // a fixed encounter floor can actually be entered and left from both
+        // sides with the client movement and portal selection logic.
+        let mut stairs = HashSet::new();
+        for area in story
+            .quests
+            .iter()
+            .flat_map(|q| &q.steps)
+            .flat_map(|s| &s.sets)
+            .flat_map(|s| &s.objectives)
+            .filter(|o| !o.sites.is_empty())
+            .map(|o| &o.area)
+        {
+            let floor = nodes
+                .iter()
+                .find(|n| n.id == *area)
+                .ok_or("missing fixed encounter floor")?;
+            for link in &floor.links {
+                stairs.insert((area.clone(), link.clone()));
+                stairs.insert((link.clone(), area.clone()));
+            }
+        }
+        let mut walked_stairs = 0;
         let mut total_actors = 0usize;
         let mut available_zones = 0usize;
         let mut active_zones = 0usize;
@@ -1238,6 +1261,22 @@ pub(crate) fn run_session(
                 if directory.node(&portal.to_area).is_none() {
                     return Err(format!("{} points to missing {}", n.id, portal.to_area));
                 }
+                if stairs.remove(&(n.id.clone(), portal.to_area.clone())) {
+                    let mut walker = CombatWorld::new(meta.nav.clone(), n.id.clone(), sp, None);
+                    let reaches = |w: &CombatWorld| {
+                        find_nearby_portal(&meta.portals, w.hero.pos, 17.5)
+                            .is_some_and(|p| p.to_area == portal.to_area)
+                    };
+                    let ticks = crate::story_test::walk_to(&mut walker, portal.pos, reaches)?;
+                    if !reaches(&walker) {
+                        return Err(format!("missed stairs from {} to {}", n.id, portal.to_area));
+                    }
+                    println!(
+                        "  encounter stairs {} -> {} walk_ticks={ticks}",
+                        n.id, portal.to_area
+                    );
+                    walked_stairs += 1;
+                }
             }
             total_portals += meta.portals.len();
             directory.set_seed(&n.id, opts.drlg_seed);
@@ -1284,11 +1323,14 @@ pub(crate) fn run_session(
                 spawns += world.monsters.len();
             }
         }
+        if !stairs.is_empty() {
+            return Err(format!("missing encounter stairs: {stairs:?}"));
+        }
         if scenes != scene_targets.len() {
             return Err("missing area for quest scene".into());
         }
         println!(
-            "PASS --test-world-graph | walked={} portals={total_portals} actors={total_actors} triggers={active_zones}/{available_zones} ambient_waves={waves} borrowed={borrowed} spawned={spawns} kinds={} quest_scenes={scenes}",
+            "PASS --test-world-graph | walked={} portals={total_portals} actors={total_actors} triggers={active_zones}/{available_zones} ambient_waves={waves} borrowed={borrowed} spawned={spawns} kinds={} quest_scenes={scenes} encounter_stairs={walked_stairs}",
             nodes.len(), kinds.len()
         );
         return Ok(());

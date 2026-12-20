@@ -520,6 +520,7 @@ mod tests {
             needed: 1,
             optional: false,
             scene: None,
+            sites: Vec::new(),
             area: "cave".into(),
             target: "speaker".into(),
             text: String::new(),
