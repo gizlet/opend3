@@ -1,6 +1,6 @@
 //! Level area → tileset resolution and area plans.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use opend3_formats::world_data::SceneRole;
 
@@ -87,8 +87,9 @@ impl AreaPlan {
 /// Lower-case identity tokens of a name, splitting `_`, separators and camelCase, keeping
 /// the fused lower-case words too (`StingingWinds` → `stingingwinds`, `stinging`, `winds`),
 /// and stripping trailing digits (`Cath01` → `cath`).
-pub fn identity_tokens(s: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
+pub fn identity_tokens(s: &str) -> BTreeSet<String> {
+    // Stable summation order matters when several families have the same score.
+    let mut out = BTreeSet::new();
     let mut push = |t: &str| {
         let t = t
             .trim_end_matches(|c: char| c.is_ascii_digit())
@@ -143,7 +144,7 @@ fn token_strength(a: &str, b: &str) -> f32 {
 }
 
 /// IDF-weighted cosine similarity between a signal and a family token set.
-fn similarity(sig: &HashSet<String>, fam: &HashSet<String>, idf: &HashMap<String, f32>) -> f32 {
+fn similarity(sig: &BTreeSet<String>, fam: &BTreeSet<String>, idf: &HashMap<String, f32>) -> f32 {
     let w = |t: &String| idf.get(t).copied().unwrap_or(3.0);
     let mut hit = 0.0;
     for f in fam {
@@ -165,7 +166,7 @@ impl DataModel {
     /// Rank tileset families for a `(World, LevelArea)` by how well their names match the
     /// area's signals. Copies (`p76_`, `ls_`, ...) only count when no original exists.
     pub fn rank_themes(&self, world: i32, la: i32) -> Vec<ThemeMatch> {
-        let signals: Vec<(HashSet<String>, f32)> = self
+        let signals: Vec<(BTreeSet<String>, f32)> = self
             .area_signals(world, la)
             .into_iter()
             .map(|(s, w)| (identity_tokens(&s), w))
