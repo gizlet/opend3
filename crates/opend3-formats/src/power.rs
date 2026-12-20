@@ -154,11 +154,13 @@ impl Power {
 
 /// Parse a serialized variable-length SNO `TagMap` (types `0..=5`, including inline `Formula`).
 pub fn parse_tagmap(sub: &[u8]) -> Result<Vec<TagEntry>> {
-    if sub.len() < 4 {
+    if sub.is_empty() {
         return Ok(Vec::new());
     }
     let count = read_u32(sub, 0)? as usize;
-    if count > sub.len() / 8 {
+    // Every entry has a type, an ID and at least one payload word. A partial
+    // count must fail too, or a damaged map can appear to be an empty power.
+    if count > (sub.len() - 4) / 12 {
         return Err(FormatError::Invalid(format!(
             "TagMap count {count} exceeds buffer size {}",
             sub.len()
@@ -240,6 +242,19 @@ pub fn parse_tagmap(sub: &[u8]) -> Result<Vec<TagEntry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_partial_counts_and_truncated_tag_values() {
+        assert_eq!(parse_tagmap(&[]).unwrap(), Vec::new());
+        assert!(parse_tagmap(&[1, 0, 0]).is_err());
+        let mut map = vec![0u8; 12];
+        map[0] = 1;
+        assert!(parse_tagmap(&map).is_err());
+        map[4] = 4;
+        map.resize(44, 0);
+        map[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_tagmap(&map).is_err());
+    }
 
     #[test]
     fn parses_tagmap_with_inline_formula() {

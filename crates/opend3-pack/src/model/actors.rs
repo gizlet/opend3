@@ -1,9 +1,8 @@
 //! Monsters placed in an act's areas, resolved from scene markers and `Encounter` tables, with
 //! their render/animation data and the powers linked to them.
 //!
-//! The client ships each `Monster` record's primary weapon power but not its AI skill list.
-//! Monster skills are linked by name instead: `SkeletonKing` owns `SkeletonKing_Cleave`,
-//! `SkeletonKing_Whirlwind`, ... (copies such as `Uber_`, `X1_LR_`, `p43_` are excluded).
+//! A `Monster` can specify eight sparse power slots. Some creatures have none. Keep
+//! explicit references first and supplement them with the actor's named power family.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -15,11 +14,16 @@ use opend3_formats::world_data::EncounterRecord;
 use opend3_formats::{read_i32, SnoGroup};
 
 use super::{AreaLayoutKind, AreaPlan, DataModel};
-use crate::anim::{ANIM_ATTACK1, ANIM_DEATH, ANIM_IDLE, ANIM_RUN, ANIM_SLOT_COUNT};
+use crate::anim::{
+    ANIM_ATTACK1, ANIM_ATTACK2, ANIM_DEATH, ANIM_IDLE, ANIM_RUN, ANIM_SLOT_COUNT, ANIM_WHIRLWIND,
+};
 use crate::preset::resolve_actor_combat_anims;
 
-/// Offset of the primary weapon `Power` SNO inside a `Monster` record.
-const MONSTER_PRIMARY_POWER: usize = 0x10 + 732;
+/// Monster v1492 has eight (Power SNO, flags) pairs before the targeting parameters.
+/// Keep slot zero distinct even if empty. Later slots can follow holes and include AI jobs.
+fn power_slots(raw: &[u8]) -> [i32; 8] {
+    std::array::from_fn(|i| read_i32(raw, 0x10 + 732 + 8 * i).unwrap_or(-1))
+}
 
 #[derive(Clone, Debug)]
 pub struct MonsterInfo {
@@ -35,7 +39,8 @@ pub struct MonsterInfo {
 }
 
 impl MonsterInfo {
-    /// Fights: owns a weapon power.
+    /// Historical raw metric: a Power SNO is present in slot zero. This can
+    /// also be a navigation job on an ambient actor.
     pub fn is_combatant(&self) -> bool {
         self.primary_power > 0
     }
@@ -137,6 +142,41 @@ fn is_power_copy(name: &str) -> bool {
     .any(|p| low.starts_with(p))
 }
 
+/// The original report covered slot zero plus the actor's named powers. Keep
+/// exactly that set for comparisons even when we discover additional bindings.
+pub(super) fn original_power(m: &MonsterInfo, model: &DataModel, power: i32) -> bool {
+    power == m.primary_power
+        || model.name(power).is_some_and(|n| {
+            !is_power_copy(n)
+                && n.to_ascii_lowercase()
+                    .starts_with(&format!("{}_", power_owner_key(&m.name)))
+        })
+}
+
+/// Casts and alternate attacks sometimes live under a special-action tag. Search
+/// this actor's own animation sets, including inherited and weapon stances. A
+/// spawn, hold or dead pose cannot stand in for a combat clip.
+fn alternate_attack(
+    cache: &HashMap<i32, Option<AnimSet>>,
+    mut set: i32,
+    name: impl Fn(i32) -> bool,
+) -> Option<i32> {
+    for _ in 0..5 {
+        let data = cache.get(&set)?.as_ref()?;
+        for stance in &data.stances {
+            if let Some((_, &sno)) = stance
+                .iter()
+                .filter(|(_, sno)| name(**sno))
+                .min_by_key(|(tag, _)| **tag)
+            {
+                return Some(sno);
+            }
+        }
+        set = data.parent_sno;
+    }
+    None
+}
+
 /// Build [`MonsterInfo`] for each actor.
 pub fn monster_infos(
     arc: &CascArchive,
@@ -161,18 +201,49 @@ pub fn monster_infos(
             .then(|| arc.read_sno(actor.monster_sno).ok())
             .flatten();
         let stats = monster_raw.as_deref().and_then(|b| Monster::parse(b).ok());
-        let primary_power = monster_raw
-            .as_deref()
-            .and_then(|b| read_i32(b, MONSTER_PRIMARY_POWER).ok())
-            .filter(|&p| model.group_of(p) == Some(SnoGroup::Power as i32))
-            .unwrap_or(-1);
+        let slots = power_slots(monster_raw.as_deref().unwrap_or_default()).map(|p| {
+            if p > 0 && model.group_of(p) == Some(SnoGroup::Power as i32) {
+                p
+            } else {
+                -1
+            }
+        });
+        let primary_power = slots[0];
         let key = format!("{}_", power_owner_key(&name));
-        let linked_powers = power_names
+        let start = power_names.partition_point(|(n, _)| n < &key);
+        let named = power_names[start..]
             .iter()
-            .filter(|(n, _)| n.starts_with(&key))
-            .map(|(_, s)| *s)
-            .collect();
-        let anims = resolve_actor_combat_anims(arc, &mut anim_cache, actor.anim_set_sno);
+            .take_while(|(n, _)| n.starts_with(&key))
+            .map(|(_, s)| *s);
+        let mut linked_powers = Vec::new();
+        for p in slots[1..].iter().copied().chain(named) {
+            if p > 0 && p != primary_power && !linked_powers.contains(&p) {
+                linked_powers.push(p);
+            }
+        }
+        let mut anims = resolve_actor_combat_anims(arc, &mut anim_cache, actor.anim_set_sno);
+        if anims[ANIM_ATTACK1] <= 0 {
+            let alt = alternate_attack(&anim_cache, actor.anim_set_sno, |sno| {
+                model.group_of(sno) == Some(SnoGroup::Anim as i32)
+                    && model.name(sno).is_some_and(|n| {
+                        let low = n.to_ascii_lowercase();
+                        let action = low
+                            .rsplit('_')
+                            .find(|w| !w.bytes().all(|b| b.is_ascii_digit()));
+                        matches!(
+                            action,
+                            Some("attack" | "cast" | "spellcast" | "melee" | "strike")
+                        ) || (anims[ANIM_ATTACK2] == sno && action == Some("channel"))
+                    })
+            });
+            if let Some(attack) = alt {
+                anims[ANIM_ATTACK1] = attack;
+                anims[ANIM_WHIRLWIND] = attack;
+                if anims[ANIM_ATTACK2] <= 0 {
+                    anims[ANIM_ATTACK2] = attack;
+                }
+            }
+        }
         out.push(MonsterInfo {
             actor_sno: a,
             monster_sno: actor.monster_sno,
@@ -209,6 +280,36 @@ pub fn act_monsters(arc: &CascArchive, model: &DataModel, act_number: u8) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn special_actions_stay_in_the_actors_inheritance_chain() {
+        let set = |sno_id, parent_sno, stances| {
+            Some(AnimSet {
+                version: 24,
+                sno_id,
+                parent_sno,
+                stances,
+            })
+        };
+        let cache = HashMap::from([
+            (1, set(1, 2, vec![HashMap::from([(1, 11)])])),
+            (2, set(2, 1, vec![HashMap::from([(6, 22), (5, 21)])])),
+            (3, set(3, -1, vec![HashMap::from([(1, 33)])])),
+        ]);
+        assert_eq!(alternate_attack(&cache, 1, |id| id > 20), Some(21));
+        assert_eq!(alternate_attack(&cache, 1, |id| id == 33), None);
+    }
+
+    #[test]
+    fn sparse_power_slots_ignore_flags_and_following_fields() {
+        let mut raw = vec![0xff; 0x10 + 732 + 72];
+        for (offset, value) in [(0, 81i32), (4, 1), (16, 33), (56, 22), (64, 42)] {
+            let start = 0x10 + 732 + offset;
+            raw[start..start + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(power_slots(&raw), [81, -1, 33, -1, -1, -1, -1, 22]);
+        assert_eq!(power_slots(&raw[..0x10 + 734]), [-1; 8]);
+    }
 
     #[test]
     fn owner_keys_drop_variant_letters() {

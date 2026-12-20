@@ -71,7 +71,27 @@ required = true
 
 [[assets.detect]]
 dirs = ["opend3-data", "opend3"]
-files = [".opend3/pack.json", ".opend3/world.od3pak", ".opend3/textures.od3tex"]
+files = [".opend3/pack.json", ".opend3/world.od3pak", ".opend3/textures.od3tex", ".opend3/catalog.od3cat"]
+
+[[assets.detect]]
+dirs = ["opend3-data", "opend3"]
+files = ["act1/.opend3/pack.json", "act1/.opend3/world.od3pak", "act1/.opend3/textures.od3tex", "act1/.opend3/catalog.od3cat"]
+
+[[assets.detect]]
+dirs = ["opend3-data", "opend3"]
+files = ["act2/.opend3/pack.json", "act2/.opend3/world.od3pak", "act2/.opend3/textures.od3tex", "act2/.opend3/catalog.od3cat"]
+
+[[assets.detect]]
+dirs = ["opend3-data", "opend3"]
+files = ["act3/.opend3/pack.json", "act3/.opend3/world.od3pak", "act3/.opend3/textures.od3tex", "act3/.opend3/catalog.od3cat"]
+
+[[assets.detect]]
+dirs = ["opend3-data", "opend3"]
+files = ["act4/.opend3/pack.json", "act4/.opend3/world.od3pak", "act4/.opend3/textures.od3tex", "act4/.opend3/catalog.od3cat"]
+
+[[assets.detect]]
+dirs = ["opend3-data", "opend3"]
+files = ["act5/.opend3/pack.json", "act5/.opend3/world.od3pak", "act5/.opend3/textures.od3tex", "act5/.opend3/catalog.od3cat"]
 
 [[packages]]
 target = "aarch64-unknown-linux-gnu"

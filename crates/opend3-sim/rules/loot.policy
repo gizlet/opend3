@@ -1,0 +1,28 @@
+# OpenD3 engine defaults, derived from the prior simulation's tuning.
+# No server drop or vendor tables were available in the local client data.
+# Each weight is relative within its row. Slot codes follow EquipSlot (0..12).
+# Slots: weapon offhand helm chest shoulders gloves bracers belt boots ring1 ring2 amulet legs
+slots 3 1 1 1 1 1 1 1 1 1 0 1 1
+# Rarities: common magic rare set legendary
+normal 32 40 21 2 5
+elite   0 28 42 8 22
+# Each vendor row supplies a slot code followed by the five rarity weights.
+vendor 0 0 78 22 0 0
+vendor 0 0 45 55 0 0
+vendor 2 0 78 22 0 0
+vendor 3 0 78 22 0 0
+vendor 5 0 78 22 0 0
+vendor 8 0 78 22 0 0
+vendor 7 0 78 22 0 0
+vendor 9 0 78 22 0 0
+# XP and gold per step, then quest and act completion rarity codes.
+quest 60 40 2 4
+# Ordinary equipment chance (percent), guaranteed elite rolls.
+equipment 55 2
+# Extra slot and rarity pairs per source. Use "any" for a weighted slot.
+bonus chest any 2
+bonus boss 0 4
+bonus goblin 0 4
+bonus goblin 3 3
+bonus goblin 2 2
+bonus goblin 9 2

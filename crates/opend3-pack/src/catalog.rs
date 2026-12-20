@@ -18,6 +18,7 @@ use opend3_formats::power::Power;
 use opend3_formats::skillkit::SkillKit;
 use opend3_formats::stringlist::StringList;
 use opend3_formats::SnoGroup;
+use opend3_sim::items::{AffixKind, AffixModifier, ItemRarity};
 
 use crate::archive::PackedArea;
 use crate::model::story::StoryBuild;
@@ -32,15 +33,22 @@ const MONSTER_AFFIX_STRINGLIST_SNO: i32 = 52018;
 const LORE_STRINGLIST_SNO: i32 = 52015;
 const MAX_PACKED_WEAPON_APPS: usize = 12;
 
-pub const TAG_ITEMS: [u8; 4] = *b"ITEM";
+/// Editable offline economy weights. Client data does not contain server rates.
+pub const TAG_LOOT_POLICY: [u8; 4] = *b"LOOT";
+pub const TAG_ITEMS: [u8; 4] = *b"ITM2";
+const LEGACY_ITEMS: [u8; 4] = *b"ITEM";
 /// Affixes from data.
-pub const TAG_AFFIXES: [u8; 4] = *b"AFFX";
+pub const TAG_AFFIXES: [u8; 4] = *b"AFX2";
+const LEGACY_AFFIXES: [u8; 4] = *b"AFFX";
 /// Artisan recipes from data.
-pub const TAG_RECIPES: [u8; 4] = *b"RCPE";
+pub const TAG_RECIPES: [u8; 4] = *b"RCP3";
+const TAG_RECIPES_V2: [u8; 4] = *b"RCP2";
+const LEGACY_RECIPES: [u8; 4] = *b"RCPE";
 /// Gems and their socket effects.
 pub const TAG_GEMS: [u8; 4] = *b"GEMS";
 /// Jeweler gem combines.
-pub const TAG_GEM_RECIPES: [u8; 4] = *b"GMRC";
+pub const TAG_GEM_RECIPES: [u8; 4] = *b"GMR2";
+const LEGACY_GEM_RECIPES: [u8; 4] = *b"GMRC";
 pub const TAG_EXP: [u8; 4] = *b"XPTB";
 pub const TAG_MONSTER_LEVELS: [u8; 4] = *b"MLVL";
 pub const TAG_HANDICAP: [u8; 4] = *b"HAND";
@@ -69,6 +77,7 @@ pub const TAG_MONSTER_META: [u8; 4] = *b"MMET";
 /// Per-area monster and boss lists derived from scene placements and boss encounters.
 pub const TAG_AREA_CONTENT: [u8; 4] = *b"ACNT";
 /// Per-monster data-classified special skills.
+const TAG_MONSTER_SKILLS_V2: [u8; 4] = *b"MSK2";
 pub const TAG_MONSTER_SKILLS: [u8; 4] = *b"MSKL";
 pub const TAG_PROPS_INTERACT: [u8; 4] = *b"IPRP";
 pub const TAG_UI_SPRITES: [u8; 4] = *b"UISP";
@@ -103,15 +112,18 @@ pub struct PackedItemTemplate {
     pub dmg_max: f32,
     pub aps: f32,
     pub armor: f32,
+    pub armor_delta: f32,
     /// Item type GBID and its ancestors.
     pub type_hashes: Vec<i32>,
-    /// Wieldable by the hero rigs.
+    /// Eligible stat template even if the model is unavailable.
     pub usable: bool,
 }
 
 /// An affix from data (`AffixList`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PackedAffix {
+    /// Includes the first modifier. Empty in scalar legacy records.
+    pub modifiers: Vec<AffixModifier>,
     pub id: String,
     /// `opend3_sim::items::AffixKind`.
     pub kind: u8,
@@ -136,6 +148,7 @@ pub struct PackedGem {
 /// A jeweler combine: `count` × `from` + gold → `to`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackedGemRecipe {
+    pub level: u16,
     pub id: String,
     pub from: String,
     pub count: u32,
@@ -159,9 +172,12 @@ pub struct PackedRecipe {
     pub materials: [u32; 5],
     /// Gems consumed: `(gem id, count)`.
     pub gems: Vec<(String, u32)>,
+    /// Exact template IDs and counts consumed from the backpack.
+    pub equipment: Vec<(String, u32)>,
     /// Item template it makes.
     pub result: String,
     pub fixed_affixes: Vec<String>,
+    pub random_affixes: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -255,7 +271,8 @@ pub struct PackedAreaContent {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PackedSkill {
-    /// `0` burst, `1` summon, `2` movement, `3` hazard, `4` volley, `5` buff.
+    pub params: opend3_sim::combat::PowerParams,
+    /// Burst, summon, move, hazard, volley, buff, death burst, basic attack.
     pub kind: u8,
     pub range: f32,
     pub cooldown: f32,
@@ -490,6 +507,14 @@ impl CatalogPack {
         Ok(Self { sections })
     }
 
+    pub fn drop_policy(&self) -> std::result::Result<opend3_sim::items::DropPolicy, String> {
+        let Some(bytes) = self.section(TAG_LOOT_POLICY) else {
+            return Ok(opend3_sim::items::default_drop_policy().clone());
+        };
+        let text = std::str::from_utf8(bytes).map_err(|e| format!("invalid LOOT text: {e}"))?;
+        opend3_sim::items::DropPolicy::parse(text)
+    }
+
     pub fn set_items(&mut self, items: &[PackedItemTemplate]) {
         let mut w = BinWriter::with_capacity(items.len() * 64);
         w.write_u32(items.len() as u32);
@@ -506,6 +531,7 @@ impl CatalogPack {
             w.write_f32(it.dmg_max);
             w.write_f32(it.aps);
             w.write_f32(it.armor);
+            w.write_f32(it.armor_delta);
             w.write_u8(it.type_hashes.len().min(255) as u8);
             for &h in it.type_hashes.iter().take(255) {
                 w.write_i32(h);
@@ -531,12 +557,21 @@ impl CatalogPack {
             for &t in a.item_types.iter().take(255) {
                 w.write_i32(t);
             }
+            w.write_u8(u8::try_from(a.modifiers.len()).expect("too many affix modifiers"));
+            for m in &a.modifiers {
+                w.write_i32(m.attribute);
+                w.write_i32(m.param);
+                w.write_u8(m.kind as u8);
+                w.write_f32(m.min);
+                w.write_f32(m.max);
+            }
         }
         self.set_section(TAG_AFFIXES, w.into_bytes());
     }
 
     pub fn affixes(&self) -> Vec<PackedAffix> {
-        let Some(buf) = self.section(TAG_AFFIXES) else {
+        let current = self.section(TAG_AFFIXES);
+        let Some(buf) = current.or_else(|| self.section(LEGACY_AFFIXES)) else {
             return Vec::new();
         };
         let mut r = BinReader::new(buf);
@@ -554,7 +589,24 @@ impl CatalogPack {
             for _ in 0..n {
                 item_types.push(r.read_i32().ok()?);
             }
+            let mut modifiers = Vec::new();
+            if current.is_some() {
+                for _ in 0..r.read_u8().ok()? {
+                    let m = AffixModifier {
+                        attribute: r.read_i32().ok()?,
+                        param: r.read_i32().ok()?,
+                        kind: AffixKind::from_u8(r.read_u8().ok()?)?,
+                        min: r.read_f32().ok()?,
+                        max: r.read_f32().ok()?,
+                    };
+                    if !m.is_valid() {
+                        return None;
+                    }
+                    modifiers.push(m);
+                }
+            }
             Some(PackedAffix {
+                modifiers,
                 id,
                 kind,
                 min,
@@ -594,6 +646,7 @@ impl CatalogPack {
             w.write_u32(c.gold);
             w.write_str(&c.to);
             w.write_u32(c.breath);
+            w.write_u16(c.level);
         }
         self.set_section(TAG_GEM_RECIPES, w.into_bytes());
     }
@@ -624,7 +677,8 @@ impl CatalogPack {
     }
 
     pub fn gem_recipes(&self) -> Vec<PackedGemRecipe> {
-        let Some(buf) = self.section(TAG_GEM_RECIPES) else {
+        let current = self.section(TAG_GEM_RECIPES);
+        let Some(buf) = current.or_else(|| self.section(LEGACY_GEM_RECIPES)) else {
             return Vec::new();
         };
         let mut r = BinReader::new(buf);
@@ -636,6 +690,11 @@ impl CatalogPack {
                 gold: r.read_u32().ok()?,
                 to: r.read_str().ok()?,
                 breath: r.read_u32().ok()?,
+                level: if current.is_some() {
+                    r.read_u16().ok()?
+                } else {
+                    1
+                },
             })
         };
         let n = r.read_u32().unwrap_or(0);
@@ -666,12 +725,20 @@ impl CatalogPack {
             for f in rc.fixed_affixes.iter().take(255) {
                 w.write_str(f);
             }
+            w.write_u32(rc.random_affixes);
+            w.write_u32(rc.equipment.len() as u32);
+            for (id, count) in &rc.equipment {
+                w.write_str(id);
+                w.write_u32(*count);
+            }
         }
         self.set_section(TAG_RECIPES, w.into_bytes());
     }
 
     pub fn recipes(&self) -> Vec<PackedRecipe> {
-        let Some(buf) = self.section(TAG_RECIPES) else {
+        let v3 = self.section(TAG_RECIPES);
+        let with_roll_counts = v3.or_else(|| self.section(TAG_RECIPES_V2));
+        let Some(buf) = with_roll_counts.or_else(|| self.section(LEGACY_RECIPES)) else {
             return Vec::new();
         };
         let mut r = BinReader::new(buf);
@@ -698,7 +765,22 @@ impl CatalogPack {
             for _ in 0..n {
                 fixed_affixes.push(r.read_str().ok()?);
             }
+            let random_affixes = if with_roll_counts.is_some() {
+                r.read_u32().ok()?
+            } else {
+                ItemRarity::from_u8(rarity)
+                    .affix_count()
+                    .saturating_sub(fixed_affixes.len()) as u32
+            };
+            let mut equipment = Vec::new();
+            if v3.is_some() {
+                for _ in 0..r.read_u32().ok()? {
+                    equipment.push((r.read_str().ok()?, r.read_u32().ok()?));
+                }
+            }
             Some(PackedRecipe {
+                equipment,
+                random_affixes,
                 id,
                 name,
                 artisan,
@@ -717,7 +799,8 @@ impl CatalogPack {
     }
 
     pub fn items(&self) -> Vec<PackedItemTemplate> {
-        let Some(buf) = self.section(TAG_ITEMS) else {
+        let current = self.section(TAG_ITEMS);
+        let Some(buf) = current.or_else(|| self.section(LEGACY_ITEMS)) else {
             return Vec::new();
         };
         let mut r = BinReader::new(buf);
@@ -738,9 +821,22 @@ impl CatalogPack {
             let Ok(dmg_max) = r.read_f32() else { break };
             let Ok(aps) = r.read_f32() else { break };
             let Ok(armor) = r.read_f32() else { break };
-            let Ok(nt) = r.read_u8() else { break };
-            let type_hashes: Vec<i32> = (0..nt).map_while(|_| r.read_i32().ok()).collect();
-            let Ok(usable) = r.read_bool() else { break };
+            let armor_delta = if current.is_some() {
+                let Ok(delta) = r.read_f32() else { break };
+                delta
+            } else {
+                0.0
+            };
+            // Before the AFFX table was introduced, the row ended after armor.
+            let (type_hashes, usable) =
+                if current.is_some() || self.section(LEGACY_AFFIXES).is_some() {
+                    let Ok(nt) = r.read_u8() else { break };
+                    let type_hashes: Vec<i32> = (0..nt).map_while(|_| r.read_i32().ok()).collect();
+                    let Ok(usable) = r.read_bool() else { break };
+                    (type_hashes, usable)
+                } else {
+                    (Vec::new(), true)
+                };
             out.push(PackedItemTemplate {
                 id,
                 name,
@@ -754,6 +850,7 @@ impl CatalogPack {
                 dmg_max,
                 aps,
                 armor,
+                armor_delta,
                 type_hashes,
                 usable,
             });
@@ -1451,8 +1548,8 @@ impl CatalogPack {
             w.write_u64(n.seed);
             w.write_f32(n.map_x);
             w.write_f32(n.map_y);
-            w.write_u8(n.links.len().min(16) as u8);
-            for l in n.links.iter().take(16) {
+            w.write_u8(n.links.len().min(u8::MAX as usize) as u8);
+            for l in n.links.iter().take(u8::MAX as usize) {
                 w.write_str(l);
             }
         }
@@ -1726,13 +1823,19 @@ impl CatalogPack {
                 w.write_u8(sk.kind);
                 w.write_f32(sk.range);
                 w.write_f32(sk.cooldown);
+                w.write_f32(sk.params.rate);
+                w.write_f32(sk.params.damage);
+                w.write_f32(sk.params.tick);
+                w.write_f32(sk.params.distance);
+                w.write_u8(sk.params.element.unwrap_or(u8::MAX));
             }
         }
-        self.set_section(TAG_MONSTER_SKILLS, w.into_bytes());
+        self.set_section(TAG_MONSTER_SKILLS_V2, w.into_bytes());
     }
 
     pub fn monster_skills(&self) -> Vec<PackedMonsterSkills> {
-        let Some(buf) = self.section(TAG_MONSTER_SKILLS) else {
+        let tuned = self.section(TAG_MONSTER_SKILLS_V2);
+        let Some(buf) = tuned.or_else(|| self.section(TAG_MONSTER_SKILLS)) else {
             return Vec::new();
         };
         let mut r = BinReader::new(buf);
@@ -1750,7 +1853,35 @@ impl CatalogPack {
                 else {
                     break 'rows;
                 };
+                let params = if tuned.is_some() {
+                    let (Ok(rate), Ok(damage), Ok(tick), Ok(distance), Ok(element)) = (
+                        r.read_f32(),
+                        r.read_f32(),
+                        r.read_f32(),
+                        r.read_f32(),
+                        r.read_u8(),
+                    ) else {
+                        break 'rows;
+                    };
+                    if [rate, damage, tick, distance]
+                        .iter()
+                        .any(|x| !x.is_finite() || *x < 0.)
+                        || (element > 6 && element != u8::MAX)
+                    {
+                        break 'rows;
+                    }
+                    opend3_sim::combat::PowerParams {
+                        rate,
+                        damage,
+                        tick,
+                        distance,
+                        element: (element != u8::MAX).then_some(element),
+                    }
+                } else {
+                    Default::default()
+                };
                 skills.push(PackedSkill {
+                    params,
                     kind,
                     range,
                     cooldown,
@@ -1759,6 +1890,29 @@ impl CatalogPack {
             out.push(PackedMonsterSkills { id, skills });
         }
         out
+    }
+
+    /// Monster type is independent of combat role. Missing data on older
+    /// catalogs never defaults to type zero (undead).
+    pub fn set_monster_types(&mut self, types: &BTreeMap<String, i32>) {
+        let mut w = BinWriter::new();
+        w.write_u32(types.len() as u32);
+        for (id, kind) in types {
+            w.write_str(id);
+            w.write_i32(*kind);
+        }
+        self.set_section(*b"MTYP", w.into_bytes());
+    }
+
+    pub fn monster_types(&self) -> BTreeMap<String, i32> {
+        let Some(buf) = self.section(*b"MTYP") else {
+            return BTreeMap::new();
+        };
+        let mut r = BinReader::new(buf);
+        let count = r.read_u32().unwrap_or_default();
+        (0..count)
+            .map_while(|_| Some((r.read_str().ok()?, r.read_i32().ok()?)))
+            .collect()
     }
 
     pub fn set_monster_meta(&mut self, rows: &[PackedMonsterMeta]) {
@@ -2017,7 +2171,7 @@ pub struct CatalogBuildSummary {
 pub fn collect_game_catalog(
     arc: &CascArchive,
     default_weapon_app_sno: i32,
-    areas: &[PackedArea],
+    environment: (&crate::model::DataModel, &crate::model::graph::AreaGraph),
     needed_apps: &mut BTreeMap<i32, (bool, bool)>,
     needed_clips: &mut BTreeSet<(i32, i32)>,
     aset_cache: &mut HashMap<i32, Option<AnimSet>>,
@@ -2207,41 +2361,10 @@ pub fn collect_game_catalog(
     let bosses: Vec<PackedBossDef> = Vec::new();
 
     // Pack reusable 3D templates for destructible props, chests, and shrines (`area_id = "@tpl"`).
-    let mut interact_props = Vec::new();
-    let tpl_specs: &[(u8, u8, i32, &str)] = &[
-        (0, 0, 81431, "木桶"),
-        (0, 1, 5852, "骨灰坛"),
-        (0, 2, 101192, "旧木桶"),
-        (1, 0, 96522, "宝箱"),
-        (1, 1, 96993, "华丽宝箱"),
-        (2, 0, 176074, "祝福圣坛"),
-        (2, 1, 176077, "狂乱圣坛"),
-        (2, 2, 176075, "启迪圣坛"),
-        (2, 3, 176076, "幸运圣坛"),
-        (2, 4, 138989, "治疗之井"),
-    ];
-    for &(kind, subtype, actor_sno, label) in tpl_specs {
-        let app_sno = arc
-            .read_sno_base(actor_sno)
-            .ok()
-            .and_then(|b| Actor::parse(&b).ok())
-            .map_or(-1, |a| a.appearance_sno);
-        if app_sno > 0 && arc.read_sno_base(app_sno).is_ok() {
-            needed_apps.entry(app_sno).or_insert((false, false));
-            interact_props.push(PackedInteractProp {
-                area_id: "@tpl".into(),
-                kind,
-                subtype,
-                pos: [0.0; 3],
-                label: label.into(),
-                app_sno,
-            });
-        }
-    }
-
+    let (model, graph) = environment;
+    let interact_props = interaction_templates(arc, model, graph, needed_apps);
     let lore = collect_lore(arc);
-    let area_lights = collect_area_lights(areas);
-    let area_weather = collect_area_weather(arc);
+    let (area_lights, area_weather) = collect_environment(arc, model, graph);
     let vfx_presets = collect_vfx_presets(arc);
     // Pack a few offhand appearance meshes for full-body paperdoll gear swaps.
     for off_sno in [405428, 14841, 141547] {
@@ -2515,308 +2638,192 @@ fn hero_visual_preset(
     }
 }
 
-fn collect_area_lights(areas: &[PackedArea]) -> Vec<PackedAreaLight> {
-    let mut out = Vec::new();
-    let specs = [
-        (
-            "tristram",
-            [161.7, 75.0],
-            4.5,
-            [0.32, 0.72, 1.0],
-            26.0,
-            1.15,
-            0.08,
-        ),
-        (
-            "tristram",
-            [173.0, 67.0],
-            6.0,
-            [1.0, 0.62, 0.24],
-            28.0,
-            1.25,
-            0.22,
-        ),
-        (
-            "tristram",
-            [145.0, 89.0],
-            6.0,
-            [1.0, 0.70, 0.30],
-            24.0,
-            1.00,
-            0.16,
-        ),
-        (
-            "tristram",
-            [160.0, 94.0],
-            6.0,
-            [1.0, 0.76, 0.38],
-            22.0,
-            0.90,
-            0.14,
-        ),
-        (
-            "cathedral",
-            [129.0, 236.0],
-            7.0,
-            [1.0, 0.84, 0.40],
-            34.0,
-            1.40,
-            0.18,
-        ),
-        (
-            "cathedral",
-            [118.0, 224.0],
-            6.5,
-            [1.0, 0.56, 0.20],
-            30.0,
-            1.25,
-            0.26,
-        ),
-        (
-            "cathedral",
-            [144.0, 224.0],
-            6.5,
-            [1.0, 0.56, 0.20],
-            30.0,
-            1.25,
-            0.26,
-        ),
-        (
-            "cathedral",
-            [126.0, 254.0],
-            6.5,
-            [0.36, 0.76, 1.0],
-            32.0,
-            1.05,
-            0.12,
-        ),
-        (
-            "cain",
-            [131.0, 108.0],
-            6.5,
-            [1.0, 0.72, 0.36],
-            32.0,
-            1.25,
-            0.15,
-        ),
-        (
-            "inn",
-            [116.0, 80.0],
-            6.5,
-            [1.0, 0.64, 0.28],
-            34.0,
-            1.35,
-            0.20,
-        ),
-        (
-            "town_attack",
-            [142.0, 204.0],
-            6.5,
-            [1.0, 0.56, 0.20],
-            36.0,
-            1.45,
-            0.26,
-        ),
-        (
-            "town_attack",
-            [112.0, 186.0],
-            6.0,
-            [1.0, 0.48, 0.16],
-            32.0,
-            1.25,
-            0.22,
-        ),
-        (
-            "old_ruins",
-            [220.0, 220.0],
-            6.5,
-            [1.0, 0.62, 0.26],
-            32.0,
-            1.20,
-            0.20,
-        ),
-        (
-            "weeping_hollow",
-            [64.0, 64.0],
-            6.5,
-            [0.44, 0.72, 1.0],
-            34.0,
-            1.15,
-            0.14,
-        ),
-        (
-            "festering_woods",
-            [60.0, 60.0],
-            6.5,
-            [0.42, 0.92, 0.52],
-            34.0,
-            1.15,
-            0.18,
-        ),
-        (
-            "highlands",
-            [340.0, 140.0],
-            7.0,
-            [1.0, 0.62, 0.26],
-            36.0,
-            1.30,
-            0.22,
-        ),
-        (
-            "halls_of_agony",
-            [120.0, 120.0],
-            7.0,
-            [1.0, 0.36, 0.14],
-            38.0,
-            1.45,
-            0.28,
-        ),
-    ];
-    for (area_id, xy, dz, color, radius, intensity, flicker) in specs {
-        let z = areas
-            .iter()
-            .find(|a| a.id == area_id)
-            .map_or(0.0, |a| snap_to_area_walkable(a, xy)[2]);
-        out.push(PackedAreaLight {
-            area_id: area_id.into(),
-            pos: [xy[0], xy[1], z + dz],
-            color,
-            radius,
-            intensity,
-            flicker,
-        });
+/// Resolve template roles from the installed actors. Prefer actors actually
+/// placed by this graph. The role codes are shared with the simulation.
+fn interaction_templates(
+    arc: &CascArchive,
+    model: &crate::model::DataModel,
+    graph: &crate::model::graph::AreaGraph,
+    needed: &mut BTreeMap<i32, (bool, bool)>,
+) -> Vec<PackedInteractProp> {
+    fn role(name: &str) -> Option<(u8, u8, &'static str)> {
+        let name = name.to_ascii_lowercase();
+        let words: Vec<_> = name.split('_').collect();
+        if name.contains("healthwell") {
+            return Some((2, 4, "治疗之井"));
+        }
+        if words.contains(&"shrine") {
+            for (sub, keyword, label) in [
+                (0, "blessed", "祝福圣坛"),
+                (1, "frenzied", "狂乱圣坛"),
+                (2, "enlightened", "启迪圣坛"),
+                (3, "fortune", "幸运圣坛"),
+            ] {
+                if words.contains(&keyword) {
+                    return Some((2, sub, label));
+                }
+            }
+        }
+        if words.contains(&"chest") {
+            return Some(if words.contains(&"rare") {
+                (1, 1, "华丽宝箱")
+            } else {
+                (1, 0, "宝箱")
+            });
+        }
+        if words.contains(&"barrel") {
+            return Some((0, 0, "木桶"));
+        }
+        if words.contains(&"urn") {
+            return Some((0, 1, "骨灰坛"));
+        }
+        None
     }
-    out
+    let placed: BTreeSet<_> = graph
+        .nodes
+        .iter()
+        .flat_map(|n| &n.plan.tiles)
+        .filter_map(|t| model.scenes.get(t.scene_sno))
+        .flat_map(|s| {
+            s.placements
+                .iter()
+                .filter(|p| !p.is_encounter)
+                .map(|p| p.sno)
+        })
+        .collect();
+    let mut candidates: Vec<_> = arc
+        .all_in_group(SnoGroup::Actor as i32)
+        .into_iter()
+        .filter_map(|e| Some((role(&e.name)?, e)))
+        .collect();
+    candidates.sort_by_key(|(_, e)| {
+        (
+            !placed.contains(&e.sno_id),
+            !e.name.to_ascii_lowercase().contains("global"),
+            e.name.len(),
+            e.sno_id,
+        )
+    });
+    let mut templates = BTreeMap::new();
+    for ((kind, subtype, label), e) in candidates {
+        if templates.contains_key(&(kind, subtype)) {
+            continue;
+        }
+        let Ok(actor) = arc.read_sno(e.sno_id).and_then(|b| Actor::parse(&b)) else {
+            continue;
+        };
+        let app_sno = actor.appearance_sno;
+        if !actor.is_gizmo() || app_sno <= 0 || arc.read_sno(app_sno).is_err() {
+            continue;
+        }
+        needed.entry(app_sno).or_insert((false, false));
+        templates.insert(
+            (kind, subtype),
+            PackedInteractProp {
+                area_id: "@tpl".into(),
+                kind,
+                subtype,
+                pos: [0.; 3],
+                label: label.into(),
+                app_sno,
+            },
+        );
+    }
+    templates.into_values().collect()
 }
 
-fn collect_area_weather(arc: &CascArchive) -> Vec<PackedAreaWeather> {
-    let has_rain_sno = arc
-        .read_sno_base(414628)
-        .ok()
-        .and_then(|b| opend3_formats::vfx::parse_weather(&b).ok())
-        .is_some();
-    vec![
-        PackedAreaWeather {
-            area_id: "tristram".into(),
-            fog_color: [0.06, 0.09, 0.13],
-            fog_start: 85.0,
-            fog_range: 140.0,
-            sun_color: [0.68, 0.74, 0.88],
+/// Scene markers supply positions. Weather references supply particle types.
+/// Colors and ranges are renderer presets, not claimed as the client's shader values.
+fn collect_environment(
+    arc: &CascArchive,
+    model: &crate::model::DataModel,
+    graph: &crate::model::graph::AreaGraph,
+) -> (Vec<PackedAreaLight>, Vec<PackedAreaWeather>) {
+    use opend3_formats::{markerset::MarkerSet, read_i32};
+    let mut lights = Vec::new();
+    let mut weather = Vec::new();
+    for node in &graph.nodes {
+        let plan = &node.plan;
+        if !matches!(plan.kind, crate::model::AreaLayoutKind::Stitched { .. }) {
+            for t in &plan.tiles {
+                let Some(sc) = model.scenes.get(t.scene_sno) else {
+                    continue;
+                };
+                for &ms in &sc.marker_sets {
+                    let Ok(markers) = arc.read_sno(ms).and_then(|raw| MarkerSet::parse(&raw))
+                    else {
+                        continue;
+                    };
+                    for m in markers
+                        .markers
+                        .iter()
+                        .filter(|m| m.sno_group == SnoGroup::Light as i32 && m.sno_id > 0)
+                    {
+                        let label = model
+                            .name(m.sno_id)
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        let warm = ["torch", "fire", "candle", "brazier"]
+                            .iter()
+                            .any(|k| label.contains(k));
+                        lights.push(PackedAreaLight {
+                            area_id: plan.id.clone(),
+                            pos: [t.origin[0] + m.pos[0], t.origin[1] + m.pos[1], m.pos[2]],
+                            color: if warm {
+                                [1., 0.62, 0.26]
+                            } else {
+                                [0.56, 0.72, 1.]
+                            },
+                            radius: 24. * m.scale.clamp(0.5, 2.),
+                            intensity: 1.,
+                            flicker: if warm { 0.15 } else { 0. },
+                        });
+                    }
+                }
+            }
+        }
+        let Some(w) = model.worlds.get(&plan.world_sno) else {
+            continue;
+        };
+        if model.group_of(w.weather_sno) != Some(SnoGroup::Weather as i32) {
+            continue;
+        }
+        let Ok(raw) = arc.read_sno(w.weather_sno) else {
+            continue;
+        };
+        let particle = read_i32(&raw, 16 + 176)
+            .ok()
+            .and_then(|id| model.name(id))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let rain = particle.contains("rain");
+        let outdoor = matches!(plan.kind, crate::model::AreaLayoutKind::Grid);
+        weather.push(PackedAreaWeather {
+            area_id: plan.id.clone(),
+            fog_color: if outdoor {
+                [0.06, 0.09, 0.13]
+            } else {
+                [0.04, 0.05, 0.08]
+            },
+            fog_start: 85.,
+            fog_range: 140.,
+            sun_color: if outdoor {
+                [0.68, 0.74, 0.88]
+            } else {
+                [0.76, 0.72, 0.68]
+            },
             hemi_sky: [0.30, 0.38, 0.56],
             hemi_ground: [0.18, 0.17, 0.16],
-            rain_rate: if has_rain_sno { 110.0 } else { 80.0 },
-            mote_rate: 12.0,
-            mote_color: [0.72, 0.86, 1.0],
-        },
-        PackedAreaWeather {
-            area_id: "cathedral".into(),
-            fog_color: [0.04, 0.05, 0.08],
-            fog_start: 75.0,
-            fog_range: 130.0,
-            sun_color: [0.76, 0.72, 0.68],
-            hemi_sky: [0.28, 0.32, 0.44],
-            hemi_ground: [0.16, 0.14, 0.13],
-            rain_rate: 0.0,
-            mote_rate: 32.0,
-            mote_color: [1.0, 0.72, 0.34],
-        },
-        PackedAreaWeather {
-            area_id: "cain".into(),
-            fog_color: [0.07, 0.05, 0.04],
-            fog_start: 70.0,
-            fog_range: 120.0,
-            sun_color: [0.88, 0.74, 0.54],
-            hemi_sky: [0.40, 0.34, 0.28],
-            hemi_ground: [0.22, 0.16, 0.12],
-            rain_rate: 0.0,
-            mote_rate: 20.0,
-            mote_color: [1.0, 0.86, 0.54],
-        },
-        PackedAreaWeather {
-            area_id: "inn".into(),
-            fog_color: [0.08, 0.05, 0.04],
-            fog_start: 70.0,
-            fog_range: 120.0,
-            sun_color: [0.92, 0.72, 0.50],
-            hemi_sky: [0.42, 0.32, 0.24],
-            hemi_ground: [0.24, 0.16, 0.12],
-            rain_rate: 0.0,
-            mote_rate: 22.0,
-            mote_color: [1.0, 0.78, 0.42],
-        },
-        PackedAreaWeather {
-            area_id: "town_attack".into(),
-            fog_color: [0.07, 0.07, 0.11],
-            fog_start: 78.0,
-            fog_range: 132.0,
-            sun_color: [0.76, 0.68, 0.74],
-            hemi_sky: [0.34, 0.36, 0.52],
-            hemi_ground: [0.22, 0.16, 0.14],
-            rain_rate: if has_rain_sno { 95.0 } else { 70.0 },
-            mote_rate: 26.0,
-            mote_color: [1.0, 0.64, 0.24],
-        },
-        PackedAreaWeather {
-            area_id: "old_ruins".into(),
-            fog_color: [0.05, 0.07, 0.11],
-            fog_start: 76.0,
-            fog_range: 132.0,
-            sun_color: [0.64, 0.72, 0.88],
-            hemi_sky: [0.28, 0.36, 0.54],
-            hemi_ground: [0.16, 0.16, 0.16],
-            rain_rate: 55.0,
-            mote_rate: 16.0,
-            mote_color: [0.78, 0.86, 1.0],
-        },
-        PackedAreaWeather {
-            area_id: "weeping_hollow".into(),
-            fog_color: [0.04, 0.07, 0.11],
-            fog_start: 68.0,
-            fog_range: 120.0,
-            sun_color: [0.58, 0.70, 0.90],
-            hemi_sky: [0.24, 0.36, 0.56],
-            hemi_ground: [0.14, 0.16, 0.18],
-            rain_rate: 65.0,
-            mote_rate: 22.0,
-            mote_color: [0.56, 0.82, 1.0],
-        },
-        PackedAreaWeather {
-            area_id: "festering_woods".into(),
-            fog_color: [0.04, 0.08, 0.06],
-            fog_start: 64.0,
-            fog_range: 116.0,
-            sun_color: [0.62, 0.78, 0.64],
-            hemi_sky: [0.24, 0.42, 0.32],
-            hemi_ground: [0.14, 0.18, 0.12],
-            rain_rate: 30.0,
-            mote_rate: 28.0,
-            mote_color: [0.56, 0.96, 0.58],
-        },
-        PackedAreaWeather {
-            area_id: "highlands".into(),
-            fog_color: [0.07, 0.06, 0.09],
-            fog_start: 80.0,
-            fog_range: 138.0,
-            sun_color: [0.80, 0.70, 0.64],
-            hemi_sky: [0.34, 0.34, 0.46],
-            hemi_ground: [0.20, 0.16, 0.14],
-            rain_rate: 40.0,
-            mote_rate: 20.0,
-            mote_color: [1.0, 0.76, 0.42],
-        },
-        PackedAreaWeather {
-            area_id: "halls_of_agony".into(),
-            fog_color: [0.08, 0.03, 0.03],
-            fog_start: 62.0,
-            fog_range: 112.0,
-            sun_color: [0.92, 0.56, 0.40],
-            hemi_sky: [0.38, 0.20, 0.18],
-            hemi_ground: [0.22, 0.10, 0.08],
-            rain_rate: 0.0,
-            mote_rate: 42.0,
-            mote_color: [1.0, 0.42, 0.16],
-        },
-    ]
+            rain_rate: if rain { 100. } else { 0. },
+            mote_rate: if particle.is_empty() { 0. } else { 12. },
+            mote_color: if rain {
+                [0.72, 0.86, 1.]
+            } else {
+                [1., 0.72, 0.34]
+            },
+        });
+    }
+    (lights, weather)
 }
 
 fn collect_vfx_presets(arc: &CascArchive) -> Vec<PackedVfxPreset> {
@@ -3030,7 +3037,7 @@ pub fn economy_to_packed(
     let mut items = Vec::with_capacity(economy.items.len());
     for it in &economy.items {
         let mut app_sno = -1;
-        if it.slot == 0 && it.usable && it.actor_sno > 0 {
+        if it.slot == 0 && it.weapon_visual && it.actor_sno > 0 {
             if let Some(app) = arc
                 .read_sno_base(it.actor_sno)
                 .ok()
@@ -3062,6 +3069,7 @@ pub fn economy_to_packed(
             dmg_max: it.dmg_max,
             aps: it.aps,
             armor: it.armor,
+            armor_delta: it.armor_delta,
             type_hashes: it.type_hashes.clone(),
             usable: it.usable,
         });
@@ -3070,6 +3078,7 @@ pub fn economy_to_packed(
         .affixes
         .iter()
         .map(|a| PackedAffix {
+            modifiers: a.modifiers.clone(),
             id: a.id.clone(),
             kind: a.kind as u8,
             min: a.min,
@@ -3095,6 +3104,7 @@ pub fn economy_to_packed(
         .gem_recipes
         .iter()
         .map(|r| PackedGemRecipe {
+            level: r.level,
             id: r.id.clone(),
             from: r.from.clone(),
             count: r.count,
@@ -3116,8 +3126,10 @@ pub fn economy_to_packed(
             gold: r.gold,
             materials: r.materials,
             gems: r.gems.clone(),
+            equipment: r.equipment.clone(),
             result: r.result.clone(),
             fixed_affixes: r.fixed_affixes.clone(),
+            random_affixes: r.random_affixes,
         })
         .collect();
     (items, affixes, recipes, gems, gem_recipes)
@@ -3167,6 +3179,118 @@ mod tests {
     use super::*;
 
     #[test]
+    fn absent_monster_types_do_not_default_to_undead() {
+        let mut c = CatalogPack::default();
+        assert!(c.monster_types().is_empty());
+        let types = BTreeMap::from([("one".to_owned(), 0), ("two".to_owned(), 2)]);
+        c.set_monster_types(&types);
+        assert_eq!(c.monster_types(), types);
+    }
+
+    #[test]
+    fn tuned_monster_powers_keep_distinct_slots_and_read_legacy_rows() {
+        let mut c = CatalogPack::default();
+        let mut old = BinWriter::new();
+        old.write_u32(1);
+        old.write_str("fixture");
+        old.write_u8(1);
+        old.write_u8(3);
+        old.write_f32(7.0);
+        old.write_f32(4.0);
+        c.set_section(TAG_MONSTER_SKILLS, old.into_bytes());
+        let mut skills = c.monster_skills();
+        assert_eq!(skills[0].skills[0].params, Default::default());
+        skills[0].skills.push(PackedSkill {
+            kind: 3,
+            cooldown: 3.,
+            range: 4.,
+            params: opend3_sim::combat::PowerParams {
+                rate: 1.5,
+                damage: 0.75,
+                element: Some(3),
+                tick: 0.25,
+                distance: 5.,
+            },
+        });
+        c.set_monster_skills(&skills);
+        assert_eq!(c.monster_skills(), skills);
+    }
+
+    #[test]
+    fn legacy_economy_uses_scalar_affixes_and_original_defaults() {
+        let mut cat = CatalogPack::default();
+        let mut w = BinWriter::with_capacity(64);
+        w.write_u32(1);
+        w.write_str("scalar");
+        w.write_u8(0);
+        w.write_f32(4.);
+        w.write_f32(5.);
+        w.write_u16(1);
+        w.write_u16(10);
+        w.write_i32(-1);
+        w.write_bool(false);
+        w.write_u8(0);
+        cat.set_section(*b"AFFX", w.into_bytes());
+        assert!(cat.affixes()[0].modifiers.is_empty());
+        let mut w = BinWriter::with_capacity(64);
+        w.write_u32(1);
+        w.write_str("old");
+        w.write_str("from");
+        w.write_u32(2);
+        w.write_u32(3);
+        w.write_str("to");
+        w.write_u32(1);
+        cat.set_section(*b"GMRC", w.into_bytes());
+        assert_eq!(cat.gem_recipes()[0].level, 1);
+        let mut w = BinWriter::with_capacity(64);
+        w.write_u32(1);
+        w.write_str("smith");
+        w.write_str("result");
+        w.write_u8(0);
+        w.write_u8(0);
+        w.write_u8(2);
+        w.write_u16(4);
+        w.write_u32(3);
+        for _ in 0..5 {
+            w.write_u32(0);
+        }
+        w.write_u8(0);
+        w.write_str("item");
+        w.write_u8(1);
+        w.write_str("scalar");
+        let mut bytes = w.into_bytes();
+        cat.set_section(*b"RCPE", bytes.clone());
+        assert_eq!(cat.recipes()[0].random_affixes, 2);
+        assert!(cat.recipes()[0].equipment.is_empty());
+        bytes.extend_from_slice(&7u32.to_le_bytes());
+        cat.set_section(*b"RCP2", bytes.clone());
+        assert_eq!(cat.recipes()[0].random_affixes, 7);
+        assert!(cat.recipes()[0].equipment.is_empty());
+        // A missing equipment list in RCP3 must never turn into a free upgrade.
+        cat.set_section(*b"RCP3", bytes);
+        assert!(cat.recipes().is_empty());
+        let mut w = BinWriter::with_capacity(64);
+        w.write_u32(1);
+        w.write_str("item");
+        w.write_str("result");
+        w.write_u8(0);
+        w.write_u8(0);
+        w.write_u16(3);
+        w.write_u16(3);
+        w.write_u32(50);
+        w.write_i32(-1);
+        for x in [1., 2., 1.3, 0.] {
+            w.write_f32(x);
+        }
+        w.write_u8(1);
+        w.write_i32(345);
+        w.write_bool(true);
+        cat.set_section(*b"ITEM", w.into_bytes());
+        assert_eq!(cat.items()[0].armor_delta, 0.);
+        assert_eq!(cat.items()[0].type_hashes, [345]);
+    }
+
+    #[test]
     fn catalog_roundtrip() {
         let mut cat = CatalogPack::default();
         cat.set_items(&[PackedItemTemplate {
@@ -3182,10 +3306,27 @@ mod tests {
             dmg_max: 3.0,
             aps: 1.3,
             armor: 0.0,
+            armor_delta: 1.25,
             type_hashes: vec![109694, 485534122],
             usable: true,
         }]);
         let affix = PackedAffix {
+            modifiers: vec![
+                AffixModifier {
+                    attribute: 1208,
+                    param: -1,
+                    kind: AffixKind::Strength,
+                    min: 5.0,
+                    max: 11.0,
+                },
+                AffixModifier {
+                    attribute: 1211,
+                    param: -1,
+                    kind: AffixKind::Vitality,
+                    min: 10.0,
+                    max: 12.0,
+                },
+            ],
             id: "Str 1".into(),
             kind: 0,
             min: 5.0,
@@ -3207,10 +3348,24 @@ mod tests {
             gold: 1000,
             materials: [2, 2, 0, 0, 0],
             gems: vec![("x1_Ruby_01".into(), 1)],
+            equipment: vec![("base".into(), 2), ("second".into(), 1)],
             result: "Axe_1H_001".into(),
             fixed_affixes: vec!["Str 1".into()],
+            random_affixes: 4,
         };
         cat.set_recipes(std::slice::from_ref(&recipe));
+        let gem = PackedGemRecipe {
+            id: "combine".into(),
+            level: 7,
+            from: "a".into(),
+            count: 3,
+            gold: 12,
+            to: "b".into(),
+            breath: 2,
+        };
+        cat.set_gems(&[], std::slice::from_ref(&gem));
+        assert_eq!(cat.gem_recipes(), vec![gem]);
+        assert_eq!(cat.items()[0].armor_delta, 1.25);
         assert_eq!(cat.affixes(), vec![affix]);
         assert_eq!(cat.recipes(), vec![recipe]);
         assert_eq!(cat.items()[0].type_hashes, vec![109694, 485534122]);

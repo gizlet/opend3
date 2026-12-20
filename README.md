@@ -1,6 +1,6 @@
-# opend3
+# OpenD3
 
-Clean-room, pure-Rust isometric ARPG engine for reading CASC/SNO data packages, built on [`gizlet/game-kit`](https://github.com/gizlet/game-kit) (`v0.2.1`), targeting Gizlet ARM64 handhelds (RK3326 / H700 / A133P with OpenGL ES 3.0 / Vulkan 1.3 + KMSDRM via Gizlet OS Runtime 1) and desktop platforms (macOS, Linux, Windows). Includes a headless, database-free LAN authoritative server (`opend3-server`) sharing the same simulation crate (`opend3-sim`) for offline solo play and up to 4-player local network sessions.
+OpenD3 is an independent Rust ARPG engine for desktop and Gizlet ARM64 handhelds. Its offline packer reads a user-supplied, unencrypted PC or Mac installation. The game client loads local packs. You can inspect the source data, build one or several acts and run diagnostics without connecting to an online game service.
 
 ## Clean-Room & IP Policy
 
@@ -10,63 +10,91 @@ Clean-room, pure-Rust isometric ARPG engine for reading CASC/SNO data packages, 
 - **No DRM/encryption circumvention & offline/LAN only**: `opend3` does not modify or load proprietary executables, does not decrypt encrypted console packages or use console keys, does not connect to or emulate online game services, and is provided strictly as a free, non-commercial, open-source engine for offline solo play and private local-network (LAN) play.
 - **Trademarks & non-affiliation**: `opend3` is an independent, unofficial open-source project and is not affiliated with, endorsed by, or sponsored by Blizzard Entertainment or Microsoft. All trademarks, game titles, and user-supplied game assets belong to their respective owners.
 
-## Architecture
+## Build and inspect
 
-| Crate | Responsibility |
-| --- | --- |
-| `opend3-formats` | Read-only pure-Rust parsers for CASC (`.build.info`, `.idx`, BLTE `N`/`Z`, `encoding`, `root`, `CoreTOC.dat`), `Textures` / `Material`, and **39 `full`-audited SNO groups** (`Act`, `Actor`, `Adventure`, `Anim`, `Anim2D`, `AnimSet`, `AnimTree`, `Appearance`, `BossEncounter`, `Cloth`, `Condition`, `Conversation`, `EffectGroup`, `Encounter`, `Explosion`, `GameBalance`, `Globals`, `LevelArea`, `Light`, `Lore`, `MarkerSet`, `Monster`, `Particle`, `Power` with rune `TagMap`s & inline formulas, `Quest`, `QuestRange`, `Recipe`, `Rope`, `Scene`, `SceneGroup`, `Shakes`, `SkillKit`, `Sound`, `SoundBank`, `StringList`, `Trail`, `UI`, `Weather`, `Worlds`), plus pure-Rust FSB5 v1 FADPCM decoding and `opend3 audit` |
-| `opend3-pack` | Offline handheld asset optimizer (`opend3 pack`, pack v4 with per-entry zlib compression: `world.od3pak`, `textures.od3tex`, `catalog.od3cat`, `audio.od3aud`, optional `video.od3vid`) built on `game-kit-pack` (Console/Switch `1024×1024` 2DUI HUD atlas `ui/atlas` + dedicated `1024×1024` gothic menu/character-select atlas `ui/menu_atlas` from `Texture` v47 `TexFrame` tables, DXT → ETC2 `texpack` up to `512px` textures / `1024px` 5-layer floors / `512px` lightmaps on `rk3326`, bone-group-preserving QEM decimation, static scene re-batching, mono BGM downmix, 7 hero classes + full `SkillKit` skill/rune/passive catalog `SCAT`, 16 Act I monster archetypes + `MMET` behavior tags, 3 Act I bosses, destructible/chest/shrine 3D templates `IPRP`, Act I DRLG tile pools & world graph, `Shakes` records, `--with-videos` offline `ffmpeg` cutscene transcoder, and `--split-gzla` Gizlet `.gzla` Schema 1 split staging with SHA-256 `CHECKSUMS`) |
-| `opend3-render` | Thin isometric renderer over `game-kit-gfx` (GL 3.3 Core / GLES 3.0 / Vulkan 1.3) and offline-compiled single-source `.wgsl` shaders (`game-kit-shader`): native `640×480`+ offscreen 3D target, hybrid per-pixel directional/hemisphere/Blinn-Phong metallic specular + Fresnel rim + up to 8 dynamic point lights, single-pass CAS-lite contrast-adaptive sharpening + ACES filmic gothic color grade + vignette in `blit.wgsl`, white-hot hit-flash, elongated directional ground shadows, ground decals (up to 28 visible), single-draw batched oriented particles (`Billboard`/`Vertical`/`Ground`, 256 handheld / 512 desktop cap) & weather, skeletal animation cross-fade blending, per-submesh paperdoll dye, unused texture VRAM eviction on area switch, painter's-order multi-batch CJK + HUD/Menu 2DUI atlas + circle/radial-cooldown HUD (`HudRenderer`), and offscreen screenshot export |
-| `opend3-sim` | Headless, graphics-free authoritative simulation (shared by offline single-player and `opend3-server`): world state, NavMesh collision/pathfinding, seeded BFS-verified DRLG dungeon generator (`drlg.rs`), safe `Power` formula evaluator (`formula.rs`), 7 hero classes & 6-slot data-driven `SkillKit` active/passive/5-rune skill engine with kill-streak/massacre tracking & skill-not-ready prompts, 8 elite affixes, 8 generalized monster behavior tags (`Melee`, `Ranged` with enemy projectiles, `Summoner`, `Charger`, `Exploder`, `Resurrector`, `Burrower`, `Shielded`), interactive destructibles/chests/shrines, hitstop/camera-shake/decals, loot/inventory/Blacksmith/Merchant, declarative Act I quest log & multi-phase boss AI (Skeleton King, Butcher, Captain Daltyn), and atomic backward-compatible JSON saves |
-| `opend3-net` | Compact binary client-server protocol, snapshot/interpolation helpers, and UDP LAN discovery |
-| `opend3-server` | Standalone headless LAN authoritative server binary (zero GPU/SDL2 deps, zero external database, up to 4 players) |
-| `opend3-app` | `opend3` CLI & interactive client binary (`inspect`, `audit`, `pack`, model/scene viewers, Switch/Console 6-slot HUD with real Blizzard icons & swirling resource orbs, low-RAM CG-first pure-Rust `video.od3vid` opening cinematic player via `zune-jpeg` + `lewton`, on-screen missing-data setup guide, Switch/Console gothic 3D Title/Class Select with official logo, sculpted 7-class crests & carved stone-crimson modals, World Map waypoints, quest/dialogue/lore UI, periodic `[perf]` FPS telemetry, `--screenshot`, and headless smoke tests) |
+Use Rust 1.88 or newer and SDL2 development files. On macOS, install SDL2 with `brew install sdl2`. The workspace pins [game-kit](https://github.com/gizlet/game-kit) in the lockfile.
 
-## Building & Testing
-
-```bash
-# macOS (requires `brew install sdl2`)
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-
-# Inspect a local PC/Mac installation (read-only)
-cargo run --release -p opend3-app -- inspect --data "/path/to/install"
-
-# Build a compact handheld pack + optional intro cutscene + `.gzla` Schema 1 split staging dirs
-cargo run --release -p opend3-app -- pack --data "/path/to/install" --out "/path/to/pack" --profile rk3326 --with-videos --split-gzla
-
-# Start on the live 3D Title / 7-class selector (or jump straight into an area/class/DRLG seed)
-cargo run --release -p opend3-app -- world --data "/path/to/pack" --area tristram --title
-cargo run --release -p opend3-app -- world --data "/path/to/pack" --area cathedral --class wizard --spawn-boss --demo-gear
-cargo run --release -p opend3-app -- world --data "/path/to/pack" --area cath_l1 --seed 101
-
-# Audit all SNO records in a local installation (0-panic parser sweep across 39 full-parsed groups)
-cargo run --release -p opend3-app -- audit --data "/path/to/install"
-
-# Headless smoke tests (walk, combat, loot/save, skills, all-skills/runes, props/behaviors, quest/boss, audio, DRLG, world graph)
-cargo run --release -p opend3-app -- world --data "/path/to/pack" --area tristram --test-walk
-cargo run --release -p opend3-app -- world --data "/path/to/pack" --area cathedral --test-combat
-cargo run --release -p opend3-app -- world --data "/path/to/pack" --area cathedral --test-loot
-cargo run --release -p opend3-app -- world --data "/path/to/pack" --area cathedral --test-skills
-cargo run --release -p opend3-app -- world --data "/path/to/pack" --area cathedral --test-skills-all
-cargo run --release -p opend3-app -- world --data "/path/to/pack" --area cathedral --test-props
-cargo run --release -p opend3-app -- world --data "/path/to/pack" --area tristram --test-quest
-cargo run --release -p opend3-app -- world --data "/path/to/pack" --test-audio
-cargo run --release -p opend3-app -- world --data "/path/to/pack" --test-video
-cargo run --release -p opend3-app -- world --data "/path/to/pack" --area cathedral --test-drlg
-cargo run --release -p opend3-app -- world --data "/path/to/pack" --area tristram --test-world-graph
-
-# Linux AArch64 (Gizlet OS Runtime 1, zero Linux SDL2 sysroot required)
-cargo zigbuild --target aarch64-unknown-linux-gnu.2.38 --release --workspace --features opend3-app/evdev
+```sh
+cargo test --locked --workspace
+cargo build --locked --release -p opend3-app
+engine=target/release/opend3
+install="/path/to/local/installation"
+output="/path/to/opend3-data"
+"$engine" inspect --data "$install"
+"$engine" coverage --data "$install" --act 2 --verbose
+"$engine" coverage --data "$install" --json
 ```
 
-## Key Controls & CLI Options
+`coverage` separates record decoding, area resolution, monster readiness, executable power components, event bindings and economic rules. A direct binding has a source reference. A concrete event can also use an inferred target or a local interaction. The verbose report includes examples of unresolved records. The combat subset excludes actors such as civilians and actions such as camera cues. Counts are unique within each act, so the sum can include the same actor in several acts.
 
-- **Movement & combat**: `WASD` move, `J` / `K` / `Space` / `U` / `5` / `6` skills (`A` / `X` / `B` / `R1` / `L2` / `R2` on gamepad), `F` potion (`Y`), `G` interact/loot (`A`), `H` toggle FPS/VRAM telemetry.
-- **Panels & shortcuts**: `I` inventory/paperdoll, `P` skills / runes / passives (3 sub-tabs: `Up/Down` scroll, `Left/Right` pick slot `1`–`6`, `A`/`Enter` equip skill or toggle passive, `Y` cycle rune `无 / A–E`), `C` switch class, `L` quest & lore journal, `M` Act I world map / portals (`Y` re-rolls DRLG dungeon seed), `1`–`4` jump between core areas, `F5` save (persists equipped 6 skills & runes), `O` mute audio, `Esc` close panel / skip cutscene or dialogue (on Title with an existing save: `A`/`Enter` resume, `X`/`N` twice for a new game). On gamepad: `L1` quests (or sub-tab inside a menu), `Select` inventory, `Start` world map (or manual save inside a menu; respawn when dead/wave cleared), `R1` cycle menus (`Inventory → Skills → Quests → WorldMap`), `B` close / skip cutscene or dialogue, `Select+Start` save & quit.
-- **Useful `world` & `pack` flags**: `--area tristram|cain|inn|old_ruins|cathedral|cath_l1|cath_l2|crypt`, `--seed <u64>`, `--class barbarian|demonhunter|wizard|witchdoctor|monk|crusader|necromancer`, `--title`, `--play-intro`, `--no-intro`, `--demo-gear`, `--demo-loot`, `--demo-hud`, `--telemetry`, `--spawn-boss`, `--ui-panel inv|blacksmith|merchant|skills|passives|class|quests|dialogue|title|map`, `--sim-ticks <n>`, `--screenshot <ppm>`, `--no-audio`, `--save-dir <dir>`, `--width` / `--height` / `--render-width` / `--render-height`, `--with-videos`, `--split-gzla`, `--test-video`, `--test-drlg`, `--test-world-graph`, `--test-skills-all`, `--test-props`.
-- **Gizlet OS Schema 5 `port`**: [`gizlet.toml`](gizlet.toml) declares `platform = "port"` with a `download = false` local `gamedata` slot (`mount = "Data"`). Launching without local `.opend3/` data displays a built-in Chinese handheld setup guide instead of exiting silently.
+## Build local packs
+
+This example builds only Act II using a compact texture budget for RK3326 devices.
+
+```sh
+"$engine" pack --data "$install" --out "$output" --profile rk3326 \
+  --max-tex 512 --floor-tex 512 --lightmap-tex 256 --split-acts --act 2
+"$engine" inspect --data "$output" --act 2
+"$engine" world --data "$output" --act 2 --title --save-dir "$HOME/opend3-saves"
+```
+
+| Selection | Output |
+| --- | --- |
+| `--split-acts` | Five independent `actN/.opend3` directories |
+| `--split-acts --acts 1,3,4,5` | Only the requested act directories, leaving other acts in place |
+| `--acts 1,2` | A single combined `.opend3` directory |
+| No selection | A single `.opend3` directory for Act I |
+
+Use separate destinations for combined and split sets. When both are present the split set takes precedence. `--mode subset` packs the selected campaign graph. `--mode full` also processes extra scenes. `--with-videos` requires host `ffmpeg` and transcodes the optional opening video. `--locale` selects an installed language package.
+
+Each v5 world archive stores a compressed index and independently compressed area data. Areas release their navigation and props on travel. Stitched dungeons read tile boundaries and load the selected tiles. Transitions discard inactive graphics resources. The reader accepts v3 and v4 world indexes, which keep the full map data in memory. Rebuild for current content and streaming.
+
+Use `--story-only` with the original source, locale, act selection and output to update the story, monster types and economy in the catalog. It cannot supply missing models, change the world graph or add voices. If the inputs are incompatible, rebuild without that flag. `--split-gzla` creates optional staging directories with `asset.json` and `CHECKSUMS` under each output's `gzla` directory. Repeat the flag when refreshing staged content. These directories are for local verification and are separate from the launcher's local data slot.
+
+## Run on a handheld
+
+```sh
+cargo zigbuild --locked --release --bin opend3 \
+  --target aarch64-unknown-linux-gnu.2.31 --no-default-features --features gl,sdl
+```
+
+Stage the resulting `target/aarch64-unknown-linux-gnu/release/opend3` beside `bin/run.sh` in the app's `bin` directory. The [Gizlet manifest](gizlet.toml) targets OS Runtime 1 and declares a local `gamedata` directory mounted at `Data`. Provide the pack root, including the hidden `.opend3` directories. For a split installation you can copy just `act2/.opend3` into `Data`. Keep the installation data and all derived files private.
+
+The launcher uses KMSDRM and ALSA, a 640×480 window and a 448×336 internal render target by default. `OPEND3_DATA`, `OPEND3_ACT`, `OPEND3_AREA`, `OPEND3_RENDER_WIDTH` and `OPEND3_RENDER_HEIGHT` override discovery or display settings. Set `GIZLET_SAVE_DIR` for persistence outside the launcher. The engine resumes a saved area or starts at the selected act's hub. `--area` takes an actual packed ID shown by `inspect`. At the end of a split act, the hero carries over to the next consecutive installed act. A missing intermediate act stops automatic travel.
+
+Move with the D-pad or WASD. Use A to attack or interact, X for the secondary skill, B for movement or cancel and Y for a potion. Select opens inventory, L opens the quest journal and Start opens the map. Keyboard shortcuts include I for inventory, P for skills, L for the journal, M for the map, F5 to save and H for telemetry.
+
+## What the engine can verify
+
+The installation contains client data for worlds, scene markers, actors, powers, quests, conversations and GameBalance tables. Some world joins, generated layouts, server events and combat timings require local approximations. A manually activated trigger, a wave used in place of a named group or an inferred encounter location is reported as such. Unresolved alternatives stay unresolved. The public engine does not contain original server scripts or a verified official drop table.
+
+The packer preserves supported item and affix ranges, equipment levels, recipe ingredients, gem effects and random affix counts. Required equipment levels are inferred from the client table layout. Unsupported effects, including unimplemented power-specific procs, remain gaps. A usable base template alone does not establish complete legendary behavior. The editable [offline policy](crates/opend3-sim/rules/loot.policy) supplies equipment rates, relative rarity and slot weights, bonus drops, quest payouts and merchant stock. Use `pack --loot-policy <file>` to embed a custom policy. Magic find grants a chance to take the better of two rolls from the same weights. These tuning choices have no claim to official server probabilities.
+
+When the client identifies a playable target, a skill affix stores that skill's numeric ID in the rolled item and in the save. Damage, resource costs, critical chance, cooldowns and duration apply only to that skill. A projectile, ground effect, dash or summon keeps the critical chance bonus from its cast. Older unqualified save entries cannot supply a skill ID. Monster-type bonuses use the target record, with no type bonus when an older pack omits that record.
+
+On-hit control probabilities come from the equipment tables. The offline simulator chooses effect duration, boss resistance and displacement. It distinguishes fear, blinding, chilling, immobilization, knockback, slow, freeze and stun. Equipment upgrades require the exact input template and never consume equipped or socketed items. A recipe with more eligible copies than required is rejected to avoid silently choosing a favorite item.
+
+```sh
+for check in walk world-graph drlg combat boss skills skills-all props loot economy story quest audio; do
+  "$engine" world --data "$output" --act 2 --no-audio "--test-$check" || exit 1
+done
+```
+
+* Omit `--act` for a headless run across all installed split acts. `--test-world-graph` exercises navigation on every node and checks portal targets. `--test-drlg` checks connectivity on a set of seeds.
+* `--test-story` simulates travel and interactions, loads map navigation and checks combat deaths. It uses isolated level-12 encounters with enemies staged near the hero and assisted boss fights. This does not measure game difficulty or an unassisted playthrough. `--test-quest` also verifies payouts and serializes and restores quest checkpoints. `--test-audio` verifies the packed clips even with playback disabled.
+* `--test-economy` samples equipment and vendor rolls at levels 1–70 and exercises every emitted recipe, gem combination and socket category. Coverage against the original source is reported separately by `coverage`.
+* Run `world --data "$output" --act 2 --test-stream --no-intro` on a graphical device. It renders 100 frames in each of three visits, from hub to dungeon and back. It reports frame rate after ten warm-up frames per visit and times the transitions separately. The Linux check fails at a process high-water RSS of 1 GB. It samples a route, and excludes driver allocations outside process RSS. Headless checks, screenshots and the stream test leave user saves alone.
+
+## Workspace
+
+| Crate | Role |
+| --- | --- |
+| `opend3-formats` | Offline archive and typed source record readers |
+| `opend3-pack` | Campaign compiler, content selection, optimization and indexed archives |
+| `opend3-sim` | Graphics-independent navigation, combat, economy, quests and saves |
+| `opend3-render` and `opend3-app` | Renderer, interactive client and diagnostic commands |
+| `opend3-net` and `opend3-server` | Private LAN protocol and headless simulation server |
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

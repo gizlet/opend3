@@ -4,6 +4,7 @@ mod areas;
 mod audio;
 mod coverage_cmd;
 mod coverage_cmd_dump;
+mod economy_test;
 mod missing_data;
 mod story_test;
 mod ui;
@@ -52,11 +53,11 @@ fn usage() -> ! {
            opend3 coverage --data <casc_dir> [--act <1-5>] [--verbose] [--json]\n\
            opend3 model   --data <dir> (--name <name> | --sno <id>) [view options]\n\
            opend3 scene   --data <dir> (--name <name> | --sno <id>) [view options]\n\
-           opend3 world   --data <dir> [--area tristram|cain|inn|old_ruins|cathedral|cath_l1|cath_l2|crypt] [view options]\n\
+           opend3 world   --data <dir> [--act N] [--area id] [view options]\n\
            opend3 pack    --data <casc_dir> --out <pack_dir> [--acts 1,2] [pack options]\n\
          \n\
-         View & world options (`--data` auto-detects `.opend3/pack.json` or raw CASC):\n\
-           --area <id>           World preset: tristram (default), cain, cathedral, inn\n\
+         View and world options (`world` uses local packs, `model` and `scene` read CASC):\n\
+           --area <id>           Area id from the pack (default: saved area or act hub)\n\
            --look <idx>          Appearance look index (default: 0)\n\
            --all-subobjs         Render all subobjects (including alternate armor/gibs)\n\
            --no-props            Skip MarkerSet actor props in `world` mode\n\
@@ -73,19 +74,22 @@ fn usage() -> ! {
            --screenshot <ppm>    Render one frame offscreen, save PPM, and exit\n\
            --test-walk           Run headless NavMesh walk/collision smoke test and exit\n\
            --test-combat         Run headless combat/AI smoke test on a packed area and exit\n\
+           --test-economy        Check packed drops, vendors, recipes and gem effects\n\
            --test-loot           Run headless loot/equip/blacksmith/vendor/save smoke test and exit\n\
            --test-skills         Run headless 7-class skill/affix smoke test and exit\n\
            --test-skills-all     Exercise every catalog active skill & rune across all 7 classes\n\
            --test-props          Test destructibles, chests, shrines & all 8 monster behaviors\n\
-           --test-quest          Play the first data quest step that asks for a boss: wave, 3-phase boss, reward, save\n\
+           --test-stream         Render the hub, a dungeon, and the hub again, logging peak RSS\n\
+           --test-boss           Exercise the packed boss encounters\n\
+           --test-quest          Verify story events, rewards, and checkpoint save/load\n\
            --test-story          Drive every packed quest (or `--act N`) through its data steps headlessly\n\
            --test-audio          Decode every packed SFX/BGM clip and verify non-silent PCM\n\
            --test-video          Decode sample cutscene frames + audio from video.od3vid\n\
            --test-drlg           Run headless seeded DRLG generation & NavMesh connectivity test\n\
-           --test-world-graph    Traverse all connected Act I areas/portals headlessly\n\
+           --test-world-graph    Walk each packed map and check its spawn and portals\n\
            --seed <u64>          Override DRLG dungeon seed for the target area\n\
            --class <name>        Hero class: barbarian|demonhunter|wizard|witchdoctor|monk|crusader|necromancer\n\
-           --spawn-boss          Spawn the Skeleton King boss immediately in the current area\n\
+           --spawn-boss          Spawn the boss defined for the current area\n\
            --title               Start on the live 3D Title / Character Select screen\n\
            --play-intro          Play opening cinematic from video.od3vid before entering the game\n\
            --no-intro            Skip automatic opening cinematic when launching with --title\n\
@@ -102,20 +106,24 @@ fn usage() -> ! {
          \n\
          Pack options:\n\
            --out <dir>           Output directory (writes `<dir>/.opend3/`)\n\
-           --mode <mode>         subset (default, 4 playable areas) | full (all scenes)\n\
+           --mode <mode>         subset (default, selected acts) | full (extra scenes)\n\
            --profile <name>      rk3326 (default) | h700 | desktop\n\
            --lightmap-tex <dim>  Override baked lightmap max dimension\n\
-           --floor-tex <dim>     Override baked 5-layer floor texture size (default: 512 rk3326)\n\
-           --chunk-size <units>  Override static chunk batch size (default: 120)\n\
+           --floor-tex <dim>     Override baked 5-layer floor texture size (default: 2048 rk3326)\n\
+           --chunk-size <units>  Override static chunk batch size (default: 80 rk3326)\n\
            --qem-ratio <f32>     Override scene QEM surviving triangle ratio (0.1..=1.0)\n\
            --limit-scenes <n>    Cap extra scenes in `full` mode\n\
+           --acts <list>         Comma-separated act numbers, for example 1,2\n\
+           --split-acts          Write one pack per act under act<N> (default: all five)\n\
+           --loot-policy <file>  Pack offline loot, quest and merchant rules\n\
+           --story-only          Refresh the story and economy in a matching existing pack\n\
            --split-gzla          Also emit Gizlet `.gzla` Schema 1 staging dirs under `<out>/gzla/`\n\
            --with-videos         Transcode CASC `.ogv` opening cinematic into `.opend3/video.od3vid` (requires host `ffmpeg`)"
     );
     process::exit(2);
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Opts {
     pub(crate) act: Option<u8>,
     pub(crate) acts: Option<Vec<u8>>,
@@ -136,16 +144,21 @@ pub(crate) struct Opts {
     pub(crate) no_props: bool,
     pub(crate) no_hud: bool,
     pub(crate) no_lightmap: bool,
+    pub(crate) test_stream: bool,
     pub(crate) test_walk: bool,
     pub(crate) test_combat: bool,
     pub(crate) test_boss: bool,
     pub(crate) test_loot: bool,
+    pub(crate) test_economy: bool,
     pub(crate) test_skills: bool,
     pub(crate) test_skills_all: bool,
     pub(crate) test_props: bool,
     pub(crate) test_quest: bool,
     pub(crate) test_story: bool,
     pub(crate) story_only: bool,
+    pub(crate) loot_policy: Option<String>,
+    /// `pack`: write one self-contained pack per act (`<out>/act<N>/`).
+    pub(crate) split_acts: bool,
     pub(crate) test_audio: bool,
     pub(crate) test_video: bool,
     pub(crate) test_drlg: bool,
@@ -214,16 +227,20 @@ fn parse_opts(args: &[String]) -> Opts {
             "--no-props" => o.no_props = true,
             "--no-hud" => o.no_hud = true,
             "--no-lightmap" => o.no_lightmap = true,
+            "--test-stream" => o.test_stream = true,
             "--test-walk" => o.test_walk = true,
             "--test-combat" => o.test_combat = true,
             "--test-boss" => o.test_boss = true,
+            "--test-economy" => o.test_economy = true,
             "--test-loot" => o.test_loot = true,
             "--test-skills" => o.test_skills = true,
             "--test-skills-all" => o.test_skills_all = true,
             "--test-props" => o.test_props = true,
             "--test-quest" => o.test_quest = true,
             "--test-story" => o.test_story = true,
+            "--loot-policy" => o.loot_policy = Some(next(&mut i).to_string()),
             "--story-only" => o.story_only = true,
+            "--split-acts" => o.split_acts = true,
             "--test-audio" => o.test_audio = true,
             "--test-video" => o.test_video = true,
             "--test-drlg" => o.test_drlg = true,
@@ -310,6 +327,36 @@ fn open_casc(data: &str, locale: Option<&str>) -> CascArchive {
     arc
 }
 
+impl Opts {
+    fn headless(&self) -> bool {
+        self.test_walk
+            || self.test_combat
+            || self.test_boss
+            || self.test_economy
+            || self.test_loot
+            || self.test_skills
+            || self.test_skills_all
+            || self.test_props
+            || self.test_quest
+            || self.test_story
+            || self.test_audio
+            || self.test_video
+            || self.test_drlg
+            || self.test_world_graph
+    }
+
+    fn save_path(&self) -> Option<std::path::PathBuf> {
+        if self.screenshot.is_some() || self.headless() || self.test_stream {
+            return None;
+        }
+        self.save_dir
+            .clone()
+            .or_else(|| env::var("GIZLET_SAVE_DIR").ok())
+            .filter(|s| !s.is_empty())
+            .map(|d| std::path::PathBuf::from(d).join(opend3_sim::save::DEFAULT_SAVE_FILE))
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h") {
@@ -337,54 +384,47 @@ fn main() {
             coverage_cmd::run_coverage(&arc, &opts)
         }
         "world" => {
-            let is_headless_smoke = opts.test_walk
-                || opts.test_combat
-                || opts.test_boss
-                || opts.test_loot
-                || opts.test_skills
-                || opts.test_skills_all
-                || opts.test_props
-                || opts.test_quest
-                || opts.test_story
-                || opts.test_audio
-                || opts.test_video
-                || opts.test_drlg
-                || opts.test_world_graph;
             if opts.demo_missing_data {
                 missing_data::show_missing_data_screen(data, &opts)
             } else {
-                let t0 = Instant::now();
-                match PackRuntime::try_open(data) {
-                    Ok(Some(pack)) => {
-                        eprintln!(
-                            "Opened pack v{} ({}/{}, source={} {}, locale={}) in {:.2}s",
-                            pack.manifest.version,
-                            pack.manifest.mode,
-                            pack.manifest.profile,
-                            pack.manifest.source_branch,
-                            pack.manifest.source_version,
-                            pack.manifest.locale,
-                            t0.elapsed().as_secs_f32()
-                        );
-                        run_world(WorldSource::Pack(Box::new(pack)), &opts)
-                    }
-                    Ok(None) => {
-                        let has_casc = std::path::Path::new(data).join(".build.info").is_file();
-                        if has_casc {
-                            let arc = open_casc(data, opts.locale.as_deref());
-                            run_world(WorldSource::Casc(Box::new(arc)), &opts)
-                        } else if !is_headless_smoke {
-                            missing_data::show_missing_data_screen(data, &opts)
-                        } else {
-                            Err(format!(
-                                "no `.opend3/pack.json` or `.build.info` found in `{data}`"
-                            ))
+                let acts = opend3_pack::act_pack_dirs(data);
+                if !acts.is_empty() {
+                    run_act_packs(&acts, &opts)
+                } else {
+                    let t0 = Instant::now();
+                    match PackRuntime::try_open(data) {
+                        Ok(Some(pack)) => {
+                            eprintln!(
+                                "Opened pack v{} ({}/{}, source={} {}, locale={}) in {:.2}s",
+                                pack.manifest.version,
+                                pack.manifest.mode,
+                                pack.manifest.profile,
+                                pack.manifest.source_branch,
+                                pack.manifest.source_version,
+                                pack.manifest.locale,
+                                t0.elapsed().as_secs_f32()
+                            );
+                            run_world(WorldSource::Pack(Box::new(pack)), &opts)
                         }
+                        Ok(None) => {
+                            let has_casc = std::path::Path::new(data).join(".build.info").is_file();
+                            if has_casc {
+                                let arc = open_casc(data, opts.locale.as_deref());
+                                run_world(WorldSource::Casc(Box::new(arc)), &opts)
+                            } else if !opts.headless() && !opts.test_stream {
+                                missing_data::show_missing_data_screen(data, &opts)
+                            } else {
+                                Err(format!(
+                                    "no `.opend3/pack.json` or `.build.info` found in `{data}`"
+                                ))
+                            }
+                        }
+                        Err(e) => Err(e),
                     }
-                    Err(e) => Err(e),
                 }
             }
         }
+        "inspect" if !opend3_pack::act_pack_dirs(data).is_empty() => inspect_acts(data, opts.act),
         "inspect" => match PackRuntime::try_open(data) {
             Ok(Some(pack)) => {
                 let m = &pack.manifest;
@@ -475,20 +515,63 @@ fn run_pack(data: &str, opts: &Opts) -> Result<(), String> {
     if let Some(v) = opts.qem_ratio {
         po.scene_qem_ratio = v;
     }
+    po.loot_policy = opts
+        .loot_policy
+        .as_ref()
+        .map(std::fs::read_to_string)
+        .transpose()
+        .map_err(|e| format!("loot policy: {e}"))?;
     po.locale = opts.locale.clone();
     po.limit_scenes = opts.limit_scenes;
     po.split_gzla = opts.split_gzla;
     po.with_videos = opts.with_videos;
+    if opts.acts.is_some() && opts.act.is_some() {
+        return Err("specify either --act or --acts".into());
+    }
     if let Some(acts) = &opts.acts {
         po.acts = acts.clone();
+    } else if let Some(act) = opts.act {
+        po.acts = vec![act];
+    } else if opts.split_acts {
+        po.acts = (1..=5).collect();
+    }
+    po.acts.sort_unstable();
+    if po.acts.is_empty()
+        || po.acts.iter().any(|a| !(1..=5).contains(a))
+        || po.acts.windows(2).any(|a| a[0] == a[1])
+    {
+        return Err("expected distinct act numbers from 1 to 5".into());
     }
 
+    if opts.split_acts {
+        let acts = po.acts.clone();
+        for a in acts {
+            let dir = std::path::Path::new(out).join(format!("act{a}"));
+            let dir = dir.to_string_lossy().to_string();
+            let mut act_po = po.clone();
+            act_po.acts = vec![a];
+            act_po.split_act = Some(a);
+            if opts.story_only {
+                let msg = opend3_pack::packer::refresh_story(data, dir.as_str(), &act_po)?;
+                println!("PASS pack --story-only -> {dir} | {msg}");
+                continue;
+            }
+            let report = build_pack(data, dir.as_str(), &act_po)?;
+            print_pack_report(&dir, &report);
+        }
+        return Ok(());
+    }
     if opts.story_only {
         let msg = opend3_pack::packer::refresh_story(data, out, &po)?;
         println!("PASS pack --story-only -> {out} | {msg}");
         return Ok(());
     }
     let report = build_pack(data, out, &po)?;
+    print_pack_report(out, &report);
+    Ok(())
+}
+
+fn print_pack_report(out: &str, report: &opend3_pack::packer::PackReport) {
     let m = &report.manifest;
     println!(
         "PASS pack -> {out}/.opend3/ ({}/{}, {:.2}s) | apps={} clips={} monsters={} items={} audio={} tex={} (floors={} skipped={}) | batches {} -> {} | tris {} -> {} | {:.2} MiB",
@@ -519,7 +602,6 @@ fn run_pack(data: &str, opts: &Opts) -> Result<(), String> {
             sh.stage_dir.display()
         );
     }
-    Ok(())
 }
 
 fn run_audit(arc: &CascArchive, opts: &Opts) -> Result<(), String> {
@@ -913,4 +995,216 @@ fn run_view(arc: &CascArchive, opts: &Opts, is_scene: bool) -> Result<(), String
     renderer.destroy_appearance(&mut gpu, gpu_app);
     renderer.destroy(&mut gpu);
     Ok(())
+}
+
+fn act_catalog(path: &std::path::Path) -> Result<opend3_pack::CatalogPack, String> {
+    let dir = opend3_pack::find_pack_dir(path)
+        .ok_or_else(|| format!("missing pack in {}", path.display()))?;
+    opend3_pack::CatalogPack::open(dir.join(opend3_pack::PACK_CATALOG_FILE))
+        .map_err(|e| e.to_string())
+}
+
+fn inspect_acts(root: &str, only: Option<u8>) -> Result<(), String> {
+    let mut found = false;
+    for (act, path) in opend3_pack::act_pack_dirs(root) {
+        if only.is_some_and(|a| a != act) {
+            continue;
+        }
+        let cat = act_catalog(&path)?;
+        let nodes = cat.world_nodes();
+        println!(
+            "Act {act} | {} areas | {} quests | {}",
+            nodes.len(),
+            cat.story().quests.len(),
+            path.display()
+        );
+        for n in nodes {
+            println!(
+                "  {} {} {}",
+                n.id,
+                n.title,
+                if n.is_hub { "[hub]" } else { "" }
+            );
+        }
+        found = true;
+    }
+    if !found {
+        return Err(format!("act {only:?} is not installed"));
+    }
+    Ok(())
+}
+
+type ActDirs = [(u8, std::path::PathBuf)];
+
+/// Open one world at a time. Only a hero snapshot crosses the boundary, including
+/// in sessions without a save directory. A missing middle act ends progression.
+fn run_act_packs(acts: &ActDirs, opts: &Opts) -> Result<(), String> {
+    let all = opts.headless() && opts.act.is_none() && opts.area.is_empty();
+    let mut act = if all {
+        acts[0].0
+    } else {
+        current_act(acts, opts)?
+    };
+    let mut opts = opts.clone();
+    let mut session = world::Transition::default();
+    loop {
+        let (i, (_, dir)) = acts
+            .iter()
+            .enumerate()
+            .find(|(_, (a, _))| *a == act)
+            .ok_or_else(|| format!("act {act} is not installed"))?;
+        let pack =
+            PackRuntime::try_open(dir)?.ok_or_else(|| format!("no pack in {}", dir.display()))?;
+        let nodes = pack.catalog.world_nodes();
+        if nodes.is_empty()
+            || nodes.iter().any(|n| n.act != act)
+            || pack.catalog.story().quests.iter().any(|q| q.act != act)
+        {
+            return Err(format!(
+                "act {act} catalog does not match its installation directory"
+            ));
+        }
+        eprintln!(
+            "Opened act {act} pack v{} ({} areas, {} indexed entries)",
+            pack.manifest.version,
+            nodes.len(),
+            pack.world.area_count()
+        );
+        let following = acts.get(i + 1).map(|a| a.0);
+        session.next = following.filter(|n| *n == act + 1);
+        opts.act = Some(act);
+        world::run_session(WorldSource::Pack(Box::new(pack)), &opts, &mut session)?;
+        let next = if all {
+            following
+        } else if session.hero.is_some() {
+            session.next
+        } else {
+            None
+        };
+        let Some(n) = next else { return Ok(()) };
+        act = n;
+        opts.area.clear();
+        opts.start_title = false;
+        opts.play_intro = false;
+        opts.hero_class = None;
+    }
+}
+
+fn current_act(acts: &ActDirs, opts: &Opts) -> Result<u8, String> {
+    if let Some(a) = opts.act {
+        return Ok(a);
+    }
+    let save = opts
+        .save_path()
+        .filter(|p| p.is_file())
+        .map(opend3_sim::save::SaveData::read_file)
+        .transpose()?;
+    if opts.area.is_empty() && save.is_none() {
+        return Ok(acts[0].0);
+    }
+    let mut first_unfinished = None;
+    for (idx, (act, dir)) in acts.iter().enumerate() {
+        let cat = act_catalog(dir)?;
+        let contains = |name: &str| {
+            cat.world_nodes()
+                .iter()
+                .any(|n| n.id.eq_ignore_ascii_case(name))
+        };
+        if !opts.area.is_empty() {
+            if contains(&opts.area) {
+                return Ok(*act);
+            }
+            continue;
+        }
+        if let Some(sv) = save.as_ref() {
+            let qs = cat.story().quests;
+            let done = !qs.is_empty() && qs.iter().all(|q| sv.completed_quests.contains(&q.id));
+            if contains(&sv.area_id) {
+                if done && acts.get(idx + 1).is_some_and(|n| n.0 == *act + 1) {
+                    return Ok(*act + 1);
+                }
+                return Ok(*act);
+            }
+            if !done {
+                first_unfinished.get_or_insert(*act);
+            }
+        }
+    }
+    if !opts.area.is_empty() {
+        return Err(format!("unknown packed area `{}`", opts.area));
+    }
+    Ok(first_unfinished.unwrap_or(acts[acts.len() - 1].0))
+}
+
+#[cfg(test)]
+mod campaign_tests {
+    use super::*;
+    use opend3_pack::{
+        CatalogPack, PackedWorldNode, PACK_CATALOG_FILE, PACK_DIR_NAME, PACK_MANIFEST_FILE,
+    };
+    use opend3_sim::save::{SaveData, DEFAULT_SAVE_FILE};
+    use opend3_sim::story::{Quest, Story};
+
+    #[test]
+    fn discovery_and_resumption_follow_catalogs_without_opening_meshes() {
+        let root = std::env::temp_dir().join(format!("opend3-discovery-{}", std::process::id()));
+        let install = |act: u8| {
+            let dir = root.join(format!("act{act}")).join(PACK_DIR_NAME);
+            let mut c = CatalogPack::default();
+            c.set_world_nodes(&[PackedWorldNode {
+                id: format!("node{act}"),
+                title: String::new(),
+                subtitle: String::new(),
+                act,
+                is_town: true,
+                is_drlg: false,
+                is_hub: true,
+                is_outdoor: true,
+                level_area_sno: 12,
+                world_sno: 15,
+                pool_id: String::new(),
+                rooms: 0,
+                seed: 0,
+                map_x: 0.,
+                map_y: 0.,
+                links: Vec::new(),
+            }]);
+            c.set_story(&Story {
+                quests: vec![Quest {
+                    sno: i32::from(act),
+                    id: format!("q{act}"),
+                    act,
+                    title: String::new(),
+                    description: String::new(),
+                    first_step: 1,
+                    steps: Vec::new(),
+                }],
+                conversations: Vec::new(),
+            });
+            c.write_to_file(dir.join(PACK_CATALOG_FILE)).unwrap();
+            std::fs::write(dir.join(PACK_MANIFEST_FILE), "{}").unwrap();
+        };
+        install(3);
+        install(1);
+        install(6);
+        let mut opts = Opts {
+            save_dir: Some(root.display().to_string()),
+            ..Opts::default()
+        };
+        let save = SaveData::from_json(r#"{"area_id":"node1","completed_quests":["q1"]}"#).unwrap();
+        save.write_atomic(root.join(DEFAULT_SAVE_FILE)).unwrap();
+        let partial = opend3_pack::act_pack_dirs(&root);
+        assert_eq!(partial.len(), 2);
+        assert_eq!(current_act(&partial, &opts).unwrap(), 1);
+        install(2);
+        let acts = opend3_pack::act_pack_dirs(&root);
+        assert_eq!(current_act(&acts, &opts).unwrap(), 2);
+        opts.area = "node3".into();
+        assert_eq!(current_act(&acts, &opts).unwrap(), 3);
+        opts.area.clear();
+        opts.test_story = true;
+        assert_eq!(current_act(&acts, &opts).unwrap(), 1);
+        assert!(opts.save_path().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -1,6 +1,6 @@
 //! Level area → tileset resolution and area plans.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use opend3_formats::world_data::SceneRole;
 
@@ -87,8 +87,9 @@ impl AreaPlan {
 /// Lower-case identity tokens of a name, splitting `_`, separators and camelCase, keeping
 /// the fused lower-case words too (`StingingWinds` → `stingingwinds`, `stinging`, `winds`),
 /// and stripping trailing digits (`Cath01` → `cath`).
-pub fn identity_tokens(s: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
+pub fn identity_tokens(s: &str) -> BTreeSet<String> {
+    // Stable summation order matters when several families have the same score.
+    let mut out = BTreeSet::new();
     let mut push = |t: &str| {
         let t = t
             .trim_end_matches(|c: char| c.is_ascii_digit())
@@ -117,6 +118,16 @@ pub fn identity_tokens(s: &str) -> HashSet<String> {
     out
 }
 
+/// When a level and world agree up to their act separator, keep a matching
+/// scene family ahead of unrelated families that share only an actor name.
+fn shared_family_prefix(world: &str, area: &str) -> Option<String> {
+    let (prefix, rest) = area.split_once('_')?;
+    if super::act_number(prefix) == 0 || !format!("{prefix}{rest}").eq_ignore_ascii_case(world) {
+        return None;
+    }
+    Some(world.to_ascii_lowercase())
+}
+
 fn tokens_match(a: &str, b: &str) -> bool {
     a == b || (a.len() >= 4 && b.len() >= 4 && (a.starts_with(b) || b.starts_with(a)))
 }
@@ -133,7 +144,7 @@ fn token_strength(a: &str, b: &str) -> f32 {
 }
 
 /// IDF-weighted cosine similarity between a signal and a family token set.
-fn similarity(sig: &HashSet<String>, fam: &HashSet<String>, idf: &HashMap<String, f32>) -> f32 {
+fn similarity(sig: &BTreeSet<String>, fam: &BTreeSet<String>, idf: &HashMap<String, f32>) -> f32 {
     let w = |t: &String| idf.get(t).copied().unwrap_or(3.0);
     let mut hit = 0.0;
     for f in fam {
@@ -155,7 +166,7 @@ impl DataModel {
     /// Rank tileset families for a `(World, LevelArea)` by how well their names match the
     /// area's signals. Copies (`p76_`, `ls_`, ...) only count when no original exists.
     pub fn rank_themes(&self, world: i32, la: i32) -> Vec<ThemeMatch> {
-        let signals: Vec<(HashSet<String>, f32)> = self
+        let signals: Vec<(BTreeSet<String>, f32)> = self
             .area_signals(world, la)
             .into_iter()
             .map(|(s, w)| (identity_tokens(&s), w))
@@ -221,6 +232,78 @@ impl DataModel {
             .collect()
     }
 
+    // Start IDs are local to a world and are frequently reused. For a missing
+    // arrival, require both directions of the link and the exact source world.
+    fn reciprocal_arrival(&self, world: i32, la: i32) -> Option<&SceneEntry> {
+        let mut found = None;
+        for source in self
+            .scenes
+            .scenes
+            .iter()
+            .filter(|s| !s.variant && s.buildable())
+        {
+            for incoming in source.portals.iter().filter(|p| {
+                p.dest_world == world && p.dest_level_area == la && p.dest_start_id >= 0
+            }) {
+                for target in self.scenes.scenes.iter().filter(|s| {
+                    !s.variant
+                        && s.buildable()
+                        && s.grid.is_none()
+                        && s.starts.iter().any(|st| st.id == incoming.dest_start_id)
+                        && s.portals.iter().any(|back| {
+                            back.dest_start_id >= 0
+                                && self
+                                    .name(back.dest_world)
+                                    .is_some_and(|w| w.eq_ignore_ascii_case(&source.name))
+                                && source.starts.iter().any(|st| st.id == back.dest_start_id)
+                        })
+                }) {
+                    if found.is_some_and(|s: &SceneEntry| s.sno != target.sno) {
+                        return None;
+                    }
+                    found = Some(target);
+                }
+            }
+        }
+        found
+    }
+
+    fn parent_grid(&self, world: i32, la: i32) -> Option<String> {
+        let rec = self.level_areas.get(&la)?;
+        for parent in [rec.parent_sno, rec.parent2_sno] {
+            let Some(name) = self.name(parent) else {
+                continue;
+            };
+            let same_world = self
+                .acts
+                .iter()
+                .any(|act| act.areas.contains(&(world, parent)))
+                || self
+                    .scenes
+                    .portals()
+                    .any(|p| p.dest_world == world && p.dest_level_area == parent);
+            if !same_world {
+                continue;
+            }
+            // The act prefix is absent from scene families.
+            let Some((_, family)) = name.split_once('_') else {
+                continue;
+            };
+            let family = family.to_ascii_lowercase();
+            if self
+                .scenes
+                .family(&family)
+                .iter()
+                .filter(|s| s.grid.is_some() && s.buildable())
+                .count()
+                >= 2
+            {
+                return Some(family);
+            }
+        }
+        None
+    }
+
     /// Resolve a level area to a buildable plan, or `None` when no tileset matches.
     pub fn plan_area(&self, world: i32, la: i32) -> Option<AreaPlan> {
         let mut ranked = self.rank_themes(world, la);
@@ -252,8 +335,70 @@ impl DataModel {
                     .then(a.family.cmp(&b.family))
             });
         }
-        for theme in ranked.into_iter().take(6) {
-            if let Some((kind, tiles)) = self.layout_theme_for(&theme.family, &expected) {
+        // A parent may be reached only by portal. Resolve its exact family directly,
+        // since an unrelated ambient name can crowd it out of the shortlist.
+        if expected.is_empty()
+            && ranked.first().is_some_and(|t| {
+                identity_tokens(self.name(la).unwrap_or_default())
+                    .is_disjoint(&identity_tokens(&t.family))
+            })
+        {
+            if let Some(family) = self.parent_grid(world, la) {
+                ranked.insert(0, ThemeMatch { family, score: 0.0 });
+            }
+        }
+        if expected.is_empty() {
+            if let Some(stem) = self
+                .name(world)
+                .zip(self.name(la))
+                .and_then(|(w, l)| shared_family_prefix(w, l))
+            {
+                let mut prefix = stem.as_str();
+                while prefix.contains('_') {
+                    if self
+                        .scenes
+                        .family(prefix)
+                        .iter()
+                        .any(|s| s.buildable() && !s.variant)
+                    {
+                        ranked.retain(|t| t.family != prefix);
+                        ranked.insert(
+                            0,
+                            ThemeMatch {
+                                family: prefix.into(),
+                                score: 0.0,
+                            },
+                        );
+                        break;
+                    }
+                    prefix = prefix.rsplit_once('_').unwrap().0;
+                }
+            }
+        }
+        for mut theme in ranked.into_iter().take(6) {
+            if let Some((mut kind, mut tiles)) = self.layout_theme_for(&theme.family, &expected) {
+                if !expected.is_empty()
+                    && !matches!(kind, AreaLayoutKind::Stitched { .. })
+                    && !tiles.iter().any(|tile| {
+                        self.scenes
+                            .get(tile.scene_sno)
+                            .is_some_and(|s| s.starts.iter().any(|st| expected.contains(&st.id)))
+                    })
+                {
+                    if let Some(scene) = self.reciprocal_arrival(world, la) {
+                        theme = ThemeMatch {
+                            family: scene.family.clone(),
+                            score: 0.0,
+                        };
+                        kind = AreaLayoutKind::Single;
+                        tiles = vec![PlanTile {
+                            scene_sno: scene.sno,
+                            origin: [0.0, 0.0],
+                            exits: scene.nav_exits,
+                            role: scene.role,
+                        }];
+                    }
+                }
                 let id = self
                     .name(la)
                     .unwrap_or("area")
@@ -295,7 +440,12 @@ impl DataModel {
         let grid: Vec<&SceneEntry> = own
             .iter()
             .copied()
-            .filter(|s| s.grid.is_some() && s.buildable())
+            // A narrow bridge can carry the only arrival marker. Keep such a tile
+            // alongside its grid when its walkable region reaches a real border.
+            .filter(|s| {
+                s.grid.is_some()
+                    && (s.buildable() || (has_start(s) && s.appearance_sno > 0 && s.nav_exits != 0))
+            })
             .collect();
         if grid.len() >= 2 {
             let min_e = grid.iter().map(|s| s.grid.unwrap().0).min().unwrap();
@@ -310,7 +460,7 @@ impl DataModel {
                 let (w, h) = s.world_size();
                 tiles.push(PlanTile {
                     scene_sno: s.sno,
-                    origin: [(so - min_s) as f32 * h, (e - min_e) as f32 * w],
+                    origin: [(so - min_s) as f32 * w, (e - min_e) as f32 * h],
                     exits: s.nav_exits,
                     role: s.role,
                 });
@@ -343,7 +493,7 @@ impl DataModel {
                     scene_sno: s.sno,
                     origin: [0.0, 0.0],
                     exits: if s.name_exits & s.nav_exits != 0 {
-                        s.name_exits
+                        s.name_exits & s.nav_exits
                     } else {
                         s.nav_exits
                     },
@@ -380,6 +530,16 @@ fn prefer_originals(v: Vec<&SceneEntry>) -> Vec<&SceneEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn family_prefix_needs_the_full_world_identity() {
+        assert_eq!(
+            shared_family_prefix("a2Dun_Gate_01", "A2_Dun_Gate_01").as_deref(),
+            Some("a2dun_gate_01")
+        );
+        assert!(shared_family_prefix("a2Dun_Gate_01", "A2_Dun_Gate_02").is_none());
+        assert!(shared_family_prefix("a2Dun_Gate_01", "A1_Dun_Gate_01").is_none());
+    }
 
     #[test]
     fn identity_tokens_split_camel_and_strip_digits() {

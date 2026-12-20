@@ -1,4 +1,4 @@
-//! Indexed binary archive `world.od3pak` (`b"OD3PAK1\0"`, version 2) storing packed
+//! Indexed binary archive `world.od3pak` (`b"OD3PAK1\0"`, version 5) storing packed
 //! playable areas, NavMesh tiles, prop placements, monster archetypes, O(1) seekable
 //! `PackedAppearance` blobs (including skeletons), and pre-baked `PackedAnimClip` blobs.
 
@@ -19,9 +19,10 @@ use opend3_formats::scene::NavGridSquare;
 use crate::anim::{PackedAnimClip, PackedBone, PackedBoneTrack, ANIM_SLOT_COUNT};
 use crate::mesh::{PackedAppearance, PackedSkin, PackedSubMesh, PackedVertex};
 
-/// World pack format version (`v4` = zlib-compressed appearances, clips & index table;
-/// `WorldPack::open` also reads uncompressed `v3` packs for backward compatibility).
-pub const PACK_FORMAT_VERSION: u32 = 4;
+/// V5 gives each area an independent compressed payload. V3 and v4 embedded
+/// every NavMesh and prop list in the index and are still readable.
+pub const PACK_FORMAT_VERSION: u32 = 5;
+const MAX_AREA_BYTES: usize = 64 * 1024 * 1024;
 pub const PACK_MIN_READ_VERSION: u32 = 3;
 pub const PACK_DIR_NAME: &str = ".opend3";
 pub const PACK_MANIFEST_FILE: &str = "pack.json";
@@ -173,8 +174,29 @@ pub fn write_world_pack<P: AsRef<Path>>(path: P, input: &WorldPackInput<'_>) -> 
     }
 
     index.write_u32(input.areas.len() as u32);
+    let mut ids = std::collections::HashSet::new();
     for area in input.areas {
-        encode_area(&mut index, area);
+        if area.id.is_empty() || !ids.insert(area.id.to_ascii_lowercase()) {
+            return Err(PackError::InvalidData(format!(
+                "empty or duplicate area id {:?}",
+                area.id
+            )));
+        }
+        let mut payload = BinWriter::new();
+        encode_area(&mut payload, area);
+        if payload.len() > MAX_AREA_BYTES {
+            return Err(PackError::InvalidData(format!(
+                "area {} exceeds the streaming budget",
+                area.id
+            )));
+        }
+        let blob = zlib_compress(payload.as_bytes())?;
+        index.write_str(&area.id);
+        index.write_u64(cur_offset);
+        index.write_u32(blob.len() as u32);
+        index.write_u32(payload.len() as u32);
+        file.write_all(&blob)?;
+        cur_offset += blob.len() as u64;
     }
 
     let table_offset = cur_offset;
@@ -195,6 +217,15 @@ pub fn write_world_pack<P: AsRef<Path>>(path: P, input: &WorldPackInput<'_>) -> 
     Ok(cur_offset)
 }
 
+enum AreaEntry {
+    Embedded(Box<PackedArea>),
+    OnDisk {
+        offset: u64,
+        size: u32,
+        decoded_size: u32,
+    },
+}
+
 pub struct WorldPack {
     file: File,
     #[cfg(not(unix))]
@@ -206,7 +237,7 @@ pub struct WorldPack {
     app_index: HashMap<i32, (u64, u32)>,
     clip_index: HashMap<(i32, i32), (u64, u32)>,
     monsters: Vec<PackedMonsterArchetype>,
-    areas: Vec<PackedArea>,
+    areas: HashMap<String, AreaEntry>,
 }
 
 impl WorldPack {
@@ -232,7 +263,10 @@ impl WorldPack {
         let _app_count = hr.read_u32()?;
         let table_offset = hr.read_u64()?;
         let table_len = hr.read_u64()?;
-        if table_offset < HEADER_SIZE as u64 || table_offset + table_len > file_len {
+        if table_offset < HEADER_SIZE as u64
+            || table_offset > file_len
+            || table_len > file_len - table_offset
+        {
             return Err(PackError::InvalidData(
                 "world pack table out of bounds".into(),
             ));
@@ -259,7 +293,8 @@ impl WorldPack {
             let sno_id = tr.read_i32()?;
             let off = tr.read_u64()?;
             let len = tr.read_u32()?;
-            if off < HEADER_SIZE as u64 || off + (len as u64) > table_offset {
+            if off < HEADER_SIZE as u64 || off > table_offset || u64::from(len) > table_offset - off
+            {
                 return Err(PackError::InvalidData(format!(
                     "appearance {sno_id} out of bounds"
                 )));
@@ -274,7 +309,8 @@ impl WorldPack {
             let anim_sno = tr.read_i32()?;
             let off = tr.read_u64()?;
             let len = tr.read_u32()?;
-            if off < HEADER_SIZE as u64 || off + (len as u64) > table_offset {
+            if off < HEADER_SIZE as u64 || off > table_offset || u64::from(len) > table_offset - off
+            {
                 return Err(PackError::InvalidData(format!(
                     "clip ({app_sno},{anim_sno}) out of bounds"
                 )));
@@ -289,9 +325,40 @@ impl WorldPack {
         }
 
         let n_areas = tr.read_u32()? as usize;
-        let mut areas = Vec::with_capacity(n_areas);
+        let mut areas = HashMap::new();
         for _ in 0..n_areas {
-            areas.push(decode_area(&mut tr)?);
+            let (id, entry) = if version < 5 {
+                let area = decode_area(&mut tr)?;
+                (area.id.clone(), AreaEntry::Embedded(Box::new(area)))
+            } else {
+                let id = tr.read_str()?;
+                let offset = tr.read_u64()?;
+                let size = tr.read_u32()?;
+                let decoded_size = tr.read_u32()?;
+                if offset < HEADER_SIZE as u64
+                    || offset > table_offset
+                    || u64::from(size) > table_offset - offset
+                    || size == 0
+                    || decoded_size == 0
+                    || decoded_size as usize > MAX_AREA_BYTES
+                    || size as usize > MAX_AREA_BYTES * 2
+                {
+                    return Err(PackError::InvalidData(format!("invalid area record {id}")));
+                }
+                (
+                    id,
+                    AreaEntry::OnDisk {
+                        offset,
+                        size,
+                        decoded_size,
+                    },
+                )
+            };
+            if id.is_empty() || areas.insert(id.to_ascii_lowercase(), entry).is_some() {
+                return Err(PackError::InvalidData(format!(
+                    "empty or duplicate area id {id:?}"
+                )));
+            }
         }
 
         Ok(Self {
@@ -333,12 +400,47 @@ impl WorldPack {
         self.clip_index.len()
     }
 
-    pub fn areas(&self) -> &[PackedArea] {
-        &self.areas
+    pub fn area_count(&self) -> usize {
+        self.areas.len()
     }
 
-    pub fn area(&self, name: &str) -> Option<&PackedArea> {
-        self.areas.iter().find(|a| a.id.eq_ignore_ascii_case(name))
+    /// Loads just the requested area or DRLG tile. The caller owns the decoded data,
+    /// so dropping a zone also releases its navigation grid and props.
+    pub fn read_area(&self, name: &str) -> Result<PackedArea> {
+        let entry = self
+            .areas
+            .get(&name.to_ascii_lowercase())
+            .ok_or_else(|| PackError::NotFound(format!("area `{name}` not in world pack")))?;
+        match entry {
+            AreaEntry::Embedded(a) => Ok((**a).clone()),
+            &AreaEntry::OnDisk {
+                offset,
+                size,
+                decoded_size,
+            } => {
+                let mut compressed = vec![0; size as usize];
+                #[cfg(not(unix))]
+                let _guard = self.lock.lock().unwrap();
+                read_at(&self.file, offset, &mut compressed)?;
+                let mut raw = Vec::with_capacity(decoded_size as usize);
+                ZlibDecoder::new(compressed.as_slice())
+                    .take(u64::from(decoded_size) + 1)
+                    .read_to_end(&mut raw)?;
+                if raw.len() != decoded_size as usize {
+                    return Err(PackError::InvalidData(format!(
+                        "area `{name}` has incorrect length"
+                    )));
+                }
+                let mut r = BinReader::new(&raw);
+                let area = decode_area(&mut r)?;
+                if r.remaining() != 0 || !area.id.eq_ignore_ascii_case(name) {
+                    return Err(PackError::InvalidData(format!(
+                        "area index mismatch for `{name}`"
+                    )));
+                }
+                Ok(area)
+            }
+        }
     }
 
     /// Whether appearance `sno_id` is packed.
@@ -493,6 +595,9 @@ fn decode_area(r: &mut BinReader<'_>) -> Result<PackedArea> {
     let default_pitch = r.read_f32()?;
     let default_dist = r.read_f32()?;
     let n_tiles = r.read_u32()? as usize;
+    if n_tiles > r.remaining() / 20 {
+        return Err(PackError::InvalidData("invalid area tile count".into()));
+    }
     let mut tiles = Vec::with_capacity(n_tiles);
     for _ in 0..n_tiles {
         let origin_x = r.read_f32()?;
@@ -501,6 +606,11 @@ fn decode_area(r: &mut BinReader<'_>) -> Result<PackedArea> {
         let squares_x = r.read_u16()?;
         let squares_y = r.read_u16()?;
         let n_sq = r.read_u32()? as usize;
+        if n_sq != usize::from(squares_x) * usize::from(squares_y) || n_sq > r.remaining() / 6 {
+            return Err(PackError::InvalidData(
+                "invalid navigation grid size".into(),
+            ));
+        }
         let mut squares = Vec::with_capacity(n_sq);
         for _ in 0..n_sq {
             squares.push(NavGridSquare {
@@ -518,6 +628,9 @@ fn decode_area(r: &mut BinReader<'_>) -> Result<PackedArea> {
         });
     }
     let n_props = r.read_u32()? as usize;
+    if n_props > r.remaining() / 41 {
+        return Err(PackError::InvalidData("invalid area prop count".into()));
+    }
     let mut props = Vec::with_capacity(n_props);
     for _ in 0..n_props {
         let app_sno = r.read_i32()?;
@@ -804,6 +917,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn embedded_areas_from_v3_and_v4_are_still_readable() {
+        let area = PackedArea {
+            id: "legacy".into(),
+            title: "Legacy".into(),
+            clear_rgba: [0.; 4],
+            spawn_hint: None,
+            default_yaw: 0.,
+            default_pitch: 0.,
+            default_dist: 20.,
+            tiles: Vec::new(),
+            props: Vec::new(),
+        };
+        let mut index = BinWriter::new();
+        for _ in 0..2 + ANIM_SLOT_COUNT {
+            index.write_i32(-1);
+        }
+        for _ in 0..3 {
+            index.write_u32(0);
+        }
+        index.write_u32(1);
+        encode_area(&mut index, &area);
+        for version in [3, 4] {
+            let raw = if version == 3 {
+                index.as_bytes().to_vec()
+            } else {
+                zlib_compress(index.as_bytes()).unwrap()
+            };
+            let mut bytes = BinWriter::new();
+            bytes.write_bytes(&OD3PAK_MAGIC);
+            bytes.write_u32(version);
+            bytes.write_u32(0);
+            bytes.write_u64(HEADER_SIZE as u64);
+            bytes.write_u64(raw.len() as u64);
+            bytes.write_bytes(&raw);
+            let path =
+                std::env::temp_dir().join(format!("opend3-v{version}-{}", std::process::id()));
+            fs::write(&path, bytes.as_bytes()).unwrap();
+            let pack = WorldPack::open(&path).unwrap();
+            assert_eq!(pack.area_count(), 1);
+            assert_eq!(pack.read_area("Legacy").unwrap().title, "Legacy");
+            drop(pack);
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn world_pack_roundtrip() {
         let dir = std::env::temp_dir().join(format!("opend3_pack_test_{}", std::process::id()));
         let path = dir.join("world.od3pak");
@@ -923,7 +1082,9 @@ mod tests {
         assert_eq!(pack.appearance_count(), 1);
         assert_eq!(pack.clip_count(), 1);
         assert_eq!(pack.monsters()[0].name, "活死人");
-        let got_area = pack.area("CAIN").unwrap();
+        assert!(matches!(pack.areas["cain"], AreaEntry::OnDisk { .. }));
+        assert!(pack.read_area("missing").is_err());
+        let got_area = pack.read_area("CAIN").unwrap();
         assert_eq!(got_area.title, "凯恩的房子");
         assert_eq!(got_area.props[0].idle_anim_sno, 7500);
 
@@ -934,6 +1095,19 @@ mod tests {
         let got_clip = pack.read_clip(42, 7500).unwrap();
         assert_eq!(got_clip.frame_count, 2);
         assert_eq!(got_clip.tracks[0].rot[1][2], 1000);
+        // A damaged area is reported at first use. It never blocks opening
+        // the index or reading unrelated resources.
+        let AreaEntry::OnDisk { offset, .. } = pack.areas["cain"] else {
+            unreachable!()
+        };
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&[0, 0, 0, 0]).unwrap();
+        drop(file);
+        let reopened = WorldPack::open(&path).unwrap();
+        assert!(reopened.read_area("cain").is_err());
+        assert!(reopened.read_appearance(42).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }

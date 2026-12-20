@@ -43,9 +43,9 @@ use crate::video::{build_video_pack_from_casc, VideoPack, PACK_VIDEO_FILE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackMode {
-    /// Pack the 4 playable areas (`tristram`, `cain`, `cathedral`, `inn`), props, hero, and textures.
+    /// Pack all areas and dependencies reached by the selected acts.
     Subset,
-    /// Pack the 4 playable areas plus all remaining scenes and referenced props/textures from CASC.
+    /// Also collect unreferenced scenes and props from the entire archive.
     Full,
 }
 
@@ -111,6 +111,10 @@ pub struct PackOptions {
     pub limit_scenes: Option<usize>,
     /// Also emit Gizlet `.gzla` Schema 1 split-asset staging directories (`<out>/gzla/`).
     pub split_gzla: bool,
+    /// Optional override for the client-side offline loot model.
+    pub loot_policy: Option<String>,
+    /// This pack is one act of a split pack set (`<root>/act<N>/`).
+    pub split_act: Option<u8>,
     /// Also transcode CASC `.ogv` cutscenes into `.opend3/video.od3vid` using host `ffmpeg`.
     pub with_videos: bool,
     /// Acts (1-5) whose areas are packed.
@@ -138,6 +142,8 @@ impl PackOptions {
                 locale: None,
                 limit_scenes: None,
                 split_gzla: false,
+                loot_policy: None,
+                split_act: None,
                 with_videos: false,
                 acts: vec![1],
                 pool_tiles: crate::world_build::DEFAULT_POOL_TILES,
@@ -157,6 +163,8 @@ impl PackOptions {
                 locale: None,
                 limit_scenes: None,
                 split_gzla: false,
+                loot_policy: None,
+                split_act: None,
                 with_videos: false,
                 acts: vec![1],
                 pool_tiles: crate::world_build::DEFAULT_POOL_TILES,
@@ -176,6 +184,8 @@ impl PackOptions {
                 locale: None,
                 limit_scenes: None,
                 split_gzla: false,
+                loot_policy: None,
+                split_act: None,
                 with_videos: false,
                 acts: vec![1],
                 pool_tiles: crate::world_build::DEFAULT_POOL_TILES,
@@ -269,6 +279,15 @@ impl PackRuntime {
     }
 }
 
+fn monster_types(content: &crate::model::content::WorldContent) -> BTreeMap<String, i32> {
+    content
+        .monsters
+        .iter()
+        .chain(content.bosses.iter().map(|b| &b.monster))
+        .filter_map(|m| Some((m.id.clone(), m.info.stats.as_ref()?.monster_type)))
+        .collect()
+}
+
 /// Development shortcut: rebuild only the story (quests, conversations, story NPCs and
 /// gizmos) of an existing pack from the CASC data, leaving meshes, textures and audio as
 /// they are. New voice clips are not added; run a full pack for those.
@@ -283,7 +302,27 @@ pub fn refresh_story<P: AsRef<Path>>(
         .ok_or_else(|| "--story-only needs an existing pack in --out".to_string())?;
     let pack_dir = find_pack_dir(out_dir.as_ref()).ok_or("pack dir not found")?;
     let model = crate::model::DataModel::build(&arc);
+    let existing = pack
+        .catalog
+        .world_nodes()
+        .into_iter()
+        .map(|n| n.act)
+        .collect::<BTreeSet<_>>();
+    if existing != opts.acts.iter().copied().collect()
+        || pack.manifest.source_version != arc.build().version
+        || pack.manifest.locale != arc.active_locale().unwrap_or_default()
+    {
+        return Err(
+            "story refresh requires the same installed acts, data version and locale".into(),
+        );
+    }
     let graph = model.area_graph(&opts.acts);
+    if crate::world_build::world_nodes(&graph) != pack.catalog.world_nodes() {
+        return Err(
+            "story refresh would change the world graph, run a full pack without --story-only"
+                .into(),
+        );
+    }
     let content =
         crate::model::content::build_content(&arc, &model, &graph, opts.monsters_per_area);
     let mut story = crate::model::story::build_story(&arc, &model, &graph, &content, &opts.acts);
@@ -294,15 +333,56 @@ pub fn refresh_story<P: AsRef<Path>>(
     let mut apps = BTreeMap::new();
     let mut clips = BTreeSet::new();
     let mut aset_cache = HashMap::new();
+    let actor_areas = story
+        .npcs
+        .iter()
+        .chain(&story.gizmos)
+        .map(|a| a.area_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let fixed_areas = graph
+        .nodes
+        .iter()
+        .filter(|n| {
+            actor_areas.contains(n.plan.id.as_str())
+                && !matches!(n.plan.kind, crate::model::AreaLayoutKind::Stitched { .. })
+        })
+        .map(|n| pack.world.read_area(&n.plan.id).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
     let (npcs, gizmos) = crate::catalog::story_actors_to_packed(
         &arc,
         &story,
-        pack.world.areas(),
+        &fixed_areas,
         &mut apps,
         &mut clips,
         &mut aset_cache,
     );
+    let missing_model = npcs
+        .iter()
+        .map(|n| n.app_sno)
+        .chain(gizmos.iter().map(|g| g.app_sno))
+        .any(|sno| sno > 0 && !pack.world.has_appearance(sno));
+    let missing_actor = content
+        .monsters
+        .iter()
+        .any(|m| !pack.world.monsters().iter().any(|p| p.id == m.id));
+    let available_audio = pack
+        .audio
+        .as_ref()
+        .map(|a| a.keys().into_iter().collect::<BTreeSet<_>>());
+    let missing_voice = story.voices.iter().any(|(key, _, _)| {
+        !available_audio
+            .as_ref()
+            .is_some_and(|keys| keys.contains(key))
+    });
+    if missing_actor || missing_model || missing_voice {
+        return Err(format!("story refresh needs new assets (monster={missing_actor}, appearance={missing_model}, voice={missing_voice}), run a full pack without --story-only"));
+    }
     let mut catalog = pack.catalog;
+    catalog.set_monster_types(&monster_types(&content));
+    if let Some(text) = &opts.loot_policy {
+        opend3_sim::items::DropPolicy::parse(text)?;
+        catalog.set_section(crate::catalog::TAG_LOOT_POLICY, text.as_bytes().to_vec());
+    }
     // Economy: keep the weapon models already packed.
     let economy = crate::model::items::build_economy(&arc);
     let mut weapon_apps: BTreeSet<i32> = catalog
@@ -325,16 +405,29 @@ pub fn refresh_story<P: AsRef<Path>>(
     catalog.set_town_npcs(&npcs);
     catalog.set_gizmos(&gizmos);
     catalog.set_story(&story.story);
-    catalog
-        .write_to_file(pack_dir.join(PACK_CATALOG_FILE))
-        .map_err(|e| format!("failed to write {PACK_CATALOG_FILE}: {e}"))?;
+    let mut manifest = pack.manifest;
+    let temp = pack_dir.join("catalog.od3cat.new");
+    let updated = catalog.write_to_file(&temp).map_err(|e| e.to_string())?;
+    fs::rename(temp, pack_dir.join(PACK_CATALOG_FILE)).map_err(|e| e.to_string())?;
+    manifest.total_bytes = manifest.total_bytes.saturating_sub(manifest.catalog_bytes) + updated;
+    manifest.catalog_bytes = updated;
+    manifest.item_count = items.len();
+    manifest.write_to_file(pack_dir.join(PACK_MANIFEST_FILE))?;
+    if opts.split_gzla {
+        write_split_gzla_stages(&pack_dir, out_dir.as_ref(), opts.split_act)?;
+    } else if out_dir.as_ref().join("gzla").is_dir() {
+        eprintln!(
+            "Existing staging directories were not refreshed. Use --split-gzla to regenerate them."
+        );
+    }
     let st = &story.stats;
     Ok(format!(
-        "story: {} quests, {} steps, {}/{} objectives bound ({} scripted), {} conversations, {} NPCs, {} gizmos; economy: {} items, {} affixes, {} recipes, {} gems",
+        "story: {} quests, {} steps, {}/{} objectives bound ({} inferred, {} unresolved), {} conversations, {} NPCs, {} gizmos; economy: {} items, {} affixes, {} recipes, {} gems",
         st.quests,
         st.steps,
         st.concrete,
         st.objectives,
+        st.approximate,
         st.scripted,
         st.conversations,
         npcs.len(),
@@ -353,6 +446,11 @@ pub fn build_pack<P: AsRef<Path>>(
     opts: &PackOptions,
 ) -> Result<PackReport, String> {
     let t0 = Instant::now();
+    let weights = opts
+        .loot_policy
+        .as_deref()
+        .unwrap_or(include_str!("../../opend3-sim/rules/loot.policy"));
+    opend3_sim::items::DropPolicy::parse(weights)?;
     let arc = CascArchive::open(casc_dir.as_ref(), opts.locale.as_deref())
         .map_err(|e| format!("failed to open CASC archive: {e}"))?;
     eprintln!(
@@ -384,6 +482,17 @@ pub fn build_pack<P: AsRef<Path>>(
         built.portals.len(),
         t_model.elapsed().as_secs_f32()
     );
+    if opts.acts.is_empty()
+        || opts
+            .acts
+            .iter()
+            .any(|a| !built.nodes.iter().any(|n| n.act == *a))
+    {
+        return Err(format!(
+            "requested acts {:?} contain missing world data",
+            opts.acts
+        ));
+    }
     let areas = built.areas;
     let drlg_pool_tiles = built.pools;
 
@@ -409,7 +518,7 @@ pub fn build_pack<P: AsRef<Path>>(
     let mut cat_summary = collect_game_catalog(
         &arc,
         hero_weapon_app_sno,
-        &areas,
+        (&model, &built.graph),
         &mut needed_apps,
         &mut needed_clips,
         &mut aset_cache,
@@ -491,17 +600,21 @@ pub fn build_pack<P: AsRef<Path>>(
                 A::Summon => 1,
                 A::Movement => 2,
                 A::Hazard => 3,
-                A::Projectile if i > 0 => 4,
+                A::Projectile if i > 0 || m.behavior != crate::model::content::behavior::RANGED => {
+                    4
+                }
                 A::Buff => 5,
+                A::OnDeath if p.params.damage > 0. => 6,
+                A::Melee if i > 0 => 0,
+                A::Melee | A::Projectile => 7,
                 _ => continue,
             };
-            if !out.iter().any(|s| s.kind == kind) {
-                out.push(PackedSkill {
-                    kind,
-                    range: p.range,
-                    cooldown: p.cooldown,
-                });
-            }
+            out.push(PackedSkill {
+                kind,
+                params: p.params,
+                range: p.range,
+                cooldown: p.cooldown,
+            });
         }
         out
     };
@@ -602,6 +715,9 @@ pub fn build_pack<P: AsRef<Path>>(
         t_content.elapsed().as_secs_f32()
     );
     cat_summary.catalog.set_monster_meta(&monster_meta);
+    cat_summary
+        .catalog
+        .set_monster_types(&monster_types(&content));
 
     let t_story = Instant::now();
     let mut story =
@@ -624,11 +740,12 @@ pub fn build_pack<P: AsRef<Path>>(
     cat_summary.catalog.set_story(&story.story);
     let st = &story.stats;
     eprintln!(
-        "Pack: story from data: {} quests, {} steps, {}/{} objectives bound ({} scripted), {} conversations ({} lines, {} voiced), {} NPCs, {} gizmos in {:.2}s",
+        "Pack: story from data: {} quests, {} steps, {}/{} objectives bound ({} inferred, {} unresolved), {} conversations ({} lines, {} voiced), {} NPCs, {} gizmos in {:.2}s",
         st.quests,
         st.steps,
         st.concrete,
         st.objectives,
+        st.approximate,
         st.scripted,
         st.conversations,
         st.lines,
@@ -934,6 +1051,9 @@ pub fn build_pack<P: AsRef<Path>>(
     )
     .map_err(|e| format!("failed to write {PACK_WORLD_FILE}: {e}"))?;
 
+    cat_summary
+        .catalog
+        .set_section(crate::catalog::TAG_LOOT_POLICY, weights.as_bytes().to_vec());
     let catalog_bytes = cat_summary
         .catalog
         .write_to_file(pack_dir.join(PACK_CATALOG_FILE))
@@ -982,7 +1102,7 @@ pub fn build_pack<P: AsRef<Path>>(
         lightmap_max: opts.lightmap_max_dim,
         floor_tex: opts.floor_bake_size,
         qem_ratio: opts.scene_qem_ratio,
-        areas: areas.iter().map(|a| a.id.clone()).collect(),
+        areas: world_nodes.iter().map(|a| a.id.clone()).collect(),
         appearance_count: packed_apps.len(),
         clip_count: packed_clips.len(),
         monster_count: monsters.len(),
@@ -1006,7 +1126,7 @@ pub fn build_pack<P: AsRef<Path>>(
     manifest.write_to_file(&manifest_path)?;
 
     let gzla_shards = if opts.split_gzla {
-        write_split_gzla_stages(&pack_dir, out_dir.as_ref())?
+        write_split_gzla_stages(&pack_dir, out_dir.as_ref(), opts.split_act)?
     } else {
         Vec::new()
     };

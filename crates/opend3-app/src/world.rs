@@ -2,7 +2,6 @@
 //! weapon attachments, M2a combat/AI (`opend3-sim`), live area switching, and Diablo-style HUD.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::time::Instant;
 
 use game_kit_gfx::{GfxDevice, RenderTargetId, TextureId};
@@ -32,10 +31,10 @@ use opend3_sim::combat::{
     AnimState, CombatInput, CombatWorld, HeroSim, MonsterBehavior, MonsterStats, PopupKind,
     ShrineKind, SoundEvent, WorldPropKind, HERO_CLEAVE_RANGE, HERO_POTION_COOLDOWN,
 };
-use opend3_sim::drlg::{generate_dungeon, verify_nav_connected, DrlgTileDef};
+use opend3_sim::drlg::{verify_nav_connected, ConnectedDungeon, DrlgTileDef};
 use opend3_sim::items::{DropKind, EquipSlot, Inventory, ItemRarity, ItemTemplate};
 use opend3_sim::quest::{LoreEntry, QuestEvent, QuestLog};
-use opend3_sim::save::{SaveData, DEFAULT_SAVE_FILE, SAVE_FORMAT_VERSION};
+use opend3_sim::save::{SaveData, SAVE_FORMAT_VERSION};
 use opend3_sim::skills::{
     rune_modifier, synthesize_skill_spec, HeroClass, PassiveSpec, SkillEffect, SkillSpec,
     ACTIVE_SKILL_SLOTS,
@@ -151,25 +150,20 @@ pub(crate) fn prepare_area_with_seed(
             if let Some(node) = nodes.iter().find(|n| n.id == area_name && n.is_drlg) {
                 return prepare_drlg_area(pack, node, &nodes, no_props, seed_override);
             }
-            let area = pack.world.area(area_name).ok_or_else(|| {
-                format!(
-                    "area `{area_name}` not in pack (available: {})",
-                    pack.manifest.areas.join(", ")
-                )
-            })?;
+            let area = pack.world.read_area(area_name).map_err(|e| e.to_string())?;
             let mut nav = NavWorld::default();
             let mut tile_apps_meta = Vec::with_capacity(area.tiles.len());
-            for t in &area.tiles {
+            for t in area.tiles {
                 nav.push_tile(NavTile {
                     origin_x: t.origin_x,
                     origin_y: t.origin_y,
                     squares_x: t.squares_x as usize,
                     squares_y: t.squares_y as usize,
-                    squares: t.squares.clone(),
+                    squares: t.squares,
                 });
                 tile_apps_meta.push((t.app_sno, t.origin_x, t.origin_y));
             }
-            let mut props: Vec<PropInstance> = if no_props {
+            let props: Vec<PropInstance> = if no_props {
                 Vec::new()
             } else {
                 area.props
@@ -185,36 +179,14 @@ pub(crate) fn prepare_area_with_seed(
                     })
                     .collect()
             };
-            for (ni, npc) in pack.catalog.town_npcs().into_iter().enumerate() {
-                if npc.area_id == area.id && npc.app_sno > 0 && npc.pos[0].is_finite() {
-                    props.push(PropInstance {
-                        app_sno: npc.app_sno,
-                        model: from_quat_pos_scale(rotation_z(npc.yaw), npc.pos, 1.0),
-                        pos: npc.pos,
-                        has_shadow: true,
-                        idle_anim_sno: npc.idle_anim_sno,
-                        phase_offset: (ni as f32) * 0.9,
-                    });
-                }
-            }
-            for gz in pack.catalog.gizmos() {
-                if gz.area_id == area.id && gz.app_sno > 0 && gz.pos[0].is_finite() {
-                    props.push(PropInstance {
-                        app_sno: gz.app_sno,
-                        model: from_quat_pos_scale(rotation_z(0.0), gz.pos, 1.0),
-                        pos: gz.pos,
-                        has_shadow: true,
-                        idle_anim_sno: -1,
-                        phase_offset: 0.0,
-                    });
-                }
-            }
-            let portals = pack
+            let mut portals: Vec<_> = pack
                 .catalog
                 .portals()
                 .into_iter()
                 .filter(|p| p.from_area == area.id)
                 .collect();
+            place_portals(&nav, area.spawn_hint, &mut portals)
+                .map_err(|e| format!("{}: {e}", area.id))?;
             Ok(AreaMeta {
                 area_id: area.id.clone(),
                 area_title: area.title.clone(),
@@ -232,16 +204,33 @@ pub(crate) fn prepare_area_with_seed(
     }
 }
 
-/// World size of a stitched pool's tiles, from its first packed tile's NavMesh.
-fn pool_tile_size(pack: &PackRuntime, pool: &[DrlgTileDef]) -> f32 {
-    pool.first()
-        .and_then(|t| pack.world.area(&t.area_key))
-        .and_then(|a| {
-            a.tiles
-                .first()
-                .map(|t| t.squares_x as f32 * opend3_formats::NAV_CELL_SIZE)
-        })
-        .unwrap_or(opend3_sim::drlg::DRLG_TILE_SIZE)
+/// Consume one tile at a time. Transfer its navigation squares without a copy.
+fn dungeon_navigation(
+    pack: &PackRuntime,
+    dungeon: &ConnectedDungeon,
+    mut visit: impl FnMut(&opend3_pack::PackedTile, &[opend3_pack::PackedProp], f32, f32),
+) -> Result<NavWorld, String> {
+    let mut nav = NavWorld::default();
+    for pl in &dungeon.layout.placements {
+        let area = pack
+            .world
+            .read_area(&pl.area_key)
+            .map_err(|e| e.to_string())?;
+        let tile = area
+            .tiles
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("missing tile {}", pl.area_key))?;
+        visit(&tile, &area.props, pl.origin_x, pl.origin_y);
+        nav.push_tile(NavTile {
+            origin_x: pl.origin_x,
+            origin_y: pl.origin_y,
+            squares_x: usize::from(tile.squares_x),
+            squares_y: usize::from(tile.squares_y),
+            squares: tile.squares,
+        });
+    }
+    Ok(nav)
 }
 
 fn build_drlg_defs(tiles: &[PackedDrlgPoolTile], pool_id: &str) -> Vec<DrlgTileDef> {
@@ -265,54 +254,23 @@ fn prepare_drlg_area(
     seed_override: Option<u64>,
 ) -> Result<AreaMeta, String> {
     let raw_pool = pack.catalog.drlg_pools();
-    let pool = build_drlg_defs(&raw_pool, &node.pool_id);
+    let defs = build_drlg_defs(&raw_pool, &node.pool_id);
     let seed = seed_override.unwrap_or(node.seed);
-    let layout = generate_dungeon(&pool, seed, (node.rooms as usize).max(2))?
-        .with_tile_size(pool_tile_size(pack, &pool));
-
-    let mut nav = NavWorld::default();
+    let dungeon = opend3_pack::world_build::generate_packed_dungeon(
+        &pack.world,
+        &defs,
+        seed,
+        usize::from(node.rooms).max(2),
+    )
+    .map_err(|e| format!("{} / {}: {e}", node.id, node.pool_id))?;
+    let layout = &dungeon.layout;
     let mut tile_apps_meta = Vec::with_capacity(layout.placements.len());
     let mut props = Vec::new();
-    let mut tile_centers: Vec<[f32; 2]> = Vec::with_capacity(layout.placements.len());
-
-    for pl in &layout.placements {
-        let Some(area) = pack.world.area(&pl.area_key) else {
-            continue;
-        };
-        let Some(t) = area.tiles.first() else {
-            continue;
-        };
-        nav.push_tile(NavTile {
-            origin_x: pl.origin_x,
-            origin_y: pl.origin_y,
-            squares_x: t.squares_x as usize,
-            squares_y: t.squares_y as usize,
-            squares: t.squares.clone(),
-        });
-        tile_apps_meta.push((t.app_sno, pl.origin_x, pl.origin_y));
-        // Approximate walkable centroid for this tile.
-        let mut sx = 0.0f64;
-        let mut sy = 0.0f64;
-        let mut cnt = 0usize;
-        for gy in (0..t.squares_y as usize).step_by(2) {
-            for gx in (0..t.squares_x as usize).step_by(2) {
-                if let Some(sq) = t.squares.get(gy * t.squares_x as usize + gx) {
-                    if sq.is_walkable() {
-                        sx += (pl.origin_x + (gx as f32 + 0.5) * NAV_CELL_SIZE) as f64;
-                        sy += (pl.origin_y + (gy as f32 + 0.5) * NAV_CELL_SIZE) as f64;
-                        cnt += 1;
-                    }
-                }
-            }
-        }
-        if cnt > 0 {
-            tile_centers.push([(sx / cnt as f64) as f32, (sy / cnt as f64) as f32]);
-        } else {
-            tile_centers.push([pl.origin_x + 120.0, pl.origin_y + 120.0]);
-        }
+    let nav = dungeon_navigation(pack, &dungeon, |tile, tile_props, ox, oy| {
+        tile_apps_meta.push((tile.app_sno, ox, oy));
         if !no_props {
-            for (i, p) in area.props.iter().enumerate() {
-                let wp = [p.pos[0] + pl.origin_x, p.pos[1] + pl.origin_y, p.pos[2]];
+            for (i, p) in tile_props.iter().enumerate() {
+                let wp = [p.pos[0] + ox, p.pos[1] + oy, p.pos[2]];
                 props.push(PropInstance {
                     app_sno: p.app_sno,
                     model: from_quat_pos_scale(p.quat_xyzw, wp, p.scale),
@@ -323,22 +281,10 @@ fn prepare_drlg_area(
                 });
             }
         }
-    }
-
-    let ent_hint = tile_centers
-        .get(layout.entrance_idx)
-        .copied()
-        .unwrap_or([120.0, 120.0]);
-    let exit_hint = tile_centers
-        .get(layout.exit_idx)
-        .copied()
-        .unwrap_or(ent_hint);
-    let ent_pos = nav
-        .find_spawn(Some([ent_hint[0] - 12.0, ent_hint[1]]))
-        .unwrap_or([ent_hint[0], ent_hint[1], 0.0]);
-    let exit_pos = nav
-        .find_spawn(Some([exit_hint[0] + 12.0, exit_hint[1]]))
-        .unwrap_or([exit_hint[0], exit_hint[1], 0.0]);
+    })?;
+    let ent_pos = dungeon.centers[layout.entrance_idx];
+    let exit_pos = dungeon.centers[layout.exit_idx];
+    let ent_hint = [ent_pos[0], ent_pos[1]];
     let title_of = |id: &str| {
         all_nodes
             .iter()
@@ -347,7 +293,8 @@ fn prepare_drlg_area(
             .unwrap_or_else(|| id.to_string())
     };
     let mut portals = Vec::new();
-    let home = crate::areas::dir().start_area().unwrap_or_default();
+    let directory = crate::areas::dir();
+    let home = directory.hub(node.act).unwrap_or_default();
     let back_id = node.links.first().map(String::as_str).unwrap_or(home);
     portals.push(PackedPortal {
         from_area: node.id.clone(),
@@ -374,6 +321,7 @@ fn prepare_drlg_area(
         });
     }
 
+    place_portals(&nav, Some(ent_hint), &mut portals).map_err(|e| format!("{}: {e}", node.id))?;
     Ok(AreaMeta {
         area_id: node.id.clone(),
         area_title: format!("{} #{:x}", node.title, seed & 0xFFFF),
@@ -520,36 +468,6 @@ impl LoadedAreaGpu {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn load_area_state(
-    source: &WorldSource,
-    renderer: &mut Renderer,
-    gpu: &mut GfxDevice,
-    opts: &Opts,
-    area_name: &str,
-    existing_hero: Option<HeroSim>,
-    skin_templates: &mut HashMap<i32, SkinTemplate>,
-    clips: &mut HashMap<(i32, i32), PackedAnimClip>,
-    monster_stats: &[MonsterStats],
-    allowed_monsters: &[usize],
-    prop_templates: &[(u8, u8, String, i32)],
-) -> Result<(CombatWorld, LoadedAreaGpu), String> {
-    let meta = prepare_area_with_seed(source, area_name, opts.no_props, opts.drlg_seed)?;
-    load_area_from_meta(
-        source,
-        renderer,
-        gpu,
-        opts,
-        meta,
-        existing_hero,
-        skin_templates,
-        clips,
-        monster_stats,
-        allowed_monsters,
-        prop_templates,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn load_area_from_meta(
     source: &WorldSource,
     renderer: &mut Renderer,
@@ -561,6 +479,8 @@ fn load_area_from_meta(
     clips: &mut HashMap<(i32, i32), PackedAnimClip>,
     monster_stats: &[MonsterStats],
     allowed_monsters: &[usize],
+    npcs: &mut [PackedTownNpc],
+    gizmos: &mut [PackedGizmo],
     prop_templates: &[(u8, u8, String, i32)],
 ) -> Result<(CombatWorld, LoadedAreaGpu), String> {
     let spawn = meta
@@ -568,12 +488,12 @@ fn load_area_from_meta(
         .find_spawn(meta.spawn_hint)
         .ok_or_else(|| "no walkable spawn square".to_string())?;
     let mut world = CombatWorld::new(meta.nav, meta.area_id.clone(), spawn, existing_hero);
-    if let WorldSource::Pack(pack) = source {
-        let mut npcs = pack.catalog.town_npcs();
-        let mut gizmos = pack.catalog.gizmos();
-        place_unanchored(&mut npcs, &mut gizmos, &world.area_id, &world.nav, spawn);
+    // Resolve actors once for both interaction hit tests and graphics. A fixed
+    // marker may project to a different island in the packed navigation.
+    place_unanchored(npcs, gizmos, &world.area_id, &world.nav, spawn);
+    {
         for (ni, npc) in npcs.iter().enumerate() {
-            if npc.area_id == world.area_id && npc.app_sno > 0 && npc.placed_at_runtime() {
+            if npc.area_id == world.area_id && npc.app_sno > 0 && !npc.placed_at_runtime() {
                 meta.props.push(PropInstance {
                     app_sno: npc.app_sno,
                     model: from_quat_pos_scale(rotation_z(npc.yaw), npc.pos, 1.0),
@@ -584,8 +504,8 @@ fn load_area_from_meta(
                 });
             }
         }
-        for gz in &gizmos {
-            if gz.area_id == world.area_id && gz.app_sno > 0 && gz.placed_at_runtime() {
+        for gz in gizmos.iter() {
+            if gz.area_id == world.area_id && gz.app_sno > 0 && !gz.placed_at_runtime() {
                 meta.props.push(PropInstance {
                     app_sno: gz.app_sno,
                     model: from_quat_pos_scale(rotation_z(0.0), gz.pos, 1.0),
@@ -597,7 +517,13 @@ fn load_area_from_meta(
             }
         }
     }
-    let flags = crate::areas::dir().flags(&world.area_id);
+    let directory = crate::areas::dir();
+    if let WorldSource::Pack(pack) = source {
+        world.monster_loadouts = directory.loadouts(pack);
+        world.drop_policy = pack.catalog.drop_policy()?;
+    }
+    world.set_minion_pool(monster_stats, allowed_monsters);
+    let flags = directory.flags(&world.area_id);
     world.set_safe(flags.safe);
     world.area_outdoor = flags.outdoor;
     if !world.is_town && !monster_stats.is_empty() {
@@ -607,7 +533,11 @@ fn load_area_from_meta(
                 .iter()
                 .position(|m| m.behavior == MonsterBehavior::Goblin)
             {
-                let _ = world.spawn_treasure_goblin(gidx, None);
+                if let Some(id) = world.spawn_treasure_goblin(gidx, None) {
+                    if let Some(goblin) = world.monsters.iter_mut().find(|m| m.id == id) {
+                        goblin.monster_type = monster_stats[gidx].monster_type;
+                    }
+                }
             }
         }
     }
@@ -754,18 +684,57 @@ fn pick_clip<'a>(
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Transition {
+    pub next: Option<u8>,
+    pub hero: Option<SaveData>,
+}
+
 pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
-    if let WorldSource::Pack(pack) = &source {
-        crate::areas::install(crate::areas::AreaDirectory::from_pack(pack));
-    }
-    // `--area` overrides; otherwise a new game starts where the data says the story begins.
-    let start_area: String = if opts.area.is_empty() {
-        crate::areas::dir()
-            .start_area()
-            .unwrap_or_default()
-            .to_string()
+    run_session(source, opts, &mut Transition::default())
+}
+
+pub(crate) fn run_session(
+    source: WorldSource,
+    opts: &Opts,
+    transition: &mut Transition,
+) -> Result<(), String> {
+    let WorldSource::Pack(pack) = &source else {
+        return Err("world requires a packed dataset, run `opend3 pack` first".into());
+    };
+    crate::areas::install(crate::areas::AreaDirectory::from_pack(pack));
+    let directory = crate::areas::dir();
+    let save_path = opts.save_path();
+    let loaded_save = match transition.hero.take() {
+        Some(sv) => Some(sv),
+        None => save_path
+            .as_ref()
+            .filter(|p| p.is_file())
+            .map(SaveData::read_file)
+            .transpose()?,
+    };
+    let start_area = if !opts.area.is_empty() {
+        let n = directory
+            .node(&opts.area)
+            .ok_or_else(|| format!("unknown area `{}`", opts.area))?;
+        if opts.act.is_some_and(|act| n.act != act) {
+            return Err("--area is outside the requested act".into());
+        }
+        n.id.clone()
+    } else if let Some(saved) = loaded_save
+        .as_ref()
+        .and_then(|sv| directory.node(&sv.area_id))
+        .filter(|n| opts.act.is_none_or(|a| n.act == a))
+    {
+        saved.id.clone()
     } else {
-        opts.area.clone()
+        match opts.act {
+            Some(a) => directory
+                .hub(a)
+                .ok_or_else(|| format!("act {a} not found in pack"))?,
+            None => directory.start_area().ok_or("pack has no playable areas")?,
+        }
+        .to_string()
     };
     let initial_meta = prepare_area_with_seed(
         &source,
@@ -773,35 +742,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         opts.no_props,
         opts.drlg_seed,
     )?;
-    let (monster_stats, _monster_masks): (Vec<MonsterStats>, Vec<u8>) = match &source {
-        WorldSource::Pack(pack) => {
-            let meta_map: HashMap<String, (u8, bool, u8)> = pack
-                .catalog
-                .monster_meta()
-                .into_iter()
-                .map(|m| (m.id, (m.behavior, m.is_skeleton, m.area_mask)))
-                .collect();
-            let mut stats = Vec::new();
-            let mut masks = Vec::new();
-            for (idx, m) in pack.world.monsters().iter().enumerate() {
-                let (bh, skel, mask) = meta_map.get(&m.id).copied().unwrap_or((0, idx >= 2, 0b111));
-                stats.push(MonsterStats {
-                    max_hp: m.max_hp,
-                    damage: m.damage,
-                    move_speed: m.move_speed,
-                    radius: m.radius,
-                    aggro_range: m.aggro_range,
-                    attack_range: m.attack_range,
-                    xp: m.xp,
-                    behavior: MonsterBehavior::from_u8(bh),
-                    is_skeleton: skel,
-                });
-                masks.push(mask);
-            }
-            (stats, masks)
-        }
-        WorldSource::Casc(_) => (Vec::new(), Vec::new()),
-    };
+    let monster_stats = monster_table(pack);
 
     let (
         item_templates,
@@ -809,7 +750,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         town_npcs,
         hero_anims_map,
         power_names,
-        story,
+        mut story,
         lore_entries,
         all_bosses,
         gizmos,
@@ -893,15 +834,20 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     gold: r.gold,
                     to: r.to,
                     breath_cost: r.breath,
+                    level: r.level,
                 })
                 .collect::<Vec<_>>(),
         ),
         WorldSource::Casc(_) => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
     };
+    if let Some(act) = opts.act {
+        story.quests.retain(|q| q.act == act);
+    }
     let town_npcs_base = town_npcs.clone();
     let gizmos_base = gizmos.clone();
     let mut town_npcs = town_npcs;
     let mut gizmos = gizmos;
+    let drop_policy = pack.catalog.drop_policy()?;
     let mut boss_def = crate::areas::dir()
         .boss(&all_bosses, &canonical_area(&start_area))
         .cloned();
@@ -933,49 +879,32 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 return Err(format!("DRLG pool `{pool_id}` is empty"));
             }
             let mut sigs = HashSet::new();
-            let mut nav_ok = 0usize;
             for seed in 1u64..=10 {
-                let layout = generate_dungeon(&defs, seed * 7919 + 13, 4)?
-                    .with_tile_size(pool_tile_size(pack, &defs));
-                if layout.placements.is_empty() {
-                    return Err(format!("pool `{pool_id}` seed {seed} produced 0 tiles"));
-                }
-                sigs.insert(layout.signature());
-                let mut nav = NavWorld::default();
-                for pl in &layout.placements {
-                    if let Some(a) = pack.world.area(&pl.area_key) {
-                        if let Some(t) = a.tiles.first() {
-                            nav.push_tile(NavTile {
-                                origin_x: pl.origin_x,
-                                origin_y: pl.origin_y,
-                                squares_x: t.squares_x as usize,
-                                squares_y: t.squares_y as usize,
-                                squares: t.squares.clone(),
-                            });
-                        }
+                let dungeon = opend3_pack::world_build::generate_packed_dungeon(
+                    &pack.world,
+                    &defs,
+                    seed * 7919 + 13,
+                    4,
+                )
+                .map_err(|e| format!("{pool_id} seed {seed}: {e}"))?;
+                let nav = dungeon_navigation(pack, &dungeon, |_, _, _, _| {})?;
+                let start = dungeon.centers[dungeon.layout.entrance_idx];
+                for goal in &dungeon.centers {
+                    if !verify_nav_connected(&nav, [start[0], start[1]], [goal[0], goal[1]]) {
+                        return Err(format!("{pool_id} seed {seed}: unreachable room"));
                     }
                 }
-                if nav.walkable_count() == 0 {
-                    return Err(format!("pool `{pool_id}` seed {seed} has 0 walkable cells"));
-                }
-                let ep = &layout.placements[layout.entrance_idx];
-                let xp = &layout.placements[layout.exit_idx];
-                let s = nav
-                    .find_spawn(Some([ep.origin_x + 120.0, ep.origin_y + 120.0]))
-                    .ok_or_else(|| "missing entrance spawn".to_string())?;
-                let g = nav
-                    .find_spawn(Some([xp.origin_x + 120.0, xp.origin_y + 120.0]))
-                    .ok_or_else(|| "missing exit spawn".to_string())?;
-                if verify_nav_connected(&nav, [s[0], s[1]], [g[0], g[1]]) {
-                    nav_ok += 1;
-                }
+                sigs.insert(dungeon.layout.signature());
                 total_runs += 1;
             }
             println!(
-                "  drlg `{pool_id}`: pool={} seeds=10 unique_layouts={} nav_connected={nav_ok}/10",
+                "  drlg `{pool_id}`: pool={} seeds=10 unique_layouts={} nav_connected=10/10",
                 defs.len(),
                 sigs.len()
             );
+        }
+        if total_runs == 0 {
+            return Err("no DRLG pools in pack".into());
         }
         println!("PASS --test-drlg | total_runs={total_runs}");
         return Ok(());
@@ -985,17 +914,41 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         let WorldSource::Pack(pack) = &source else {
             return Err("--test-world-graph requires a packed `.opend3/` dataset".into());
         };
-        let nodes = pack.catalog.world_nodes();
+        let mut nodes = pack.catalog.world_nodes();
+        nodes.retain(|n| opts.act.is_none_or(|a| n.act == a));
         if nodes.is_empty() {
             return Err("pack has 0 world graph nodes".into());
         }
         let mut total_portals = 0usize;
+        let mut total_actors = 0usize;
         for n in &nodes {
             let meta = prepare_area_with_seed(&source, &n.id, true, opts.drlg_seed)?;
-            let sp = meta
+            let (sp, _, _, _) = meta
                 .nav
-                .find_spawn(meta.spawn_hint)
-                .ok_or_else(|| format!("area `{}` has no walkable spawn", n.id))?;
+                .run_walk_smoke(meta.spawn_hint)
+                .map_err(|e| format!("{}: {e}", n.id))?;
+            let mut npcs = town_npcs_base.clone();
+            let mut gizmos = gizmos_base.clone();
+            place_unanchored(&mut npcs, &mut gizmos, &n.id, &meta.nav, sp);
+            let component = meta
+                .nav
+                .component(sp)
+                .map_err(|e| format!("{}: {e}", n.id))?;
+            total_actors += crate::story_test::validate_actors(&component, &n.id, &npcs, &gizmos)?;
+            for portal in &meta.portals {
+                if !component.contains(portal.pos)
+                    || find_nearby_portal(&meta.portals, portal.pos, 17.5)
+                        .is_none_or(|p| p.to_area != portal.to_area)
+                {
+                    return Err(format!(
+                        "{}: unreachable portal to {} at {:?}",
+                        n.id, portal.to_area, portal.pos
+                    ));
+                }
+                if directory.node(&portal.to_area).is_none() {
+                    return Err(format!("{} points to missing {}", n.id, portal.to_area));
+                }
+            }
             total_portals += meta.portals.len();
             println!(
                 "  node `{}` ({}) | drlg={} tiles={} walkable={} portals={} spawn=({:.1},{:.1})",
@@ -1010,7 +963,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             );
         }
         println!(
-            "PASS --test-world-graph | nodes={} portals={total_portals}",
+            "PASS --test-world-graph | walked={} portals={total_portals} actors={total_actors}",
             nodes.len()
         );
         return Ok(());
@@ -1070,6 +1023,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             .find_spawn(initial_meta.spawn_hint)
             .ok_or_else(|| "no walkable spawn square".to_string())?;
         let mut world = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
+        world.drop_policy = drop_policy.clone();
+        world.monster_loadouts = directory.loadouts(pack);
         world.item_templates = item_templates;
         world.affix_defs = affix_defs.clone();
         world.craft_recipes = craft_recipes.clone();
@@ -1086,8 +1041,23 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         return Ok(());
     }
 
-    if opts.test_story {
-        return crate::story_test::run_story_test(
+    if opts.test_story || opts.test_quest {
+        let mut rewards = if opts.test_quest {
+            let spawn = initial_meta
+                .nav
+                .find_spawn(initial_meta.spawn_hint)
+                .ok_or("no walkable spawn for reward verification")?;
+            let mut w = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
+            w.item_templates = item_templates;
+            w.affix_defs = affix_defs;
+            w.exp_table = exp_table;
+            w.drop_policy = drop_policy;
+            w.hero.recompute_stats(&w.exp_table);
+            Some(w)
+        } else {
+            None
+        };
+        crate::story_test::run_story_test(
             &source,
             &story,
             &all_bosses,
@@ -1096,66 +1066,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             opts.act,
             opts.drlg_seed,
             &canonical_area(&start_area),
-        );
-    }
-
-    if opts.test_quest {
-        if monster_stats.is_empty() {
-            return Err("--test-quest requires a packed `.opend3/` dataset".into());
-        }
-        let spawn = initial_meta
-            .nav
-            .find_spawn(initial_meta.spawn_hint)
-            .ok_or_else(|| "no walkable spawn square".to_string())?;
-        let mut world = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
-        world.item_templates = item_templates;
-        world.affix_defs = affix_defs.clone();
-        world.craft_recipes = craft_recipes.clone();
-        world.gem_defs = gem_defs.clone();
-        world.gem_recipes = gem_recipes.clone();
-        world.exp_table = exp_table;
-        world.hero.refresh_skill_names(&power_names);
-        // Walk the story from data until a step wants a packed boss killed.
-        let mut qlog = QuestLog::new(story.clone());
-        let mut boss = None;
-        for _ in 0..4096 {
-            if let Some(id) = qlog.wants_boss_in_area(qlog.step_area()) {
-                if let Some(b) = all_bosses.iter().find(|b| b.id == id) {
-                    boss = Some(b.clone());
-                    break;
-                }
-            }
-            if qlog.all_done() || qlog.force_complete_step().is_none() {
-                break;
-            }
-        }
-        let b =
-            boss.ok_or_else(|| "no quest step in the pack asks for a packed boss".to_string())?;
-        let quest = qlog
-            .active_quest()
-            .map(|q| q.title.clone())
-            .unwrap_or_default();
-        let spawn = opend3_sim::combat::BossSpawn {
-            id: b.id.clone(),
-            name: b.name.clone(),
-            max_hp: b.max_hp,
-            damage: b.damage,
-            radius: b.radius,
-            scale: b.scale,
-            xp: b.xp,
-        };
-        let r = world.run_quest_boss_smoke(&monster_stats, &mut qlog, &spawn)?;
-        println!(
-            "PASS --test-quest | quest=`{quest}` boss=`{}` kills={} boss_phases=0b{:03b} reward=`{}` gold={} completed={} conversations={} lore={}",
-            b.id,
-            r.kills,
-            r.boss_phases_mask,
-            r.reward_name,
-            r.gold,
-            r.completed_count,
-            story.conversations.len(),
-            lore_entries.len()
-        );
+            rewards.as_mut(),
+        )?;
         return Ok(());
     }
 
@@ -1193,6 +1105,16 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         return Ok(());
     }
 
+    if opts.test_economy {
+        return crate::economy_test::verify(
+            &drop_policy,
+            &item_templates,
+            &affix_defs,
+            &craft_recipes,
+            &gem_defs,
+            &gem_recipes,
+        );
+    }
     if opts.test_loot {
         if monster_stats.is_empty() {
             return Err(
@@ -1204,6 +1126,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             .find_spawn(initial_meta.spawn_hint)
             .ok_or_else(|| "no walkable spawn square".to_string())?;
         let mut world = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
+        world.drop_policy = drop_policy.clone();
+        world.monster_loadouts = directory.loadouts(pack);
         world.item_templates = item_templates;
         world.affix_defs = affix_defs.clone();
         world.craft_recipes = craft_recipes.clone();
@@ -1263,7 +1187,11 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         let dir = crate::areas::dir();
         let mut fights = 0usize;
         let mut wins = 0usize;
-        for node in &dir.nodes {
+        for node in dir
+            .nodes
+            .iter()
+            .filter(|n| opts.act.is_none_or(|a| a == n.act))
+        {
             let Some(bd) = dir.boss(&all_bosses, &node.id) else {
                 continue;
             };
@@ -1273,6 +1201,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 .find_spawn(meta.spawn_hint)
                 .ok_or_else(|| format!("{}: no walkable spawn", node.id))?;
             let mut world = CombatWorld::new(meta.nav, node.id.clone(), spawn, None);
+            world.set_minion_pool(&monster_stats, &directory.allowed_monsters(&node.id));
             world.hero.level = 12;
             world.hero.recompute_stats(&exp_table);
             spawn_configured_boss(&mut world, Some(bd));
@@ -1320,8 +1249,11 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             .find_spawn(initial_meta.spawn_hint)
             .ok_or_else(|| "no walkable spawn square".to_string())?;
         let mut world = CombatWorld::new(initial_meta.nav, initial_meta.area_id, spawn, None);
-        // Spawn what the data places in this area (the whole table only if it places nothing).
-        let allowed = crate::areas::dir().allowed_monsters(&start_area);
+        world.monster_loadouts = directory.loadouts(pack);
+        let allowed = area_monster_pool(pack, &start_area);
+        if allowed.is_empty() {
+            return Err(format!("{start_area}: no data encounter for combat test"));
+        }
         world.spawn_wave_filtered(&monster_stats, &allowed, 10);
         let (spawned, kills, dmg) = world.run_combat_smoke(&monster_stats)?;
         println!(
@@ -1356,17 +1288,9 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     cfg.hidden = hidden;
     let (mut win, mut gpu) = GfxDevice::create_window_and_device(&cfg, opts.backend)?;
     let mut renderer = Renderer::new(&mut gpu)?;
-    drop(initial_meta);
 
     let mut win_w = opts.width;
     let mut win_h = opts.height;
-    let save_path: Option<PathBuf> = opts
-        .save_dir
-        .clone()
-        .or_else(|| std::env::var("GIZLET_SAVE_DIR").ok())
-        .filter(|s| !s.is_empty() && opts.screenshot.is_none())
-        .map(|d| PathBuf::from(d).join(DEFAULT_SAVE_FILE));
-    let loaded_save = save_path.as_ref().and_then(|p| SaveData::read_file(p).ok());
     let initial_muted = loaded_save.as_ref().is_some_and(|s| s.muted);
 
     // Open audio and play intro cutscene BEFORE uploading 3D world GPU assets so peak handheld
@@ -1485,17 +1409,19 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     }
 
     let start_allowed = crate::areas::dir().allowed_monsters(&canonical_area(&start_area));
-    let (mut world, mut area_gpu) = load_area_state(
+    let (mut world, mut area_gpu) = load_area_from_meta(
         &source,
         &mut renderer,
         &mut gpu,
         opts,
-        &start_area,
+        initial_meta,
         None,
         &mut skin_templates,
         &mut clips,
         &monster_stats,
         &start_allowed,
+        &mut town_npcs,
+        &mut gizmos,
         &prop_templates,
     )?;
     world.item_templates = item_templates.clone();
@@ -1556,21 +1482,23 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     world.hero.default_weapon_app_sno = hero_weapon_sno;
     world.hero.recompute_stats(&world.exp_table);
     world.hero.hp = world.hero.max_hp;
+    let mut act_switch_timer: Option<f32> = None;
     let mut qlog = QuestLog::new(story.clone());
+    qlog.rewards = Some(world.drop_policy.quest_rewards);
     qlog.lore = lore_entries;
     if let Some(ref sv) = loaded_save {
         qlog.restore_completed(&sv.completed_quests);
+        if let Some(cp) = &sv.quest_checkpoint {
+            if !qlog.restore_checkpoint(cp, &sv.area_id) {
+                eprintln!(
+                    "Checkpoint no longer matches this campaign, using the first unfinished quest"
+                );
+            }
+        }
     }
     if let Some(b) = quest_boss(&qlog, &all_bosses, &world.area_id) {
         boss_def = Some(b);
     }
-    place_unanchored(
-        &mut town_npcs,
-        &mut gizmos,
-        &world.area_id,
-        &world.nav,
-        world.hero.pos,
-    );
     if let Some(ev) = qlog.on_enter_area(&world.area_id) {
         handle_quest_event(&mut world, ev);
     }
@@ -1745,7 +1673,9 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             (EquipSlot::Gloves, ItemRarity::Rare),
             (EquipSlot::Boots, ItemRarity::Magic),
         ] {
-            let it = world.spawn_forced_item(hp, slot, rarity);
+            let Some(it) = world.spawn_forced_item(hp, slot, rarity) else {
+                continue;
+            };
             world.hero.inventory.add_to_bag(it);
             let last_idx = world.hero.inventory.bag.len() - 1;
             let _ = world.hero.inventory.equip_from_bag(last_idx);
@@ -1835,7 +1765,9 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             ),
         ];
         for (pos, slot, rarity) in offsets {
-            let item = world.spawn_forced_item(pos, slot, rarity);
+            let Some(item) = world.spawn_forced_item(pos, slot, rarity) else {
+                continue;
+            };
             if opts.ui_panel.is_some() {
                 world.hero.inventory.add_to_bag(item);
             }
@@ -1867,7 +1799,9 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     (EquipSlot::Ring1, ItemRarity::Magic),
                     (EquipSlot::Boots, ItemRarity::Common),
                 ] {
-                    let it = world.spawn_forced_item(hp, slot, r);
+                    let Some(it) = world.spawn_forced_item(hp, slot, r) else {
+                        continue;
+                    };
                     world.hero.inventory.add_to_bag(it);
                 }
                 world.drops.clear();
@@ -2108,6 +2042,31 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
     let mut prev_dpad = [false; 4];
     let mut prev_stick_dir = (0i8, 0i8);
     let mut frame_idx: u32 = 0;
+    const FRAMES_PER_AREA: u32 = 100;
+    const WARMUP_FRAMES: u32 = 10;
+    const STREAM_FRAMES: u32 = FRAMES_PER_AREA * 3;
+    let mut sample_start = Instant::now();
+    let route = if opts.test_stream {
+        if opts.start_title || opts.ui_panel.is_some() || opts.screenshot.is_some() {
+            return Err("--test-stream requires a live gameplay window".into());
+        }
+        let act = directory
+            .node(&world.area_id)
+            .ok_or("unknown start area")?
+            .act;
+        let dungeon = directory
+            .nodes
+            .iter()
+            .find(|n| n.act == act && n.is_drlg && n.id != world.area_id)
+            .ok_or("stream test needs a dungeon in this act")?;
+        Some([
+            world.area_id.clone(),
+            dungeon.id.clone(),
+            world.area_id.clone(),
+        ])
+    } else {
+        None
+    };
 
     'main_loop: loop {
         let mut cleave_pressed = false;
@@ -2132,7 +2091,12 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         let mut quick_save = false;
         let mut silent_save = false;
         let mut kbd_dodge_pressed = false;
-        let mut switch_area: Option<String> = None;
+        let mut switch_area = match (route.as_ref(), frame_idx) {
+            (Some(path), n) if n > 0 && n.is_multiple_of(FRAMES_PER_AREA) => {
+                Some(path[(n / FRAMES_PER_AREA) as usize].clone())
+            }
+            _ => None,
+        };
         let mut force_reload_area = false;
 
         while let Some(ev) = win.poll_event() {
@@ -2409,7 +2373,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             if edge(Button::A, prev_a) {
                 let near_npc = find_nearby_npc(&town_npcs, &world.area_id, world.hero.pos, 18.0)
                     .is_some()
-                    || find_nearby_gizmo(&gizmos, &world.area_id, world.hero.pos, 18.0).is_some()
+                    || find_nearby_gizmo(&gizmos, &world.area_id, world.hero.pos, 18.0, &qlog)
+                        .is_some()
                     || world.nearest_interact_prop(world.hero.pos, 15.5).is_some()
                     || find_nearby_portal(&area_gpu.portals, world.hero.pos, 17.5).is_some();
                 let near_drop = world.nearest_item_drop(world.hero.pos, 14.0).is_some();
@@ -2508,7 +2473,17 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                 world.drops.clear();
                 let saved_lore = std::mem::take(&mut qlog.lore);
                 qlog = QuestLog::new(story.clone());
+                qlog.rewards = Some(world.drop_policy.quest_rewards);
                 qlog.lore = saved_lore;
+                act_switch_timer = None;
+                if let Some(start) = opts
+                    .act
+                    .and_then(|a| directory.hub(a))
+                    .or_else(|| directory.start_area())
+                {
+                    switch_area = Some(start.to_owned());
+                    force_reload_area = true;
+                }
                 ui.has_save = false;
                 ui.confirm_new_game = false;
                 ui.pending_class_switch = Some(chosen);
@@ -2527,6 +2502,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
             ui.cursor = world.hero.class as usize;
         }
         if ui.is_open() {
+            ui.journal_lengths = [
+                qlog.active_quest().map_or(0, |q| q.steps.len()),
+                qlog.lore.len(),
+            ];
             if ui_move != (0, 0) {
                 ui.move_cursor(ui_move.0, ui_move.1, &world);
                 world.sound_events.push(SoundEvent::UiClick);
@@ -2652,14 +2631,38 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                     }
                 }
             }
-            // Start authentic Act I campaign at New Tristram Gate (`town_attack`) when present.
-            if let Some(start) = crate::areas::dir().start_area() {
+            // A new character starts at the selected act’s hub.
+            if let Some(start) = opts
+                .act
+                .and_then(|a| directory.hub(a))
+                .or_else(|| directory.start_area())
+            {
                 switch_area = Some(start.to_string());
                 force_reload_area = true;
             }
         }
         if interact_pressed && !ui.is_open() && !world.try_pickup_nearest_item(14.0) {
-            if let Some(npc) = find_nearby_npc(&town_npcs, &world.area_id, world.hero.pos, 18.0) {
+            if let Some(gz) =
+                find_nearby_gizmo(&gizmos, &world.area_id, world.hero.pos, 18.0, &qlog)
+            {
+                let gid = gz.id.clone();
+                let gname = gz.name.clone();
+                world.spawn_ring(gz.pos, 1.5, 14.0, [1.0, 0.88, 0.36, 0.92], 0.55);
+                world.push_toast(format!("已交互：{gname}"), [1.0, 0.88, 0.42, 1.0]);
+                if let Some(ev) = qlog.on_interact_gizmo(&gid) {
+                    if handle_quest_event(&mut world, ev) {
+                        silent_save = true;
+                    }
+                }
+            } else if let Some(npc) = town_npcs
+                .iter()
+                .find(|n| {
+                    n.area_id == world.area_id
+                        && qlog.npc_marker(&n.id).is_some()
+                        && (world.hero.pos[0] - n.pos[0]).hypot(world.hero.pos[1] - n.pos[1]) < 18.0
+                })
+                .or_else(|| find_nearby_npc(&town_npcs, &world.area_id, world.hero.pos, 18.0))
+            {
                 let aud_pack = match &source {
                     WorldSource::Pack(pack) => pack.audio.as_ref(),
                     WorldSource::Casc(_) => None,
@@ -2697,22 +2700,6 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                         }
                     }
                 }
-            } else if let Some(gz) =
-                find_nearby_gizmo(&gizmos, &world.area_id, world.hero.pos, 18.0)
-            {
-                let gid = gz.id.clone();
-                let gname = gz.name.clone();
-                world.hero.full_heal();
-                world.spawn_ring(gz.pos, 1.5, 14.0, [1.0, 0.88, 0.36, 0.92], 0.55);
-                world.push_toast(
-                    format!("已激活：{gname}（生命与资源已恢复）"),
-                    [1.0, 0.88, 0.42, 1.0],
-                );
-                if let Some(ev) = qlog.on_interact_gizmo(&gid) {
-                    if handle_quest_event(&mut world, ev) {
-                        silent_save = true;
-                    }
-                }
             } else if world.try_interact_nearest_prop(15.5) {
                 // Chest opened or shrine activated (toast + SFX handled inside).
             } else if let Some(pt) = find_nearby_portal(&area_gpu.portals, world.hero.pos, 17.5) {
@@ -2745,6 +2732,7 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         if let Some(next_area) = switch_area {
             let next_canon = canonical_area(&next_area);
             if force_reload_area || next_canon != canonical_area(&world.area_id) {
+                let switch_start = Instant::now();
                 let seed_ov = area_seeds.get(&next_canon).copied().or(opts.drlg_seed);
                 match prepare_area_with_seed(&source, &next_canon, opts.no_props, seed_ov) {
                     Ok(meta) => {
@@ -2796,6 +2784,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                                 );
                             }
                         }
+                        town_npcs.clone_from(&town_npcs_base);
+                        gizmos.clone_from(&gizmos_base);
                         match load_area_from_meta(
                             &source,
                             &mut renderer,
@@ -2807,6 +2797,8 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                             &mut clips,
                             &monster_stats,
                             &next_allowed,
+                            &mut town_npcs,
+                            &mut gizmos,
                             &prop_templates,
                         ) {
                             Ok((new_world, new_gpu)) => {
@@ -2837,23 +2829,6 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                                 if let Some(ref sp) = save_path {
                                     let _ = write_hero_save(sp, &world, &qlog, audio.is_muted());
                                 }
-                                place_unanchored(
-                                    &mut town_npcs,
-                                    &mut gizmos,
-                                    &world.area_id,
-                                    &world.nav,
-                                    world.hero.pos,
-                                );
-                                for (n, b) in town_npcs.iter_mut().zip(&town_npcs_base) {
-                                    if n.area_id != world.area_id && !b.pos[0].is_finite() {
-                                        n.pos = b.pos;
-                                    }
-                                }
-                                for (g, b) in gizmos.iter_mut().zip(&gizmos_base) {
-                                    if g.area_id != world.area_id && !b.pos[0].is_finite() {
-                                        g.pos = b.pos;
-                                    }
-                                }
                                 announce_area(&mut world, &area_gpu.area_title);
                                 if let Some(ev) = qlog.on_enter_area(&world.area_id) {
                                     if handle_quest_event(&mut world, ev) {
@@ -2876,14 +2851,17 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                                     false,
                                 );
                                 eprintln!(
-                                    "Area -> `{}` ({} tiles, {} portals) | evicted_tex={ev_tex} freed={:.1} MiB",
+                                    "Area -> `{}` ({} tiles, {} portals) | evicted_tex={ev_tex} freed={:.1} MiB switch_ms={:.1}",
                                     world.area_id,
                                     world.nav.tiles.len(),
                                     area_gpu.portals.len(),
-                                    freed_b as f64 / 1_048_576.0
+                                    freed_b as f64 / 1_048_576.0,
+                                    switch_start.elapsed().as_secs_f64()*1000.0
                                 );
                             }
-                            Err(e) => eprintln!("Area switch load failed: {e}"),
+                            Err(e) => {
+                                return Err(format!("failed to upload area `{next_canon}`: {e}"))
+                            }
                         }
                     }
                     Err(e) => eprintln!("Area switch failed: {e}"),
@@ -2977,41 +2955,42 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         perf_sim_ms += t_sim0.elapsed().as_secs_f32() * 1000.0;
 
         let rk = std::mem::take(&mut world.recent_kills);
-        let mut quest_events = Vec::new();
         let here = world.area_id.clone();
-        if let Some(ev) = qlog.on_kill_monster(&here, rk) {
-            quest_events.push(ev);
-        }
-        for bid in std::mem::take(&mut world.boss_defeated_ids) {
-            if let Some(ev) = qlog.on_defeat_boss(&bid) {
-                quest_events.push(ev);
-            }
-        }
-        if !ui.is_open() {
-            let scripted_conv = qlog.scripted_conversation();
-            if let Some(ev) = qlog.tick(&here, dt) {
-                if let Some(c) = scripted_conv {
-                    let lines = conv_lines(&qlog.story, c, world.hero.class, &town_npcs);
-                    if let Some(l) = lines.first() {
-                        let aud_pack = match &source {
-                            WorldSource::Pack(pack) => pack.audio.as_ref(),
-                            WorldSource::Casc(_) => None,
-                        };
-                        if !l.voice_key.is_empty() {
-                            audio.play_voice_key(&l.voice_key, aud_pack);
-                        }
-                        world.show_voice_banner(&l.speaker, "", &l.text, 5.0);
-                    }
-                }
-                quest_events.push(ev);
-            }
-        }
-        for ev in quest_events {
+        let ev = qlog.on_defeats(
+            &here,
+            rk,
+            world.boss_defeated_ids.iter().map(String::as_str).chain(
+                world
+                    .defeated_kinds
+                    .iter()
+                    .filter_map(|&idx| archetypes.get(idx).map(|m| m.id.as_str())),
+            ),
+        );
+        world.boss_defeated_ids.clear();
+        world.defeated_kinds.clear();
+        if let Some(ev) = ev {
             if handle_quest_event(&mut world, ev) {
                 if let Some(ref sp) = save_path {
                     let _ = write_hero_save(sp, &world, &qlog, audio.is_muted());
                     ui.has_save = true;
                 }
+            }
+        }
+        // Act finished: travel on to the next installed act's pack.
+        if act_switch_timer.is_none() && !qlog.story.quests.is_empty() && qlog.all_done() {
+            if let Some(n) = transition.next {
+                world.push_toast(
+                    format!("本幕完成，即将前往第 {n} 幕"),
+                    [1.0, 0.85, 0.4, 1.0],
+                );
+                act_switch_timer = Some(3.0);
+            }
+        }
+        if let Some(t) = act_switch_timer.as_mut() {
+            *t -= dt;
+            if *t <= 0.0 {
+                transition.hero = Some(hero_snapshot(&world, &qlog, audio.is_muted()));
+                break 'main_loop;
             }
         }
         if let WorldSource::Pack(pack) = &source {
@@ -3037,24 +3016,51 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
                         } else if let Some(idx) =
                             pack.world.monsters().iter().position(|m| m.id == id)
                         {
-                            world.spawn_wave_filtered(&monster_stats, &[idx], 1);
+                            let subset = filter_archetypes(pack.world.monsters(), &[idx]);
+                            ensure_combat_skins_loaded(
+                                pack,
+                                &source,
+                                &mut renderer,
+                                &mut gpu,
+                                &subset,
+                                None,
+                                false,
+                                &mut skin_templates,
+                                &mut clips,
+                                &mut weapon_apps,
+                                view_max_tex,
+                            );
+                            world.add_encounter(&monster_stats, &[idx], 1);
                         }
                     }
                     SpawnRequest::Wave(n) => {
                         let pool = area_monster_pool(pack, &here);
-                        world.spawn_wave_filtered(&monster_stats, &pool, n as usize);
+                        let subset = filter_archetypes(pack.world.monsters(), &pool);
+                        ensure_combat_skins_loaded(
+                            pack,
+                            &source,
+                            &mut renderer,
+                            &mut gpu,
+                            &subset,
+                            None,
+                            false,
+                            &mut skin_templates,
+                            &mut clips,
+                            &mut weapon_apps,
+                            view_max_tex,
+                        );
+                        world.add_encounter(&monster_stats, &pool, n as usize);
                     }
                 }
             }
         }
         if let Some(phase) = world.pending_boss_phase_event.take() {
-            if let Some(b) = world.active_boss() {
-                let _ = b;
+            if world.active_boss().is_some() {
                 let name = boss_def
                     .as_ref()
                     .map(|d| d.name.clone())
                     .unwrap_or_default();
-                world.show_voice_banner(&name, "", format!("进入第 {} 阶段", phase + 1), 4.0);
+                world.show_voice_banner(&name, "", format!("进入第 {phase} 阶段"), 4.0);
             }
         }
 
@@ -3231,6 +3237,31 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         win.swap();
         let sw_ms = t_sw0.elapsed().as_secs_f32() * 1000.0;
         frame_idx = frame_idx.wrapping_add(1);
+        if let Some(path) = &route {
+            if frame_idx % FRAMES_PER_AREA == WARMUP_FRAMES {
+                sample_start = Instant::now();
+            }
+            if frame_idx.is_multiple_of(FRAMES_PER_AREA) {
+                let fps = f64::from(FRAMES_PER_AREA - WARMUP_FRAMES)
+                    / sample_start.elapsed().as_secs_f64();
+                let expected = &path[(frame_idx / FRAMES_PER_AREA - 1) as usize];
+                if &world.area_id != expected
+                    || frame_stats.triangles == 0
+                    || frame_stats.draws == 0
+                {
+                    return Err(format!("frame {frame_idx} did not render {expected}"));
+                }
+                let peak = peak_rss_kib()?;
+                println!("stream frame={frame_idx} area={expected} draws={} triangles={} steady_fps={fps:.1} peak_rss_kib={peak:?}",frame_stats.draws,frame_stats.triangles);
+                if peak.is_some_and(|k| k.saturating_mul(1024) >= 1_000_000_000) {
+                    return Err("stream test reached 1 GB RSS".into());
+                }
+                if frame_idx == STREAM_FRAMES {
+                    println!("PASS --test-stream | frames={frame_idx} switches=2");
+                    break 'main_loop;
+                }
+            }
+        }
         perf_window_frames += 1;
         perf_skin_ms += ft.skin_ms;
         perf_r3d_ms += ft.r3d_ms;
@@ -3280,9 +3311,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         }
     }
 
-    if let Some(ref sp) = save_path {
-        let _ = write_hero_save(sp, &world, &qlog, audio.is_muted());
-    }
+    let saved = save_path
+        .as_ref()
+        .map(|sp| write_hero_save(sp, &world, &qlog, audio.is_muted()))
+        .transpose();
     cleanup_gpu(
         renderer,
         &mut gpu,
@@ -3292,6 +3324,10 @@ pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
         skin_templates,
         weapon_apps,
     );
+    saved?;
+    if opts.test_stream && frame_idx < STREAM_FRAMES {
+        return Err("stream test interrupted".into());
+    }
     Ok(())
 }
 
@@ -5430,6 +5466,7 @@ fn convert_item_templates(packed: &[PackedItemTemplate]) -> Vec<ItemTemplate> {
             dmg_max: p.dmg_max,
             aps: p.aps,
             armor: p.armor,
+            armor_delta: p.armor_delta,
             type_hashes: p.type_hashes.clone(),
             usable: p.usable,
         })
@@ -5450,6 +5487,7 @@ fn convert_affixes(packed: &[opend3_pack::PackedAffix]) -> Vec<opend3_sim::items
                 group: a.group,
                 item_types: a.item_types.clone(),
                 legendary_only: a.legendary_only,
+                modifiers: a.modifiers.clone(),
             })
         })
         .collect()
@@ -5487,10 +5525,12 @@ fn convert_recipes(packed: &[opend3_pack::PackedRecipe]) -> Vec<opend3_sim::item
                 soul_cost: r.materials[3],
                 breath_cost: r.materials[4],
                 gem_cost: r.gems.clone(),
+                equipment_cost: r.equipment.clone(),
                 artisan: r.artisan,
                 level: r.level,
                 result: r.result.clone(),
                 fixed_affixes: r.fixed_affixes.clone(),
+                random_affixes: r.random_affixes,
             })
         })
         .collect()
@@ -5922,11 +5962,12 @@ fn find_nearby_gizmo<'a>(
     area_id: &str,
     pos: [f32; 3],
     max_dist: f32,
+    log: &QuestLog,
 ) -> Option<&'a PackedGizmo> {
     let mut best = None;
     let mut best_d2 = max_dist * max_dist;
     for g in gizmos {
-        if g.area_id != area_id {
+        if g.area_id != area_id || !log.wants_gizmo(&g.id) {
             continue;
         }
         let d2 = (g.pos[0] - pos[0]).powi(2) + (g.pos[1] - pos[1]).powi(2);
@@ -5945,12 +5986,50 @@ fn announce_area(world: &mut CombatWorld, title: &str) {
     }
 }
 
-fn spawn_configured_boss(world: &mut CombatWorld, boss_def: Option<&PackedBossDef>) {
+/// Shared with the headless campaign so that actions have the same stats.
+pub(crate) fn monster_table(pack: &PackRuntime) -> Vec<MonsterStats> {
+    let dir = crate::areas::dir();
+    let meta: HashMap<_, _> = pack
+        .catalog
+        .monster_meta()
+        .into_iter()
+        .map(|m| (m.id, (m.behavior, m.is_skeleton)))
+        .collect();
+    pack.world
+        .monsters()
+        .iter()
+        .map(|m| {
+            let (bh, skel) = meta.get(&m.id).copied().unwrap_or_default();
+            MonsterStats {
+                monster_type: dir.monster_types.get(&m.id).copied(),
+                max_hp: m.max_hp,
+                damage: m.damage,
+                move_speed: m.move_speed,
+                radius: m.radius,
+                aggro_range: m.aggro_range,
+                attack_range: m.attack_range,
+                xp: m.xp,
+                behavior: MonsterBehavior::from_u8(bh),
+                is_skeleton: skel,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn spawn_configured_boss(world: &mut CombatWorld, boss_def: Option<&PackedBossDef>) {
     if let Some(bd) = boss_def {
         let id = world.spawn_boss(
             &bd.id, &bd.name, bd.max_hp, bd.damage, bd.radius, bd.scale, bd.xp, None,
         );
-        world.set_monster_skills(id, crate::areas::dir().skills(&bd.id));
+        let dir = crate::areas::dir();
+        if let Some(b) = world
+            .monsters
+            .iter_mut()
+            .find(|m| m.id == id && m.boss_id.as_deref() == Some(bd.id.as_str()))
+        {
+            b.monster_type = dir.monster_types.get(&bd.id).copied();
+            world.set_monster_skills(id, dir.skills(&bd.id));
+        }
     }
 }
 
@@ -5963,7 +6042,7 @@ fn handle_quest_event(world: &mut CombatWorld, ev: QuestEvent) -> bool {
             world.sound_events.push(SoundEvent::QuestUpdate);
             world.push_toast(format!("任务更新：{step_title}"), [1.0, 0.88, 0.38, 1.0]);
             world.show_voice_banner(&quest_title, "", &step_title, 4.5);
-            false
+            true
         }
         QuestEvent::QuestCompleted {
             quest_title,
@@ -5972,12 +6051,12 @@ fn handle_quest_event(world: &mut CombatWorld, ev: QuestEvent) -> bool {
             item_rarity,
             ..
         } => {
-            let item = world.grant_quest_reward(xp, gold, item_rarity);
+            let item = world
+                .grant_quest_reward(xp, gold, item_rarity)
+                .map(|it| it.display_name())
+                .unwrap_or_default();
             world.push_toast(
-                format!(
-                    "任务完成：{quest_title}！+{xp}XP +{gold}G {}",
-                    item.display_name()
-                ),
+                format!("任务完成：{quest_title}！+{xp}XP +{gold}G {item}"),
                 [1.0, 0.68, 0.24, 1.0],
             );
             true
@@ -5998,7 +6077,8 @@ pub(crate) fn area_monster_pool(pack: &PackRuntime, area_id: &str) -> Vec<usize>
     let portals = pack.catalog.portals();
     let mut seen = vec![area_id.to_string()];
     let mut frontier = vec![area_id.to_string()];
-    for _ in 0..6 {
+    let act = dir.node(area_id).map(|n| n.act);
+    while !frontier.is_empty() {
         let mut next = Vec::new();
         for a in &frontier {
             let own = dir.allowed_monsters(a);
@@ -6017,7 +6097,7 @@ pub(crate) fn area_monster_pool(pack: &PackRuntime, area_id: &str) -> Vec<usize>
                     }
                 });
             for other in linked.into_iter().chain(through_portals) {
-                if !seen.contains(&other) {
+                if !seen.contains(&other) && dir.node(&other).map(|n| n.act) == act {
                     seen.push(other.clone());
                     next.push(other);
                 }
@@ -6031,14 +6111,13 @@ pub(crate) fn area_monster_pool(pack: &PackRuntime, area_id: &str) -> Vec<usize>
     Vec::new()
 }
 
-/// Where a story actor without a marker position (stitched areas) stands: around the
-/// arrival point.
-fn unanchored_pos(nav: &NavWorld, spawn: [f32; 3], k: usize) -> [f32; 3] {
+fn actor_hint(spawn: [f32; 3], k: usize) -> [f32; 2] {
     let ang = k as f32 * 1.3;
-    let hint = [spawn[0] + 9.0 * ang.cos(), spawn[1] + 9.0 * ang.sin()];
-    nav.find_spawn(Some(hint)).unwrap_or(spawn)
+    [spawn[0] + 9.0 * ang.cos(), spawn[1] + 9.0 * ang.sin()]
 }
 
+/// Keep authored points exactly when accessible. Otherwise project onto the
+/// spawn island, using the arrival ring only for missing coordinates.
 pub(crate) fn place_unanchored(
     npcs: &mut [PackedTownNpc],
     gizmos: &mut [PackedGizmo],
@@ -6046,16 +6125,72 @@ pub(crate) fn place_unanchored(
     nav: &NavWorld,
     spawn: [f32; 3],
 ) {
-    for (k, n) in npcs.iter_mut().enumerate() {
-        if n.area_id == area_id && n.placed_at_runtime() {
-            n.pos = unanchored_pos(nav, spawn, k);
+    let mut actors = npcs
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, n)| n.area_id == area_id)
+        .map(|(k, n)| (k, &mut n.pos))
+        .chain(
+            gizmos
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, g)| g.area_id == area_id)
+                .map(|(k, g)| (k + 64, &mut g.pos)),
+        )
+        .peekable();
+    if actors.peek().is_none() {
+        return;
+    }
+    // Area preparation checks the same component and propagates failures.
+    let Ok(component) = nav.component(spawn) else {
+        return;
+    };
+    for (k, pos) in actors {
+        if !component.contains(*pos) {
+            let hint = if pos[0].is_finite() && pos[1].is_finite() {
+                [pos[0], pos[1]]
+            } else {
+                actor_hint(spawn, k)
+            };
+            if let Some(point) = component.nearest(hint) {
+                *pos = point;
+            }
         }
     }
-    for (k, g) in gizmos.iter_mut().enumerate() {
-        if g.area_id == area_id && g.placed_at_runtime() {
-            g.pos = unanchored_pos(nav, spawn, k + 64);
+}
+
+pub(crate) fn place_portals(
+    nav: &NavWorld,
+    hint: Option<[f32; 2]>,
+    portals: &mut [PackedPortal],
+) -> Result<(), String> {
+    let spawn = nav.find_spawn(hint).ok_or("no walkable portal spawn")?;
+    let component = nav.component(spawn)?;
+    for i in 0..portals.len() {
+        let p = &portals[i];
+        // The runtime breaks exact XY ties in favour of the last portal.
+        // Keep that authored destination and relocate only shadowed alternatives.
+        if component.contains(p.pos)
+            && find_nearby_portal(portals, p.pos, 17.5).is_some_and(|q| q.to_area == p.to_area)
+        {
+            continue;
         }
+        let hint = if p.pos[0].is_finite() && p.pos[1].is_finite() {
+            [p.pos[0], p.pos[1]]
+        } else {
+            [spawn[0], spawn[1]]
+        };
+        // Two destinations on exactly the same point would shadow one another.
+        let point = component
+            .nearest_where(hint, |q| {
+                !portals
+                    .iter()
+                    .any(|other| other.to_area != p.to_area && other.pos[..2] == q[..2])
+            })
+            .ok_or_else(|| format!("no reachable position for portal to {}", p.to_area))?;
+        portals[i].pos = point;
     }
+    Ok(())
 }
 
 /// A conversation's lines for the hero's class, with speakers named from the NPC list.
@@ -6200,7 +6335,11 @@ fn write_hero_save(
     qlog: &QuestLog,
     muted: bool,
 ) -> Result<(), String> {
-    let sv = SaveData {
+    hero_snapshot(world, qlog, muted).write_atomic(path)
+}
+
+pub(crate) fn hero_snapshot(world: &CombatWorld, qlog: &QuestLog, muted: bool) -> SaveData {
+    SaveData {
         version: SAVE_FORMAT_VERSION,
         hero_class: world.hero.class.id().into(),
         area_id: world.area_id.clone(),
@@ -6210,6 +6349,7 @@ fn write_hero_save(
         muted,
         inventory: world.hero.inventory.clone(),
         completed_quests: qlog.completed.clone(),
+        quest_checkpoint: qlog.checkpoint(),
         skill_snos: world
             .hero
             .skills
@@ -6217,8 +6357,7 @@ fn write_hero_save(
             .map(|s| s.power_sno.max(0) as u32)
             .collect(),
         skill_runes: world.hero.skill_runes.to_vec(),
-    };
-    sv.write_atomic(path)
+    }
 }
 
 fn build_hero_skill_pools(
@@ -6311,4 +6450,22 @@ fn area_prop_seed(area_id: &str, seed_override: Option<u64>) -> u64 {
         h = h.wrapping_mul(0x1000_0000_01B3);
     }
     h
+}
+
+/// Linux reports a high water mark for the entire process, including loading.
+fn peak_rss_kib() -> Result<Option<u64>, String> {
+    if !cfg!(target_os = "linux") {
+        return Ok(None);
+    }
+    let status = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
+    let value = status.lines().find_map(|line| {
+        line.strip_prefix("VmHWM:")?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    });
+    value
+        .map(Some)
+        .ok_or_else(|| "Linux did not report VmHWM".into())
 }

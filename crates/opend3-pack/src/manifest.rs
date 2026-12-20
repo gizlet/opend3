@@ -38,7 +38,25 @@ pub struct PackManifest {
     pub total_bytes: u64,
 }
 
-/// Return `<data_dir>/.opend3` if `<data_dir>/.opend3/pack.json` exists.
+/// Acts of a split pack set: `<data_dir>/act<N>/.opend3/pack.json`, ascending.
+pub fn act_pack_dirs<P: AsRef<Path>>(data_dir: P) -> Vec<(u8, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(data_dir.as_ref()) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(n) = name.strip_prefix("act").and_then(|n| n.parse::<u8>().ok()) else {
+            continue;
+        };
+        if (1..=5).contains(&n) && name == format!("act{n}") && find_pack_dir(e.path()).is_some() {
+            out.push((n, e.path()));
+        }
+    }
+    out.sort();
+    out
+}
+
 pub fn find_pack_dir<P: AsRef<Path>>(data_dir: P) -> Option<PathBuf> {
     let dir = data_dir.as_ref().join(PACK_DIR_NAME);
     if dir.join(PACK_MANIFEST_FILE).is_file() {

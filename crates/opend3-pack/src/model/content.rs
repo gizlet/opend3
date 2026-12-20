@@ -13,12 +13,14 @@ use super::graph::{AreaGraph, AreaNode};
 use super::powers::{resolve, PowerArchetype, PowerSpec};
 use super::{AreaLayoutKind, DataModel};
 
-/// `Monster` record field: creature type (`6` = ally / NPC).
-const MONSTER_TYPE: usize = 0x28;
-const MONSTER_TYPE_ALLY: i32 = 6;
-/// `Monster` record field: race (`4` = skeletal).
-const MONSTER_RACE: usize = 0x2C;
 const MONSTER_RACE_SKELETON: i32 = 4;
+const MONSTER_RACE_FLEER: i32 = 11;
+
+// In v1492, the role word follows type and family. Keep it optional so
+// missing data cannot silently remove an actor from coverage.
+fn monster_role(arc: &CascArchive, m: &MonsterInfo) -> Option<i32> {
+    read_i32(&arc.read_sno(m.monster_sno).ok()?, 0x30).ok()
+}
 
 /// Behaviour codes understood by the simulation (`MonsterBehavior`).
 pub mod behavior {
@@ -115,13 +117,6 @@ pub fn placement_weights(
     out
 }
 
-fn monster_field(arc: &CascArchive, monster_sno: i32, off: usize) -> i32 {
-    arc.read_sno(monster_sno)
-        .ok()
-        .and_then(|b| read_i32(&b, off).ok())
-        .unwrap_or(-1)
-}
-
 fn has_word(name: &str, words: &[&str]) -> bool {
     let low = name.to_ascii_lowercase();
     words.iter().any(|w| low.contains(w))
@@ -135,21 +130,36 @@ pub fn monster_data(arc: &CascArchive, model: &DataModel, info: MonsterInfo) -> 
             powers.push(spec);
         }
     }
-    let power_names: Vec<&str> = info
-        .powers()
-        .iter()
-        .filter_map(|&p| model.name(p))
-        .collect();
+    let power_names: Vec<&str> = powers.iter().filter_map(|p| model.name(p.sno)).collect();
     let primary = powers.first().map(|p| p.archetype);
     let has = |a: PowerArchetype| powers.iter().any(|p| p.archetype == a);
-    let behavior = if power_names
-        .iter()
-        .any(|n| has_word(n, &["escape", "flee", "runaway"]))
+    let behavior = if info
+        .stats
+        .as_ref()
+        .is_some_and(|m| m.race == MONSTER_RACE_FLEER)
+        || power_names
+            .iter()
+            .any(|n| has_word(n, &["escape", "flee", "runaway"]))
     {
         behavior::FLEER
+    } else if power_names
+        .iter()
+        .any(|n| has_word(n, &["resurrect", "revive"]))
+    {
+        opend3_sim::combat::MonsterBehavior::Resurrector as u8
+    } else if power_names.iter().any(|n| has_word(n, &["burrow"])) {
+        opend3_sim::combat::MonsterBehavior::Burrower as u8
+    } else if has(PowerArchetype::OnDeath)
+        && power_names
+            .iter()
+            .any(|n| has_word(n, &["explod", "explosion"]))
+    {
+        opend3_sim::combat::MonsterBehavior::Exploder as u8
     } else if has(PowerArchetype::Summon) {
         behavior::SUMMONER
-    } else if primary == Some(PowerArchetype::Projectile) {
+    } else if primary == Some(PowerArchetype::Projectile)
+        || (primary.is_none() && monster_role(arc, &info) == Some(5))
+    {
         behavior::RANGED
     } else if has(PowerArchetype::Movement) {
         behavior::CHARGER
@@ -158,11 +168,14 @@ pub fn monster_data(arc: &CascArchive, model: &DataModel, info: MonsterInfo) -> 
     } else {
         behavior::MELEE
     };
-    let race = monster_field(arc, info.monster_sno, MONSTER_RACE);
+
     MonsterData {
         id: info.name.to_ascii_lowercase(),
         behavior,
-        is_skeleton: race == MONSTER_RACE_SKELETON,
+        is_skeleton: info
+            .stats
+            .as_ref()
+            .is_some_and(|s| s.race == MONSTER_RACE_SKELETON),
         powers,
         info,
     }
@@ -186,11 +199,63 @@ pub fn is_story_monster(name: &str) -> bool {
     !copy_prefix && !variant && !low.starts_with("monster_m") && !low.contains("unique")
 }
 
-/// Hostile, renderable and animated: can be spawned as an enemy.
-pub fn is_enemy(arc: &CascArchive, m: &MonsterInfo) -> bool {
+/// The placement table also uses Monster actors for allies, scripted props and
+/// environmental damage. Classify before trying to resolve powers or animations.
+/// Unknown or unreadable metadata stays in the combat denominator as a gap.
+fn noncombat_kind(kind: i32, name: &str) -> bool {
+    // Unassigned NPCs, critters, static actors, allies, devices and helpers.
+    if matches!(kind, -1 | 4..=8) {
+        return true;
+    }
+    let low = name.to_ascii_lowercase();
+    low.split('_').any(|w| {
+        matches!(
+            w,
+            "proxy"
+                | "marker"
+                | "vo"
+                | "voiceover"
+                | "npc"
+                | "trap"
+                | "spawner"
+                | "invisible"
+                | "corpse"
+                | "friendly"
+                | "forge"
+        ) || w.ends_with("npc")
+            || w.ends_with("voiceover")
+            || w.ends_with("spawner")
+            || w.ends_with("trap")
+            || w.starts_with("firewall")
+    })
+}
+
+pub(super) fn combat_candidate(arc: &CascArchive, m: &MonsterInfo) -> bool {
+    let Some(stats) = &m.stats else { return true };
+    // Human civilians (e.g. townsfolk) can share a full animation set with
+    // fighters. Cultists (family 7) may have an unset role even when armed.
+    let civilian =
+        stats.monster_type == 3 && matches!(stats.race, 0 | 9) && monster_role(arc, m) == Some(-1);
+    !civilian
+        && !noncombat_kind(stats.monster_type, &m.name)
+        && !m.name.ends_with("VO")
+        && !arc
+            .sno_name(m.appearance_sno)
+            .is_some_and(|n| n.to_ascii_lowercase().starts_with("critter"))
+}
+
+/// A monster without a weapon slot can still perform the simulation's basic
+/// attack when its own set supplies the full idle, move, strike and death cycle.
+pub(super) fn combat_ready(m: &MonsterInfo) -> bool {
+    use crate::anim::{ANIM_ATTACK1, ANIM_DEATH, ANIM_RUN};
     m.playable()
-        && m.is_combatant()
-        && monster_field(arc, m.monster_sno, MONSTER_TYPE) != MONSTER_TYPE_ALLY
+        && [ANIM_RUN, ANIM_ATTACK1, ANIM_DEATH]
+            .iter()
+            .all(|&slot| m.anims[slot] > 0)
+}
+
+pub fn is_enemy(arc: &CascArchive, m: &MonsterInfo) -> bool {
+    combat_candidate(arc, m) && combat_ready(m)
 }
 
 /// `(actor, level area, worlds, quest range)` of every boss encounter.
@@ -242,6 +307,35 @@ pub fn build_content(
         all_actors.extend(w.keys().copied());
         weights.push((node.plan.id.clone(), w));
     }
+    // A named kill target is not part of the random encounter budget. Otherwise
+    // a low-weight unique creature gets silently replaced by an arbitrary wave.
+    let mut named = std::collections::BTreeSet::new();
+    for act in model
+        .acts
+        .iter()
+        .filter(|a| graph.nodes.iter().any(|n| n.act == a.number))
+    {
+        for quest in act
+            .quests
+            .iter()
+            .filter_map(|s| super::quests::decode(arc, *s))
+        {
+            for o in quest
+                .steps
+                .iter()
+                .flat_map(|s| &s.sets)
+                .flat_map(|set| &set.objectives)
+            {
+                if o.kind == super::quests::objective_type::KILL_ACTOR
+                    && o.group1 == SnoGroup::Actor as i32
+                    && o.sno1 > 0
+                {
+                    named.insert(o.sno1);
+                }
+            }
+        }
+    }
+    all_actors.extend(&named);
     let infos: HashMap<i32, MonsterInfo> = monster_infos(arc, model, &all_actors)
         .into_iter()
         .map(|m| (m.actor_sno, m))
@@ -280,6 +374,14 @@ pub fn build_content(
     }
 
     let mut kept: BTreeMap<i32, MonsterData> = BTreeMap::new();
+    for id in named {
+        if let Some(info) = infos
+            .get(&id)
+            .filter(|m| !boss_actors.contains(&id) && m.playable())
+        {
+            kept.insert(id, monster_data(arc, model, info.clone()));
+        }
+    }
     for (area_id, w) in weights {
         let mut ranked: Vec<(i32, f32)> = w
             .into_iter()
@@ -318,6 +420,43 @@ pub fn build_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_only_actor_without_a_primary_does_not_pass_combat_coverage() {
+        use crate::anim::{ANIM_ATTACK1, ANIM_DEATH, ANIM_IDLE, ANIM_RUN, ANIM_SLOT_COUNT};
+        let mut raw = [0u8; 0xb8];
+        raw[..4].copy_from_slice(&opend3_formats::SNO_MAGIC.to_le_bytes());
+        let mut actor = MonsterInfo {
+            actor_sno: 1,
+            monster_sno: 2,
+            name: "Synthetic".into(),
+            appearance_sno: 3,
+            anim_set_sno: 4,
+            anims: [-1; ANIM_SLOT_COUNT],
+            stats: Some(opend3_formats::monster::Monster::parse(&raw).unwrap()),
+            primary_power: -1,
+            linked_powers: Vec::new(),
+        };
+        actor.anims[ANIM_IDLE] = 5;
+        assert!(actor.playable());
+        assert!(!combat_ready(&actor));
+        actor.anims[ANIM_RUN] = 6;
+        actor.anims[ANIM_ATTACK1] = 7;
+        actor.anims[ANIM_DEATH] = 8;
+        assert!(combat_ready(&actor));
+        actor.stats = None;
+        assert!(!combat_ready(&actor));
+    }
+
+    #[test]
+    fn candidate_depends_on_type_and_role_only() {
+        assert!(noncombat_kind(6, "TownGuard"));
+        assert!(noncombat_kind(1, "Hall_Blade_Trap_A"));
+        assert!(noncombat_kind(2, "Storm_Proxy"));
+        assert!(!noncombat_kind(9, "Raider_Unique"));
+        assert!(!noncombat_kind(2, "Trapper_B"));
+        assert!(!noncombat_kind(42, "Unknown"));
+    }
 
     #[test]
     fn story_monster_filter() {
