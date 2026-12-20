@@ -39,11 +39,18 @@ fn element_row(power: &Power, id: i32) -> Option<[u8; 6]> {
     (!values.contains(&u8::MAX)).then_some(values)
 }
 
-fn short_names(list: StringList) -> HashMap<String, String> {
+// The two lists use different keys for base and combined descriptions.
+// Ambiguous keys are unusable even when the duplicate values are identical.
+fn unique_texts(list: StringList, powers: bool) -> HashMap<String, String> {
     let mut names = HashMap::new();
     for e in list.entries {
         let key = e.key.to_ascii_lowercase();
-        if !key.starts_with("namerune_") {
+        let wanted = if powers {
+            key.ends_with("_desc")
+        } else {
+            key.starts_with("namerune_") || key.starts_with("combined_rune_")
+        };
+        if !wanted {
             continue;
         }
         let name = e.value.trim();
@@ -52,17 +59,24 @@ fn short_names(list: StringList) -> HashMap<String, String> {
             .and_modify(String::clear)
             .or_insert_with(|| name.to_owned());
     }
-    names.retain(|_, v| !v.is_empty() && !v.chars().any(char::is_control));
+    names.retain(|k, v| {
+        !v.is_empty() && (!k.starts_with("namerune_") || !v.chars().any(char::is_control))
+    });
     names
 }
 
-pub(super) fn names(arc: &CascArchive) -> HashMap<String, String> {
+pub(super) fn texts(arc: &CascArchive, id: i32) -> HashMap<String, String> {
+    arc.read_sno(id)
+        .ok()
+        .and_then(|b| StringList::parse(&b).ok())
+        .filter(|list| list.sno_id == id && list.version == EXPECTED_STRINGLIST_VERSION)
+        .map(|list| unique_texts(list, id == crate::catalog::POWERS_STRINGLIST_SNO))
+        .unwrap_or_default()
+}
+
+pub(super) fn attributes(arc: &CascArchive) -> HashMap<String, String> {
     arc.find_sno(SnoGroup::StringList as i32, "AttributeDescriptions")
-        .and_then(|id| {
-            let list = StringList::parse(&arc.read_sno(id).ok()?).ok()?;
-            (list.sno_id == id && list.version == EXPECTED_STRINGLIST_VERSION)
-                .then(|| short_names(list))
-        })
+        .map(|id| texts(arc, id))
         .unwrap_or_default()
 }
 
@@ -231,6 +245,11 @@ mod tests {
                 ("NameRune_B#Skill", "one"),
                 ("namerune_b#skill", "two"),
                 ("NameRune_C#Skill", " "),
+                ("Combined_Rune_B#Skill", "details"),
+                ("combined_rune_b#skill", "details"),
+                ("Skill_Desc", "details"),
+                ("skill_desc", "different"),
+                ("Other_desc", "one\ntwo"),
             ]
             .into_iter()
             .map(|(k, v)| StringEntry {
@@ -240,7 +259,11 @@ mod tests {
             .collect(),
         };
         assert_eq!(
-            short_names(list),
+            unique_texts(list.clone(), true),
+            HashMap::from([("other_desc".into(), "one\ntwo".into())])
+        );
+        assert_eq!(
+            unique_texts(list, false),
             HashMap::from([("namerune_a#skill".into(), "short".into())])
         );
     }

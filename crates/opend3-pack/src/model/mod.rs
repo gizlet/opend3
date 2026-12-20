@@ -15,6 +15,7 @@ pub mod casts;
 pub mod content;
 pub mod coverage;
 pub mod graph;
+pub mod hits;
 pub mod items;
 pub mod powers;
 mod quest_grid;

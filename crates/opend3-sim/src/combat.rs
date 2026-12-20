@@ -600,14 +600,19 @@ impl HeroSim {
     }
 
     pub fn skill_damage_mult(&self, spec: &SkillSpec, rune: u8, fallback: f32) -> f32 {
-        let env = self.formula_env(spec, rune);
-        let f_mult = eval_power_damage_mult(&spec.dmg_formula, &env, fallback);
-        let (_, r_dmg, _, _, _) = rune_modifier(rune, spec.color);
+        // A resolved per-variant percentage already includes the selected
+        // rune. Do not blend it with a fallback or multiply it by a second tint.
+        let base = if let Some(hit) = spec.weapon_hit(rune) {
+            hit.coefficient
+        } else {
+            let env = self.formula_env(spec, rune);
+            let f_mult = eval_power_damage_mult(&spec.dmg_formula, &env, fallback);
+            (f_mult * rune_modifier(rune, spec.color).1).clamp(0.4, 6.)
+        };
         // Resolve the element against this power and the paid rune, including
         // an explicit physical base. The target's elite multiplier applies later.
         let element = spec.element(rune);
-        (f_mult * r_dmg).clamp(0.4, 6.0)
-            * self.stats.damage_multiplier(false, element)
+        base * self.stats.damage_multiplier(false, element)
             * (1. + self.bonuses(spec).damage_pct * 0.01).max(0.)
     }
 
@@ -5640,7 +5645,10 @@ impl CombatWorld {
             let m5 = self
                 .hero
                 .skill_damage_mult(sample, 5, sample.effect.base_dmg_mult());
-            if !m0.is_finite() || !m5.is_finite() || m0 <= 0.0 || m5 <= m0 {
+            // An explicit rune may change only the element, or trade damage
+            // for another effect. Verify its actual coefficient separately.
+            let legacy = sample.weapon_hit(0).is_none() && sample.weapon_hit(5).is_none();
+            if !m0.is_finite() || !m5.is_finite() || m0 <= 0.0 || m5 <= 0. || (legacy && m5 <= m0) {
                 return Err(format!(
                     "invalid rune multiplier scaling for {}: {m0} -> {m5}",
                     cls.id()
@@ -5658,6 +5666,22 @@ impl CombatWorld {
             self.hero.recompute_stats(&exp_copy);
 
             for (idx, spec) in actives.iter().enumerate() {
+                for rune in 0..=5 {
+                    if let Some(hit) = spec.weapon_hit(rune) {
+                        let actual =
+                            self.hero
+                                .skill_damage_mult(spec, rune, spec.effect.base_dmg_mult());
+                        let expected = hit.coefficient
+                            * self.hero.stats.damage_multiplier(false, spec.element(rune))
+                            * (1. + self.hero.bonuses(spec).damage_pct * 0.01).max(0.);
+                        if !actual.is_finite() || (actual - expected).abs() > 1e-4 {
+                            return Err(format!(
+                                "wrong hit coefficient for {} rune {rune}",
+                                spec.power_sno
+                            ));
+                        }
+                    }
+                }
                 self.spawn_wave(table, 3);
                 // Place the first target directly in front of the hero so every primitive lands.
                 if let Some(m) = self.monsters.first_mut() {
@@ -7105,6 +7129,99 @@ mod damage_tests {
         assert_eq!(w.procs_fired, 1);
         assert!((180.0..=220.0).contains(&(1000. - w.monsters[0].hp)));
         assert!((90.0..=110.0).contains(&(1000. - w.monsters[1].hp)));
+    }
+
+    #[test]
+    fn direct_hit_replaces_only_the_selected_rune_and_keeps_equipment_scaling() {
+        use crate::skills::WeaponHit;
+        let mut hero = HeroSim::new([0.; 3]);
+        let mut skill = hero.skills[0].clone();
+        skill.elements = Some([2, 0, 4, 1, 5, 3]);
+        skill.dmg_formula = "2.0".into();
+        let old = hero.skill_damage_mult(&skill, 0, 1.);
+        skill.hits[4] = Some(WeaponHit {
+            formula: 7,
+            coefficient: 9.5,
+        });
+        hero.stats.element_damage[5] = 50.;
+        assert_eq!(hero.skill_damage_mult(&skill, 0, 1.), old);
+        assert_eq!(hero.skill_damage_mult(&skill, 4, 1.), 14.25);
+        assert_eq!(skill.weapon_hit(9), None);
+        skill.effect = SkillEffect::Projectile {
+            count: 2,
+            spread_rad: 0.,
+            speed: 1.,
+            range: 1.,
+            dmg_mult: 1.,
+            radius: 1.,
+            pierce: false,
+            homing: false,
+        };
+        assert!(skill.weapon_hit(4).is_none());
+    }
+
+    #[test]
+    fn direct_contacts_use_the_paid_coefficient_once_per_target() {
+        use crate::skills::WeaponHit;
+        for effect in [
+            encounter().hero.skills[0].effect,
+            SkillEffect::CrowdControl {
+                range: 15.,
+                dmg_mult: 1.,
+                freeze_secs: 0.,
+                stun_secs: 1.,
+                slow_secs: 0.,
+                pull: false,
+            },
+            SkillEffect::Projectile {
+                count: 1,
+                spread_rad: 0.,
+                speed: 30.,
+                range: 40.,
+                dmg_mult: 1.,
+                radius: 2.,
+                pierce: true,
+                homing: false,
+            },
+            SkillEffect::Dash {
+                speed: 30.,
+                duration: 0.5,
+                dmg_mult: 1.,
+                invuln: false,
+                knockback: 0.,
+            },
+        ] {
+            let mut w = encounter();
+            w.hero.yaw = 0.;
+            w.hero.damage_base = 20.;
+            w.hero.crit_damage = 0.;
+            w.hero.stats.element_damage[4] = 25.;
+            let mut skill = w.hero.skills[0].clone();
+            skill.effect = effect;
+            skill.elements = Some([0, 0, 0, 0, 0, 4]);
+            skill.hits[5] = Some(WeaponHit {
+                formula: 12,
+                coefficient: 10.,
+            });
+            let mut other = w.monsters[0].clone();
+            other.id += 1;
+            w.monsters.push(other);
+            w.resolve_cast(&skill, 5, true);
+            skill.hits[5] = None;
+            w.hero.skill_runes[0] = 0;
+            for _ in 0..10 {
+                w.step_projectiles(0.025);
+                w.step_hero(CombatInput::default(), 0.025);
+            }
+            for m in &w.monsters {
+                // 20 * 10 * 1.25 with the ordinary +/-10% damage variation.
+                assert!(
+                    (225.0..=275.).contains(&(m.max_hp - m.hp)),
+                    "{effect:?} {}",
+                    m.hp
+                );
+            }
+        }
     }
 
     #[test]

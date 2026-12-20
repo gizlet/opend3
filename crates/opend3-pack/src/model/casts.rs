@@ -61,6 +61,35 @@ fn resolve(
     value.is_finite().then_some(value)
 }
 
+/// A tooltip references an exact SF for one variant. Require the entire
+/// dependency graph, including unused expression branches, to be static.
+pub(super) fn script_value(power: &Power, index: u8, rune: u8) -> Option<f32> {
+    let root = script_tag(u32::from(index))?;
+    let mut tags = Formulas::new();
+    if rune > 5
+        || power
+            .general_tags
+            .iter()
+            .any(|t| tags.insert(t.id, &t.value).is_some())
+    {
+        return None;
+    }
+    // A second charge can belong to a recurring effect. A rune-specific
+    // script tag could also shadow the general formula or a dependency.
+    let budget = Cell::new(128);
+    if (tags.contains_key(&ADDITIONAL_COST)
+        && resolve(&tags, ADDITIONAL_COST, rune, 0, &budget)? != 0.)
+        || rune.checked_sub(1).is_some_and(|r| {
+            power.rune_tags[usize::from(r)]
+                .iter()
+                .any(|t| (0x41100..=0x41730).contains(&t.id) || t.id == ADDITIONAL_COST)
+        })
+    {
+        return None;
+    }
+    resolve(&tags, root, rune, 1u64 << index, &budget)
+}
+
 // Require all six results for each field. Never substitute zero for a missing
 // symbol, a dynamic buff, another Power's state, or a broken formula graph.
 fn variants(tags: &Formulas<'_>, id: u32) -> Option<[f32; RUNES]> {
@@ -333,6 +362,30 @@ mod tests {
         let mut altered = p.clone();
         altered.general_tags.reverse();
         assert_eq!(result, compile(&altered, HeroClass::Barbarian, &s, ""));
+    }
+
+    #[test]
+    fn hit_formulas_follow_the_selected_rune_and_reject_ambiguous_inputs() {
+        let (mut p, _) = example(&[(0x41230, "SF_7 * 2"), (0x41170, "Rune_C ? 4 : 1")]);
+        assert_eq!(script_value(&p, 13, 0), Some(2.));
+        assert_eq!(script_value(&p, 13, 3), Some(8.));
+        assert_eq!(script_value(&p, 13, 6), None);
+        assert_eq!(script_value(&p, 64, 0), None);
+        p.rune_tags[2].push(p.general_tags[1].clone());
+        assert_eq!(script_value(&p, 13, 3), None);
+        assert_eq!(script_value(&p, 13, 0), Some(2.));
+        p.general_tags.push(p.general_tags[1].clone());
+        assert_eq!(script_value(&p, 13, 0), None);
+        p.general_tags.pop();
+        p.general_tags[1].value = TagValue::Sno(4);
+        assert_eq!(script_value(&p, 13, 0), None);
+        for expr in ["SF_13", "SF_8", "Rune_A ? 1 : Buff_Icon_Count1", "1/0"] {
+            let (p, _) = example(&[(0x41230, "SF_7"), (0x41170, expr)]);
+            assert_eq!(script_value(&p, 13, 1), None);
+        }
+        let (p, _) = example(&[(0x41230, "1"), (ADDITIONAL_COST, "Rune_E ? 4 : 0")]);
+        assert_eq!(script_value(&p, 13, 0), Some(1.));
+        assert_eq!(script_value(&p, 13, 5), None);
     }
 
     #[test]
