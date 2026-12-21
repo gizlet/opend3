@@ -33,10 +33,20 @@ pub enum Kind {
     ArcaneSlow,
     PoisonWeaken,
     DamageWeaken,
+    ArcaneReserve,
+    GlassCannon,
+    PierceTheVeil,
+    ManaAttunement,
+    Perfectionist,
+    SteadyAim,
+    Animosity,
+    FireConflagration,
+    StandAlone,
+    Harmony,
 }
 
 impl Kind {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 37] = [
         Self::Reduction,
         Self::Cooldown,
         Self::NonPhysical,
@@ -64,6 +74,16 @@ impl Kind {
         Self::ArcaneSlow,
         Self::PoisonWeaken,
         Self::DamageWeaken,
+        Self::ArcaneReserve,
+        Self::GlassCannon,
+        Self::PierceTheVeil,
+        Self::ManaAttunement,
+        Self::Perfectionist,
+        Self::SteadyAim,
+        Self::Animosity,
+        Self::FireConflagration,
+        Self::StandAlone,
+        Self::Harmony,
     ];
 }
 
@@ -115,6 +135,16 @@ impl Rule {
             Kind::ArcaneSlow => class == HeroClass::Wizard && v < 1. && s > 0. && s <= 30.,
             Kind::PoisonWeaken => class == HeroClass::WitchDoctor && v < 1. && s > 0. && s <= 30.,
             Kind::DamageWeaken => class == HeroClass::Monk && v < 1. && s > 0. && s <= 30.,
+            Kind::ArcaneReserve => class == HeroClass::Wizard && v <= 500. && s > 0. && s <= 100.,
+            Kind::GlassCannon => class == HeroClass::Wizard && v <= 5. && s > 0. && s < 1.,
+            Kind::PierceTheVeil => class == HeroClass::WitchDoctor && v <= 5. && s > 0. && s <= 5.,
+            Kind::ManaAttunement => class == HeroClass::WitchDoctor && v <= 5. && s > 0. && s < 1.,
+            Kind::Perfectionist => class == HeroClass::DemonHunter && v < 1. && s > 0. && s <= 5.,
+            Kind::SteadyAim => class == HeroClass::DemonHunter && v <= 5. && s > 0. && s <= 200.,
+            Kind::Animosity => class == HeroClass::Barbarian && v <= 5. && s > 0. && s <= 500.,
+            Kind::FireConflagration => class == HeroClass::Wizard && v <= 1. && s > 0. && s <= 30.,
+            Kind::StandAlone => class == HeroClass::Necromancer && v <= 5. && s > 0. && s <= 1.,
+            Kind::Harmony => class == HeroClass::Monk && v <= 1. && s == 0.,
         }
     }
 
@@ -176,6 +206,52 @@ impl Rule {
             Kind::ArcaneSlow => stats.passives.arcane_slow = Some((v, s)),
             Kind::PoisonWeaken => stats.passives.poison_weaken = Some((v, s)),
             Kind::DamageWeaken => stats.passives.damage_weaken = Some((v, s)),
+            Kind::ArcaneReserve => {
+                stats.resources[1].max += v;
+                stats.resources[1].regen += s;
+            }
+            Kind::GlassCannon => {
+                stats.passives.all_damage += v;
+                let keep = (1. - s).max(0.);
+                stats.armor *= keep;
+                stats.all_resist *= keep;
+                for r in &mut stats.resist {
+                    *r *= keep;
+                }
+            }
+            Kind::PierceTheVeil => {
+                stats.passives.all_damage += v;
+                stats.passives.mana_cost_increase += s;
+            }
+            Kind::ManaAttunement => {
+                stats.passives.mana_max_pct += v;
+                stats.passives.mana_regen_pct += s;
+            }
+            Kind::Perfectionist => {
+                stats.passives.discipline_cost_reduction =
+                    combine(stats.passives.discipline_cost_reduction, v);
+                let boost = 1. + s;
+                stats.armor *= boost;
+                stats.all_resist *= boost;
+                for r in &mut stats.resist {
+                    *r *= boost;
+                }
+            }
+            Kind::SteadyAim => stats.passives.steady_aim = Some((s * s, v)),
+            Kind::Animosity => {
+                stats.passives.fury_gen_bonus += v;
+                stats.resources[2].max += s;
+            }
+            Kind::FireConflagration => stats.passives.fire_conflag = Some((v, s)),
+            Kind::StandAlone => stats.passives.stand_alone = Some((v, s)),
+            Kind::Harmony => {
+                let orig = stats.resist;
+                let sum: f32 = orig[..6].iter().map(|r| r.max(0.)).sum();
+                for (i, r) in stats.resist.iter_mut().enumerate() {
+                    let own = if i < 6 { orig[i].max(0.) } else { 0. };
+                    *r += (sum - own) * v;
+                }
+            }
         }
     }
 
@@ -211,6 +287,28 @@ impl Rule {
             Kind::ArcaneSlow => format!("奥术伤害使目标减速 {pct:.1}%，持续 {s} 秒"),
             Kind::PoisonWeaken => format!("毒素伤害使目标伤害降低 {pct:.1}%，持续 {s} 秒"),
             Kind::DamageWeaken => format!("造成伤害使目标伤害降低 {pct:.1}%，持续 {s} 秒"),
+            Kind::ArcaneReserve => format!("奥能上限 +{v}，每秒回复 +{s:.1}"),
+            Kind::GlassCannon => {
+                format!("伤害 +{pct:.1}%，护甲和抗性 -{:.1}%", s * 100.)
+            }
+            Kind::PierceTheVeil => {
+                format!("伤害 +{pct:.1}%，法力消耗 +{:.1}%", s * 100.)
+            }
+            Kind::ManaAttunement => {
+                format!("法力上限 +{pct:.1}%，每秒恢复法力上限的 {:.1}%", s * 100.)
+            }
+            Kind::Perfectionist => {
+                format!("戒律消耗 -{pct:.1}%，护甲和抗性 +{:.1}%", s * 100.)
+            }
+            Kind::SteadyAim => format!("{s} 码内无敌人时伤害 +{pct:.1}%"),
+            Kind::Animosity => format!("怒气生成 +{pct:.1}%，怒气上限 +{s}"),
+            Kind::FireConflagration => {
+                format!("火焰伤害使目标受暴击几率 +{pct:.1}%，持续 {s} 秒")
+            }
+            Kind::StandAlone => {
+                format!("护甲 +{pct:.1}%，每名仆从降低 {:.1}%", s * 100.)
+            }
+            Kind::Harmony => format!("单一元素抗性的 {pct:.1}% 转为其他元素抗性"),
         }
     }
 }
@@ -242,6 +340,15 @@ pub struct Bonuses {
     pub(crate) arcane_slow: Option<(f32, f32)>,
     pub(crate) poison_weaken: Option<(f32, f32)>,
     pub(crate) damage_weaken: Option<(f32, f32)>,
+    pub(crate) all_damage: f32,
+    pub(crate) mana_cost_increase: f32,
+    pub(crate) mana_max_pct: f32,
+    pub(crate) mana_regen_pct: f32,
+    pub(crate) discipline_cost_reduction: f32,
+    pub(crate) steady_aim: Option<(f32, f32)>,
+    pub(crate) fury_gen_bonus: f32,
+    pub(crate) fire_conflag: Option<(f32, f32)>,
+    pub(crate) stand_alone: Option<(f32, f32)>,
 }
 
 impl Bonuses {
