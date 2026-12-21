@@ -297,6 +297,9 @@ pub struct HeroSim {
     pub spirit_mana_bufs: Vec<(f32, f32)>,
     pub blood_loss_accum: f32,
     pub blood_cd_reduced: [bool; ACTIVE_SKILL_SLOTS],
+    pub dynamo_stacks: u8,
+    pub dynamo_armed: f32,
+    pub rathma_shield_cd: f32,
     pub potion_cd: f32,
     pub hit_flash: f32,
     pub invuln_timer: f32,
@@ -388,6 +391,9 @@ impl HeroSim {
             spirit_mana_bufs: Vec::new(),
             blood_loss_accum: 0.0,
             blood_cd_reduced: [false; ACTIVE_SKILL_SLOTS],
+            dynamo_stacks: 0,
+            dynamo_armed: 0.0,
+            rathma_shield_cd: 0.0,
             potion_cd: 0.0,
             hit_flash: 0.0,
             invuln_timer: 0.0,
@@ -439,6 +445,9 @@ impl HeroSim {
         self.spirit_mana_bufs.clear();
         self.blood_loss_accum = 0.0;
         self.blood_cd_reduced = [false; ACTIVE_SKILL_SLOTS];
+        self.dynamo_stacks = 0;
+        self.dynamo_armed = 0.0;
+        self.rathma_shield_cd = 0.0;
         self.shield_hp = 0.0;
         self.state = AnimState::Idle;
         self.state_time = 0.0;
@@ -533,6 +542,14 @@ impl HeroSim {
         self.discipline = self.discipline.min(self.discipline_max());
     }
 
+    fn relentless_active(&self) -> Option<f32> {
+        if self.class != HeroClass::Barbarian || self.max_hp <= 0. {
+            return None;
+        }
+        let (thresh, red) = self.stats.passives.low_health_fury_guard?;
+        (self.hp / self.max_hp < thresh).then_some(red)
+    }
+
     fn effective_resource_cost(&self, spec: &SkillSpec, base: f32) -> f32 {
         let cost = self.stats.resource_cost(base);
         if self.uses_discipline(spec) {
@@ -546,6 +563,8 @@ impl HeroSim {
             } else {
                 cost
             }
+        } else if let Some(red) = self.relentless_active() {
+            cost * (1. - red).max(0.)
         } else {
             cost
         }
@@ -802,6 +821,39 @@ impl HeroSim {
         mult
     }
 
+    fn targeted_pet_mods(&self, power_sno: i32) -> (f32, f32, usize) {
+        use crate::passives::Kind;
+        let mut hp_mult = 1.0f32;
+        let mut dmg_mult = 1.0f32;
+        let mut extra_cap = 0usize;
+        for tp in &self.targeted_passives {
+            match tp.kind {
+                Kind::PetHealthAndCap => {
+                    let g0 = tp.targets.iter().any(|&(g, id)| g == 0 && id == power_sno);
+                    let g1 = tp.targets.iter().any(|&(g, id)| g == 1 && id == power_sno);
+                    if g0 || g1 {
+                        hp_mult *= 1. + tp.value;
+                    }
+                    if g0 {
+                        extra_cap += tp.secondary.round().max(0.) as usize;
+                    }
+                }
+                Kind::PetDamageAndCap => {
+                    let g0 = tp.targets.iter().any(|&(g, id)| g == 0 && id == power_sno);
+                    let g1 = tp.targets.iter().any(|&(g, id)| g == 1 && id == power_sno);
+                    if g0 || g1 {
+                        dmg_mult *= 1. + tp.value;
+                    }
+                    if g0 {
+                        extra_cap += tp.secondary.round().max(0.) as usize;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (hp_mult, dmg_mult, extra_cap)
+    }
+
     fn discounted_base(&self, spec: &SkillSpec, base: f32) -> f32 {
         let b = self.bonuses(spec);
         (base - b.cost).max(0.) * (1. - b.cost_pct.clamp(0., 100.) * 0.01)
@@ -822,6 +874,7 @@ impl HeroSim {
         let element = spec.element(rune);
         base * self.stats.damage_multiplier(false, element)
             * (1. + self.bonuses(spec).damage_pct * 0.01).max(0.)
+            * (1. + self.dynamo_armed)
     }
 
     pub fn skill_color(&self, slot: usize) -> [f32; 4] {
@@ -944,6 +997,10 @@ impl HeroSim {
         if s.passives.blood_is_power.is_none() {
             self.blood_loss_accum = 0.0;
             self.blood_cd_reduced = [false; ACTIVE_SKILL_SLOTS];
+        }
+        if s.passives.signature_empower.is_none() {
+            self.dynamo_stacks = 0;
+            self.dynamo_armed = 0.0;
         }
         self.targeted_passives.clear();
         for p in &self.passive_pool {
@@ -1078,10 +1135,13 @@ impl HeroSim {
     }
 
     fn spend(&mut self, base: f32) {
+        let relentless = self.relentless_active();
         let raw = self.stats.resource_cost(base)
             * if self.class == HeroClass::WitchDoctor {
                 (1. + self.stats.passives.mana_cost_increase)
                     * (1. - self.stats.passives.mana_from_hp).max(0.)
+            } else if let Some(red) = relentless {
+                (1. - red).max(0.)
             } else {
                 1.
             };
@@ -1094,7 +1154,9 @@ impl HeroSim {
                     * self.stats.passives.mana_from_hp;
                 self.hp = (self.hp - hp_cost).max(1.0);
             }
-            self.hp = (self.hp + cost * self.stats.resource_for(self.class).life_per_spent)
+            let heal_mult = if relentless.is_some() { 2.0 } else { 1.0 };
+            self.hp = (self.hp
+                + cost * self.stats.resource_for(self.class).life_per_spent * heal_mult)
                 .min(self.max_hp);
         }
     }
@@ -1281,6 +1343,8 @@ pub struct MonsterSim {
     pub conflag_crit: f32,
     pub rigor_timer: f32,
     pub rigor_frac: f32,
+    pub exposure_timers: [f32; 4],
+    pub exposure_bonus: f32,
     pub behavior: MonsterBehavior,
     pub is_skeleton: bool,
     pub behavior_cd: f32,
@@ -2356,6 +2420,8 @@ impl CombatWorld {
             conflag_crit: 0.0,
             rigor_timer: 0.0,
             rigor_frac: 0.0,
+            exposure_timers: [0.0; 4],
+            exposure_bonus: 0.0,
             behavior: st.behavior,
             monster_type: st.monster_type,
             is_skeleton: st.is_skeleton,
@@ -2489,6 +2555,8 @@ impl CombatWorld {
             conflag_crit: 0.0,
             rigor_timer: 0.0,
             rigor_frac: 0.0,
+            exposure_timers: [0.0; 4],
+            exposure_bonus: 0.0,
             behavior: MonsterBehavior::Melee,
             monster_type: None,
             is_skeleton: id.contains("skeleton"),
@@ -2606,6 +2674,8 @@ impl CombatWorld {
             conflag_crit: 0.0,
             rigor_timer: 0.0,
             rigor_frac: 0.0,
+            exposure_timers: [0.0; 4],
+            exposure_bonus: 0.0,
             behavior: MonsterBehavior::Goblin,
             monster_type: None,
             is_skeleton: false,
@@ -3103,6 +3173,7 @@ impl CombatWorld {
                 self.hero.vision_quest_bonus = 0.0;
             }
         }
+        self.hero.rathma_shield_cd = (self.hero.rathma_shield_cd - dt).max(0.0);
         if let Some((sk, rem)) = self.hero.shrine_buff {
             let next = rem - dt;
             self.hero.shrine_buff = if next > 0.0 { Some((sk, next)) } else { None };
@@ -3598,6 +3669,7 @@ impl CombatWorld {
         let cast_sno = self.hero.skills[slot].power_sno;
         let mut cast_res_gain = 0.0f32;
         let mut cast_spd_buff: Option<(f32, f32)> = None;
+        let mut cast_invuln: Option<(f32, f32)> = None;
         for tp in &self.hero.targeted_passives {
             if !tp.targets.iter().any(|&(g, id)| g == 0 && id == cast_sno) {
                 continue;
@@ -3607,6 +3679,9 @@ impl CombatWorld {
                 crate::passives::Kind::SkillCastMoveSpeed => {
                     let (b, d) = cast_spd_buff.unwrap_or((0., 0.));
                     cast_spd_buff = Some((b.max(tp.value), d.max(tp.secondary)));
+                }
+                crate::passives::Kind::SkillCastInvuln if self.hero.rathma_shield_cd <= 0.0 => {
+                    cast_invuln = Some((tp.value, tp.secondary));
                 }
                 _ => {}
             }
@@ -3622,6 +3697,22 @@ impl CombatWorld {
         if let Some((bonus, dur)) = cast_spd_buff {
             self.hero.cast_speed_bonus = self.hero.cast_speed_bonus.max(bonus);
             self.hero.cast_speed_timer = self.hero.cast_speed_timer.max(dur);
+        }
+        if let Some((dur, icd)) = cast_invuln {
+            self.hero.invuln_timer = self.hero.invuln_timer.max(dur);
+            self.hero.rathma_shield_cd = icd;
+        }
+        if self.hero.class == HeroClass::Wizard {
+            if let Some((bonus, needed)) = self.hero.stats.passives.signature_empower {
+                if self.hero.skills[slot].category == 3 {
+                    self.hero.dynamo_stacks = (self.hero.dynamo_stacks + 1).min(needed);
+                } else if self.hero.dynamo_stacks >= needed
+                    && !matches!(self.hero.skills[slot].effect, SkillEffect::Buff { .. })
+                {
+                    self.hero.dynamo_armed = bonus;
+                    self.hero.dynamo_stacks = 0;
+                }
+            }
         }
         self.hero.skill_cds[slot] = cooldown;
         self.hero.skill_cd_max[slot] = cooldown;
@@ -3695,6 +3786,7 @@ impl CombatWorld {
             .then_some(self.hero.stats.passives.signature_arcane);
         let first_hit = generator.filter(|g| g.on_hit).map(|g| g.amount).or(prodigy);
         let hit = self.fire_skill_effect(spec, rune, first_hit);
+        self.hero.dynamo_armed = 0.0;
         if let Some(gain) = prodigy {
             if hit && !matches!(spec.effect, SkillEffect::Projectile { .. }) {
                 self.hero.fury = (self.hero.fury + gain).min(self.hero.max_fury);
@@ -4050,17 +4142,19 @@ impl CombatWorld {
                 dmg_mult,
                 speed,
             } => {
-                let cap = max_active.max(1) as usize;
+                let (pet_hp_mult, pet_dmg_mult, extra_cap) =
+                    self.hero.targeted_pet_mods(spec.power_sno);
+                let cap = max_active.max(1) as usize + extra_cap;
                 let passive_dmg = if self.hero.class == HeroClass::WitchDoctor {
                     1.20
                 } else {
                     1.0
-                };
+                } * pet_dmg_mult;
                 let passive_hp = if self.hero.class == HeroClass::Necromancer {
                     1.25
                 } else {
                     1.0
-                };
+                } * pet_hp_mult;
                 let hp = (self.hero.max_hp * hp_frac * passive_hp).round().max(60.0);
                 let mult = self.hero.skill_damage_mult(spec, rune, dmg_mult);
                 let dmg = self.hero_effective_damage() * mult * passive_dmg;
@@ -4553,12 +4647,27 @@ impl CombatWorld {
             [self.hero.pos[0], self.hero.pos[1]],
             [target.pos[0], target.pos[1]],
         );
+        let berserker = self
+            .hero
+            .stats
+            .passives
+            .high_resource_dmg
+            .filter(|&(thresh, _)| {
+                self.hero.class == HeroClass::Barbarian
+                    && self.hero.max_fury > 0.
+                    && self.hero.fury >= self.hero.max_fury * thresh
+            })
+            .map_or(1., |(_, bonus)| 1. + bonus);
+        let exposure_stacks = target.exposure_timers.iter().filter(|&&t| t > 0.).count();
+        let exposure = 1. + (exposure_stacks as f32) * target.exposure_bonus;
         let passive = self
             .hero
             .stats
             .passives
             .damage(distance, target.hp, target.max_hp)
             * (1. + self.hero.stats.passives.all_damage)
+            * berserker
+            * exposure
             * self.hero.targeted_distant_damage(meta.power_sno, distance);
         let steady_aim = self
             .hero
@@ -5142,6 +5251,32 @@ impl CombatWorld {
             m.weaken_timer = m.weaken_timer.max(dur);
             m.weaken_frac = m.weaken_frac.max(frac);
         }
+        if let Some((bonus, dur)) = passives.elemental_exposure {
+            let slot = match meta.element {
+                Some(1) => Some(0), // Fire
+                Some(2) => Some(1), // Lightning
+                Some(3) => Some(2), // Cold
+                Some(5) => Some(3), // Arcane
+                _ => None,
+            };
+            if let Some(s) = slot {
+                m.exposure_timers[s] = m.exposure_timers[s].max(dur);
+                m.exposure_bonus = m.exposure_bonus.max(bonus);
+            }
+        }
+        for tp in &self.hero.targeted_passives {
+            if tp.kind == crate::passives::Kind::SkillOrChillWeaken
+                && (m.slow_timer > 0.
+                    || m.chill_timer > 0.
+                    || tp
+                        .targets
+                        .iter()
+                        .any(|&(g, id)| g == 0 && id == meta.power_sno))
+            {
+                m.weaken_timer = m.weaken_timer.max(tp.secondary);
+                m.weaken_frac = m.weaken_frac.max(tp.value);
+            }
+        }
     }
 
     /// GameBalance supplies the odds. Durations, boss resistance and extra push
@@ -5254,6 +5389,12 @@ impl CombatWorld {
             m.rigor_timer = (m.rigor_timer - dt).max(0.0);
             if m.rigor_timer <= 0.0 {
                 m.rigor_frac = 0.0;
+            }
+            for t in &mut m.exposure_timers {
+                *t = (*t - dt).max(0.0);
+            }
+            if m.exposure_timers.iter().all(|&t| t <= 0.0) {
+                m.exposure_bonus = 0.0;
             }
             if m.is_elite && !m.affixes.is_empty() {
                 m.affix_cd = (m.affix_cd - dt).max(0.0);
@@ -6014,6 +6155,8 @@ impl CombatWorld {
                     conflag_crit: 0.0,
                     rigor_timer: 0.0,
                     rigor_frac: 0.0,
+                    exposure_timers: [0.0; 4],
+                    exposure_bonus: 0.0,
                     behavior: MonsterBehavior::Melee,
                     monster_type: stats.monster_type,
                     is_skeleton: stats.is_skeleton,
@@ -6095,6 +6238,9 @@ impl CombatWorld {
             ((self.hero.armor + self.hero.buff_armor_bonus) * blessed * stand_alone).max(0.0);
         let mut dmg = raw * barb_mit * (120.0 / (120.0 + armor));
         dmg *= 1.0 - self.hero.stats.damage_reduction.clamp(0.0, 90.0) * 0.01;
+        if let Some(red) = self.hero.relentless_active() {
+            dmg *= (1.0 - red).max(0.0);
+        }
         if self.hero.stats.block_chance > 0.0
             && self.next_f32() < self.hero.stats.block_chance * 0.01
         {
@@ -6914,6 +7060,8 @@ impl CombatWorld {
                 conflag_crit: 0.0,
                 rigor_timer: 0.0,
                 rigor_frac: 0.0,
+                exposure_timers: [0.0; 4],
+                exposure_bonus: 0.0,
                 behavior: bh,
                 monster_type: None,
                 is_skeleton: false,
@@ -10481,5 +10629,211 @@ mod tests {
         w.hero.recompute_stats(&[]);
         // 0.0345 * 70_000 + 0.75 * 200 = 2415 + 150 = 2565
         assert!((w.hero.life_on_hit - 2565.).abs() < 1e-3);
+    }
+
+    #[test]
+    fn combat_and_pet_passives_apply_thresholds_stacks_and_invuln_icd() {
+        use crate::passives::{Kind, Rule};
+
+        let mk_p = |sno: i32, class, kind, value, secondary, targets: Vec<(u8, i32)>| {
+            let mut p = PassiveSpec::from_catalog(sno, "p", "p", 1);
+            p.rule = Some(Rule {
+                class,
+                kind,
+                value,
+                secondary,
+                grant: None,
+            });
+            p.targets = targets;
+            p
+        };
+
+        // 1. Barbarian BerserkerRage (>=95% fury) & Relentless (<35% HP)
+        let mut w = CombatWorld::new(flat_nav(40, 40), "test".into(), [42., 42., 0.], None);
+        w.hero.passive_pool = vec![
+            mk_p(
+                205187,
+                HeroClass::Barbarian,
+                Kind::HighResourceDamage,
+                0.25,
+                0.95,
+                vec![],
+            ),
+            mk_p(
+                205398,
+                HeroClass::Barbarian,
+                Kind::LowHealthFuryGuard,
+                0.35,
+                0.50,
+                vec![],
+            ),
+        ];
+        w.hero.equipped_passives = vec![205187, 205398];
+        w.hero.recompute_stats(&[]);
+        w.spawn_monster(MonsterStats::default(), 0, [48., 42., 0.], 1, false, None);
+        w.monsters[0].hp = 10_000.;
+        w.monsters[0].max_hp = 10_000.;
+        w.hero.crit_chance = 0.;
+        w.hero.fury = 50.;
+        w.rng = 42;
+        w.damage_monster(0, 100., [1., 0.], 0., false);
+        let low_fury_dmg = 10_000. - w.monsters[0].hp;
+        w.monsters[0].hp = 10_000.;
+        w.hero.fury = w.hero.max_fury;
+        w.rng = 42;
+        w.damage_monster(0, 100., [1., 0.], 0., false);
+        let full_fury_dmg = 10_000. - w.monsters[0].hp;
+        assert!(full_fury_dmg > low_fury_dmg * 1.2);
+
+        w.hero.max_hp = 1000.;
+        w.hero.hp = 300.; // < 35%
+        w.hero.fury = 100.;
+        w.hero.stats.resources[2].life_per_spent = 10.;
+        w.hero.spend(40.); // 50% cost -> spends 20, heals 20 * 10 * 2 = 400
+        assert!((w.hero.fury - 80.).abs() < 1e-4);
+        assert!((w.hero.hp - 700.).abs() < 1e-4);
+
+        // 2. WitchDoctor ZombieHandler (+20% HP, +1 dog) & MidnightFeast (+50% dmg, +1 dog)
+        w.hero
+            .set_class(HeroClass::WitchDoctor, &Default::default(), &[]);
+        w.hero.recompute_stats(&[]);
+        let base_hp = w.hero.max_hp;
+        w.hero.passive_pool = vec![
+            mk_p(
+                208563,
+                HeroClass::WitchDoctor,
+                Kind::PetHealthAndCap,
+                0.20,
+                1.0,
+                vec![(0, 102573), (1, 30624)],
+            ),
+            mk_p(
+                340909,
+                HeroClass::WitchDoctor,
+                Kind::PetDamageAndCap,
+                0.50,
+                1.0,
+                vec![(0, 102573), (1, 30624)],
+            ),
+        ];
+        w.hero.equipped_passives = vec![208563, 340909];
+        w.hero.recompute_stats(&[]);
+        assert!((w.hero.max_hp - base_hp * 1.20).abs() < 1.0);
+        assert_eq!(w.hero.targeted_pet_mods(102573), (1.20, 1.50, 2));
+        assert_eq!(w.hero.targeted_pet_mods(30624), (1.20, 1.50, 0));
+
+        // 3. Wizard ArcaneDynamo (5 signature casts -> +60% next cast) & ElementalExposure (4 elements)
+        w.hero
+            .set_class(HeroClass::Wizard, &Default::default(), &[]);
+        w.hero.passive_pool = vec![
+            mk_p(
+                208823,
+                HeroClass::Wizard,
+                Kind::SignatureEmpower,
+                0.60,
+                5.0,
+                vec![],
+            ),
+            mk_p(
+                342326,
+                HeroClass::Wizard,
+                Kind::ElementalExposure,
+                0.05,
+                5.0,
+                vec![],
+            ),
+        ];
+        w.hero.equipped_passives = vec![208823, 342326];
+        w.hero.recompute_stats(&[]);
+        w.hero.skills[0].category = 3;
+        w.hero.skills[0].cooldown = 0.;
+        w.hero.skills[3].category = 4;
+        w.hero.skills[3].resource_delta = 0.;
+        w.hero.skills[3].cooldown = 0.5;
+        for _ in 0..5 {
+            w.hero.skill_cds[0] = 0.;
+            assert!(w.begin_cast(0).is_some());
+        }
+        assert_eq!(w.hero.dynamo_stacks, 5);
+        assert!(w.begin_cast(3).is_some());
+        assert_eq!(w.hero.dynamo_stacks, 0);
+        assert!((w.hero.dynamo_armed - 0.60).abs() < 1e-4);
+        for elem in [1, 2, 3, 5] {
+            w.damage_with_meta(
+                0,
+                10.,
+                [1., 0.],
+                0.,
+                false,
+                HitMeta {
+                    element: Some(elem),
+                    ..HitMeta::default()
+                },
+            );
+        }
+        assert_eq!(
+            w.monsters[0]
+                .exposure_timers
+                .iter()
+                .filter(|&&t| t > 0.)
+                .count(),
+            4
+        );
+
+        // 4. DemonHunter NumbingTraps weakens on target skill or chilled target
+        w.hero
+            .set_class(HeroClass::DemonHunter, &Default::default(), &[]);
+        w.hero.passive_pool = vec![mk_p(
+            218398,
+            HeroClass::DemonHunter,
+            Kind::SkillOrChillWeaken,
+            0.25,
+            5.0,
+            vec![(0, 77546)],
+        )];
+        w.hero.equipped_passives = vec![218398];
+        w.hero.recompute_stats(&[]);
+        w.monsters[0].weaken_timer = 0.;
+        w.monsters[0].weaken_frac = 0.;
+        w.damage_with_meta(
+            0,
+            10.,
+            [1., 0.],
+            0.,
+            false,
+            HitMeta {
+                power_sno: 77546,
+                ..HitMeta::default()
+            },
+        );
+        assert_eq!(
+            (w.monsters[0].weaken_timer, w.monsters[0].weaken_frac),
+            (5.0, 0.25)
+        );
+
+        // 5. Necromancer Rathma's Shield grants 4s invuln with 60s ICD
+        w.hero
+            .set_class(HeroClass::Necromancer, &Default::default(), &[]);
+        w.hero.passive_pool = vec![mk_p(
+            472910,
+            HeroClass::Necromancer,
+            Kind::SkillCastInvuln,
+            4.0,
+            60.0,
+            vec![(0, 465839)],
+        )];
+        w.hero.equipped_passives = vec![472910];
+        w.hero.recompute_stats(&[]);
+        w.hero.skills[3].power_sno = 465839;
+        w.hero.skills[3].resource_delta = 0.;
+        w.hero.skills[3].cooldown = 0.5;
+        w.hero.invuln_timer = 0.;
+        assert!(w.begin_cast(3).is_some());
+        assert!((w.hero.invuln_timer - 4.0).abs() < 1e-4);
+        assert!((w.hero.rathma_shield_cd - 60.0).abs() < 1e-4);
+        w.hero.invuln_timer = 0.;
+        w.hero.skill_cds[3] = 0.;
+        assert!(w.begin_cast(3).is_some());
+        assert_eq!(w.hero.invuln_timer, 0.);
     }
 }

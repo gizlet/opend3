@@ -76,10 +76,18 @@ pub enum Kind {
     VigilantRegen,
     BlockHeal,
     LeechLifeOnHit,
+    HighResourceDamage,
+    LowHealthFuryGuard,
+    PetHealthAndCap,
+    PetDamageAndCap,
+    SkillOrChillWeaken,
+    SignatureEmpower,
+    ElementalExposure,
+    SkillCastInvuln,
 }
 
 impl Kind {
-    pub const ALL: [Self; 63] = [
+    pub const ALL: [Self; 71] = [
         Self::Reduction,
         Self::Cooldown,
         Self::NonPhysical,
@@ -143,6 +151,14 @@ impl Kind {
         Self::VigilantRegen,
         Self::BlockHeal,
         Self::LeechLifeOnHit,
+        Self::HighResourceDamage,
+        Self::LowHealthFuryGuard,
+        Self::PetHealthAndCap,
+        Self::PetDamageAndCap,
+        Self::SkillOrChillWeaken,
+        Self::SignatureEmpower,
+        Self::ElementalExposure,
+        Self::SkillCastInvuln,
     ];
 
     /// Whether this rule multiplies `value` by the `PowerFormulaTables` `"Healing"` curve.
@@ -156,7 +172,10 @@ impl Kind {
     /// Number of distinct target skill groups required in `PSKT` (`0` = untargeted).
     pub const fn required_groups(self) -> u8 {
         match self {
-            Self::SkillGroupDamageAndCooldown | Self::SkillCostAndCooldown => 2,
+            Self::SkillGroupDamageAndCooldown
+            | Self::SkillCostAndCooldown
+            | Self::PetHealthAndCap
+            | Self::PetDamageAndCap => 2,
             Self::SkillGroupAttackSpeed
             | Self::SkillGroupDamage
             | Self::DistantSkillDamage
@@ -164,7 +183,9 @@ impl Kind {
             | Self::SkillHitManaRegen
             | Self::SkillGroupCooldown
             | Self::SkillHitRoot
-            | Self::SkillCastMoveSpeed => 1,
+            | Self::SkillCastMoveSpeed
+            | Self::SkillOrChillWeaken
+            | Self::SkillCastInvuln => 1,
             _ => 0,
         }
     }
@@ -277,6 +298,26 @@ impl Rule {
             Kind::VigilantRegen => class == HeroClass::Crusader && v <= 1. && s > 0. && s < 1.,
             Kind::BlockHeal => class == HeroClass::Crusader && v <= 1. && s == 0.,
             Kind::LeechLifeOnHit => class == HeroClass::DemonHunter && v <= 1. && s > 0. && s <= 5.,
+            Kind::HighResourceDamage => {
+                class == HeroClass::Barbarian && v <= 5. && s > 0. && s <= 1.
+            }
+            Kind::LowHealthFuryGuard => class == HeroClass::Barbarian && v < 1. && s > 0. && s < 1.,
+            Kind::PetHealthAndCap => {
+                class == HeroClass::WitchDoctor && v <= 5. && (1. ..=10.).contains(&s)
+            }
+            Kind::PetDamageAndCap => {
+                class == HeroClass::WitchDoctor && v <= 5. && (1. ..=10.).contains(&s)
+            }
+            Kind::SkillOrChillWeaken => {
+                class == HeroClass::DemonHunter && v < 1. && s > 0. && s <= 30.
+            }
+            Kind::SignatureEmpower => {
+                class == HeroClass::Wizard && v <= 5. && (1. ..=20.).contains(&s)
+            }
+            Kind::ElementalExposure => class == HeroClass::Wizard && v <= 1. && s > 0. && s <= 30.,
+            Kind::SkillCastInvuln => {
+                class == HeroClass::Necromancer && v <= 30. && s > 0. && s <= 300.
+            }
         }
     }
 
@@ -457,6 +498,16 @@ impl Rule {
                     stats.life_on_hit += v * h + stats.life_on_kill * s;
                 }
             }
+            Kind::HighResourceDamage => stats.passives.high_resource_dmg = Some((s, v)),
+            Kind::LowHealthFuryGuard => stats.passives.low_health_fury_guard = Some((v, s)),
+            Kind::PetHealthAndCap => {
+                stats.max_hp *= 1. + v;
+            }
+            Kind::PetDamageAndCap | Kind::SkillOrChillWeaken | Kind::SkillCastInvuln => {}
+            Kind::SignatureEmpower => {
+                stats.passives.signature_empower = Some((v, s.round().clamp(1., 20.) as u8));
+            }
+            Kind::ElementalExposure => stats.passives.elemental_exposure = Some((v, s)),
         }
     }
 
@@ -568,6 +619,33 @@ impl Rule {
             Kind::LeechLifeOnHit => {
                 format!("提高击中回血，附加 {:.1}% 击杀回血", s * 100.)
             }
+            Kind::HighResourceDamage => {
+                format!("怒气高于 {:.0}% 时伤害 +{pct:.1}%", s * 100.)
+            }
+            Kind::LowHealthFuryGuard => {
+                format!(
+                    "生命低于 {pct:.1}% 时减伤与怒气减耗 {:.1}%，耗怒回血翻倍",
+                    s * 100.
+                )
+            }
+            Kind::PetHealthAndCap => {
+                format!("自身与指定召唤物生命 +{pct:.1}%，僵尸犬上限 +{s}")
+            }
+            Kind::PetDamageAndCap => {
+                format!("指定召唤物伤害 +{pct:.1}%，僵尸犬上限 +{s}")
+            }
+            Kind::SkillOrChillWeaken => {
+                format!("指定技能或减速/寒冷命中使敌人伤害 -{pct:.1}%，持续 {s} 秒")
+            }
+            Kind::SignatureEmpower => {
+                format!("施放 {s} 次修为法术后下一个非修为法术伤害 +{pct:.1}%")
+            }
+            Kind::ElementalExposure => {
+                format!("每种奥冰火电伤害使目标受伤害 +{pct:.1}%，持续 {s} 秒")
+            }
+            Kind::SkillCastInvuln => {
+                format!("施放指定技能后免疫生命损失 {v} 秒（冷却 {s} 秒）")
+            }
         }
     }
 }
@@ -622,6 +700,10 @@ pub struct Bonuses {
     pub(crate) minion_loh_pct: f32,
     pub(crate) rigor_mortis: Option<(f32, f32)>,
     pub(crate) heal_on_block: f32,
+    pub(crate) high_resource_dmg: Option<(f32, f32)>,
+    pub(crate) low_health_fury_guard: Option<(f32, f32)>,
+    pub(crate) signature_empower: Option<(f32, u8)>,
+    pub(crate) elemental_exposure: Option<(f32, f32)>,
 }
 
 impl Bonuses {
