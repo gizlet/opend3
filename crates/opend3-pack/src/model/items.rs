@@ -240,6 +240,175 @@ fn outside_campaign(name: &str) -> bool {
         || matches!(name.as_str(), "cowbell" | "a1_blackmushroom")
 }
 
+/// Pure, unconditional `attr 1293` ItemPassive multipliers whose exact target
+/// skill(s) or element and percentage range are explicitly given by client text
+/// (`ItemPassivePowerDescriptions`) and GameBalance `range`.
+#[derive(Default)]
+struct PurePowerTable {
+    power_descs: HashMap<i32, String>,
+    skills: HashMap<String, Option<i32>>,
+}
+
+impl PurePowerTable {
+    fn load(arc: &CascArchive, active_skills: &HashMap<i32, SkillSpec>, zh_cn: bool) -> Self {
+        if !zh_cn {
+            return Self::default();
+        }
+        let descs: HashMap<String, String> = arc
+            .find_sno(SnoGroup::StringList as i32, "ItemPassivePowerDescriptions")
+            .and_then(|sno| arc.read_sno(sno).ok())
+            .and_then(|b| StringList::parse(&b).ok())
+            .map(|sl| {
+                sl.entries
+                    .into_iter()
+                    .map(|e| (e.key.to_ascii_lowercase(), e.value))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut power_descs = HashMap::new();
+        for e in arc.all_in_group(SnoGroup::Power as i32) {
+            if let Some(text) = descs.get(&e.name.to_ascii_lowercase()) {
+                power_descs.insert(e.sno_id, text.clone());
+            }
+        }
+        let mut skills: HashMap<String, Option<i32>> = HashMap::new();
+        for s in active_skills.values() {
+            let name = s.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            skills
+                .entry(name.to_owned())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(s.power_sno));
+        }
+        Self {
+            power_descs,
+            skills,
+        }
+    }
+
+    fn resolve_text(
+        &self,
+        text: &str,
+        min: f32,
+        max: f32,
+        active_skills: &HashMap<i32, SkillSpec>,
+    ) -> Option<Vec<AffixModifier>> {
+        if !min.is_finite() || !max.is_finite() || min <= 0. || min > max {
+            return None;
+        }
+        let clean = text
+            .replace("{c_magic}", "")
+            .replace("{/c_magic}", "")
+            .replace("{c_green}", "")
+            .replace("{/c_green}", "")
+            .replace("{c_gold}", "")
+            .replace("{/c_gold}", "")
+            .replace("{/c}", "")
+            .replace([' ', '\t', '\r', '\n'], "");
+        let body = clean.strip_suffix('。').unwrap_or(&clean);
+        let subject = body
+            .strip_suffix("造成的伤害提高[{VALUE1}*100]%")
+            .or_else(|| body.strip_suffix("的伤害提高[{VALUE1}*100]%"))?;
+        if subject.is_empty()
+            || [
+                "{",
+                "}",
+                "，",
+                "；",
+                "。",
+                "、",
+                "并且",
+                "同时",
+                "而且",
+                "但",
+                "当",
+                "每",
+                "在",
+                "对",
+                "如果",
+                "后",
+                "分身",
+                "武器伤害",
+                "额外",
+            ]
+            .iter()
+            .any(|bad| subject.contains(bad))
+        {
+            return None;
+        }
+        let lo = min * 100.;
+        let hi = max * 100.;
+        if !lo.is_finite() || !hi.is_finite() {
+            return None;
+        }
+        if let Some(elem) = subject.strip_suffix("技能") {
+            let (param, kind) = match elem {
+                "物理" => (0, AffixKind::PhysicalDamagePct),
+                "火焰" => (1, AffixKind::FireDamagePct),
+                "闪电" => (2, AffixKind::LightningDamagePct),
+                "冰霜" => (3, AffixKind::ColdDamagePct),
+                "毒性" => (4, AffixKind::PoisonDamagePct),
+                "奥术" => (5, AffixKind::ArcaneDamagePct),
+                "神圣" => (6, AffixKind::HolyDamagePct),
+                _ => return None,
+            };
+            let m = AffixModifier {
+                attribute: 244,
+                param,
+                kind,
+                min: lo,
+                max: hi,
+            };
+            return m.is_valid().then(|| vec![m]);
+        }
+        let mut names = Vec::new();
+        if let Some((a, b)) = subject.split_once('和') {
+            if b.contains('和') {
+                return None;
+            }
+            names.push(a);
+            names.push(b);
+        } else {
+            names.push(subject);
+        }
+        let mut mods = Vec::with_capacity(names.len());
+        let mut seen = HashSet::new();
+        for name in names {
+            let sno = (*self.skills.get(name)?)?;
+            if !seen.insert(sno) {
+                return None;
+            }
+            let m = AffixModifier {
+                attribute: 1196,
+                param: sno,
+                kind: AffixKind::PowerDamagePct,
+                min: lo,
+                max: hi,
+            };
+            if !m.is_valid() || !supports_modifier(&m, active_skills) {
+                return None;
+            }
+            mods.push(m);
+        }
+        (!mods.is_empty()).then_some(mods)
+    }
+
+    fn expand(
+        &self,
+        spec: &AffixSpec,
+        active_skills: &HashMap<i32, SkillSpec>,
+    ) -> Option<Vec<AffixModifier>> {
+        if spec.attribute != 1293 || spec.param <= 0 {
+            return None;
+        }
+        let (min, max) = spec.range?;
+        let text = self.power_descs.get(&spec.param)?;
+        self.resolve_text(text, min, max, active_skills)
+    }
+}
+
 fn effect(spec: &AffixSpec) -> Option<AffixModifier> {
     let kind = AffixModifier::kind_for(spec.attribute, spec.param)?;
     modifier(spec, kind).filter(AffixModifier::is_valid)
@@ -292,14 +461,20 @@ fn intrinsic_row(
     marker: Result<Option<usize>, ()>,
     slot: u8,
     skills: &HashMap<i32, SkillSpec>,
+    pure: &PurePowerTable,
 ) -> Option<Vec<AffixModifier>> {
     let skip = marker.ok()?;
-    let mods = specs
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| Some(*i) != skip)
-        .map(|(_, s)| effect(s))
-        .collect::<Option<Vec<_>>>()?;
+    let mut mods = Vec::new();
+    for (i, s) in specs.iter().enumerate() {
+        if Some(i) == skip {
+            continue;
+        }
+        if let Some(m) = effect(s) {
+            mods.push(m);
+        } else {
+            mods.extend(pure.expand(s, skills)?);
+        }
+    }
     (AffixModifier::is_valid_row(&mods)
         && (!mods[0].kind.is_shield() || slot == EquipSlot::Offhand as u8)
         && mods.iter().all(|m| supports_modifier(m, skills)))
@@ -435,6 +610,7 @@ fn compile_sets(
     items: &mut [ItemData],
     set_for: impl Fn(&str) -> Option<i32>,
     skills: &HashMap<i32, SkillSpec>,
+    pure: &PurePowerTable,
 ) -> (SetCatalog, [Category; 4]) {
     let mut sets = SetCatalog::default();
     let mut headers = HashSet::new();
@@ -485,12 +661,20 @@ fn compile_sets(
         } else if !(2..=piece_capacity(&sets, r.parent) as i32).contains(&r.pieces) {
             "unavailable equipment slots"
         } else {
-            let tier = r
-                .specs
-                .iter()
-                .map(set_effect)
-                .collect::<Option<Vec<_>>>()
-                .map(|modifiers| SetTier {
+            let mut modifiers = Vec::new();
+            let mut ok = true;
+            for spec in &r.specs {
+                if let Some(m) = set_effect(spec) {
+                    modifiers.push(m);
+                } else if let Some(expanded) = pure.expand(spec, skills) {
+                    modifiers.extend(expanded);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            let tier = ok
+                .then_some(SetTier {
                     pieces: r.pieces as u8,
                     modifiers,
                 })
@@ -794,6 +978,7 @@ pub fn build_economy_with_recipe_rules(
             effects,
         });
     }
+    let pure_powers = PurePowerTable::load(arc, &active_skills, zh_cn);
     let mut intrinsic_cov = Category::new("item_intrinsic_rows");
     let mut marker_cov = Category::new("item_type_markers");
     let mut stat_cov = Category::new("item_stat_blocks");
@@ -896,8 +1081,14 @@ pub fn build_economy_with_recipe_rules(
                 format!("{} (invalid type marker)", row.name)
             });
         }
-        let intrinsic =
-            intrinsic_row(&row.inline_specs, marker, slot, &active_skills).unwrap_or_default();
+        let intrinsic = intrinsic_row(
+            &row.inline_specs,
+            marker,
+            slot,
+            &active_skills,
+            &pure_powers,
+        )
+        .unwrap_or_default();
         if !row.inline_specs.is_empty() {
             let only_type = matches!(marker, Ok(Some(_))) && row.inline_specs.len() == 1;
             let missing = || format!("{} (incomplete item attributes)", row.name);
@@ -959,6 +1150,7 @@ pub fn build_economy_with_recipe_rules(
         &mut items,
         |id| base_rows.get(&gbid_hash(id)).map(|r| r.set_id),
         &active_skills,
+        &pure_powers,
     );
 
     // Affixes.
@@ -1405,11 +1597,12 @@ mod tests {
         let offhand = EquipSlot::Offhand as u8;
         let quiver = |specs: &[AffixSpec]| kind_marker(specs, gbid_hash("Quiver"), offhand);
         let skills = HashMap::new();
+        let pure = PurePowerTable::default();
         for pair in [[flag, speed], [speed, flag]] {
-            let actual = intrinsic_row(&pair, quiver(&pair), offhand, &skills).unwrap();
+            let actual = intrinsic_row(&pair, quiver(&pair), offhand, &skills, &pure).unwrap();
             assert_eq!(actual, [effect(&speed).unwrap()]);
         }
-        assert!(intrinsic_row(&[flag], quiver(&[flag]), offhand, &skills).is_none());
+        assert!(intrinsic_row(&[flag], quiver(&[flag]), offhand, &skills, &pure).is_none());
         assert!(quiver(&[flag, flag]).is_err());
         assert!(quiver(&[AffixSpec {
             range: Some((0., 1.)),
@@ -1428,7 +1621,7 @@ mod tests {
                 ..speed
             },
         ];
-        assert!(intrinsic_row(&mixed, quiver(&mixed), offhand, &skills).is_none());
+        assert!(intrinsic_row(&mixed, quiver(&mixed), offhand, &skills, &pure).is_none());
         assert!(effect(&flag).is_none());
     }
 
@@ -1493,6 +1686,7 @@ mod tests {
                     _ => Some(-9),
                 },
                 &HashMap::new(),
+                &PurePowerTable::default(),
             )
         };
         let (sets, [headers, links, tiers, inactive]) = run(&rows, &mut items);
@@ -1691,8 +1885,99 @@ mod tests {
             (crit.kind, crit.min, crit.max),
             (AffixKind::CritDamagePct, 100.0, 200.0)
         );
-        for id in [71, 73, 197, 350, 351, 1133, 1293, 1321, 1356] {
+        assert_eq!(attribute_kind(197), Some(AffixKind::WeaponApsBonus));
+        for id in [71, 73, 350, 351, 1133, 1293, 1321, 1356] {
             assert_eq!(attribute_kind(id), None);
+        }
+    }
+
+    #[test]
+    fn pure_1293_compiler_accepts_unconditional_multipliers_and_rejects_conditions() {
+        use opend3_sim::skills::{HeroClass, SkillEffect};
+        let template = HeroClass::Barbarian.build_skills(&HashMap::new())[0].clone();
+        let mut skills = HashMap::new();
+        let make_skill = |sno: i32, name: &str, effect: SkillEffect| SkillSpec {
+            power_sno: sno,
+            name: name.into(),
+            effect,
+            ..template.clone()
+        };
+        skills.insert(101, make_skill(101, "旋风斩", template.effect));
+        skills.insert(102, make_skill(102, "盾牌猛击", template.effect));
+        skills.insert(103, make_skill(103, "横扫", template.effect));
+        skills.insert(
+            104,
+            make_skill(
+                104,
+                "战吼",
+                SkillEffect::Buff {
+                    armor_bonus: 0.2,
+                    dmg_bonus: 0.,
+                    speed_bonus: 0.,
+                    shield_frac: 0.,
+                    duration: 10.,
+                },
+            ),
+        );
+        let mut pure = PurePowerTable::default();
+        for s in skills.values() {
+            pure.skills.insert(s.name.clone(), Some(s.power_sno));
+        }
+
+        // Single skill multiplier
+        let ww = pure
+            .resolve_text(
+                "旋风斩的伤害提高 {c_magic}[{VALUE1}*100]%{/c}",
+                2.5,
+                3.0,
+                &skills,
+            )
+            .unwrap();
+        assert_eq!(ww.len(), 1);
+        assert_eq!(
+            (ww[0].kind, ww[0].param, ww[0].min, ww[0].max),
+            (AffixKind::PowerDamagePct, 101, 250., 300.)
+        );
+
+        // Dual skill multiplier
+        let roland = pure
+            .resolve_text(
+                "盾牌猛击和横扫的伤害提高 [{VALUE1}*100]%。",
+                400.,
+                400.,
+                &skills,
+            )
+            .unwrap();
+        assert_eq!(roland.len(), 2);
+        assert_eq!(roland[0].param, 102);
+        assert_eq!(roland[1].param, 103);
+
+        // Pure elemental skill multiplier
+        let fire = pure
+            .resolve_text(
+                "火焰技能造成的伤害提高 {c_magic}[{VALUE1}*100]%{/c}。",
+                0.15,
+                0.2,
+                &skills,
+            )
+            .unwrap();
+        assert_eq!(fire.len(), 1);
+        assert_eq!((fire[0].kind, fire[0].param), (AffixKind::FireDamagePct, 1));
+        assert!((fire[0].min - 15.).abs() < 1e-4);
+        assert!((fire[0].max - 20.).abs() < 1e-4);
+
+        // Reject buff skill, conditional/secondary clauses, additive weapon dmg, and clones
+        for bad in [
+            "战吼的伤害提高 [{VALUE1}*100]%。",
+            "旋风斩的伤害提高 [{VALUE1}*100]% 并且爆炸还会额外触发一次。",
+            "使旋风斩的伤害提高 [{VALUE1}*100]% 的武器伤害。",
+            "分身施放的旋风斩造成的伤害提高 [{VALUE1}*100]%。",
+            "当生命高于 50% 时，旋风斩的伤害提高 [{VALUE1}*100]%。",
+        ] {
+            assert!(
+                pure.resolve_text(bad, 1., 1., &skills).is_none(),
+                "should reject {bad}"
+            );
         }
     }
 }
