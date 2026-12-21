@@ -321,10 +321,11 @@ pub enum AffixKind {
     PoisonBonusPct = 142,
     ArcaneBonusPct = 143,
     HolyBonusPct = 144,
+    WeaponApsBonus = 145,
 }
 
 impl AffixKind {
-    pub const ALL: [Self; 145] = [
+    pub const ALL: [Self; 146] = [
         Self::Strength,
         Self::Dexterity,
         Self::Intelligence,
@@ -470,6 +471,7 @@ impl AffixKind {
         Self::PoisonBonusPct,
         Self::ArcaneBonusPct,
         Self::HolyBonusPct,
+        Self::WeaponApsBonus,
     ];
 
     pub const fn from_u8(v: u8) -> Option<Self> {
@@ -545,6 +547,7 @@ impl AffixKind {
             Self::SlowOnHitPct => format!("{value:+.1}% 减速几率"),
             Self::GlobeChancePct => format!("{value:+.1}% 生命球掉率"),
             Self::WeaponSpeedPct => format!("{value:+.1}% 武器攻击速度"),
+            Self::WeaponApsBonus => format!("{value:+.2} 每秒攻击次数"),
             Self::ManaMax => format!("{value:+.1} 法力上限"),
             Self::ArcanePowerMax => format!("{value:+.1} 奥能上限"),
             Self::FuryMax => format!("{value:+.1} 怒气上限"),
@@ -751,7 +754,8 @@ impl AffixKind {
                 Self::BleedMin
                 | Self::ShieldBlockMin
                 | Self::WeaponBleedDamagePct
-                | Self::WeaponBleedSeconds => min > 0.,
+                | Self::WeaponBleedSeconds
+                | Self::WeaponApsBonus => min > 0.,
                 Self::BleedDelta | Self::ShieldBlockDelta => min >= 0.,
                 _ => true,
             }
@@ -787,6 +791,7 @@ impl AffixModifier {
             (135, -1) => K::MaxLifePct,
             (171, -1) => K::MoveSpeedPct,
             (195, -1) => K::WeaponSpeedPct,
+            (197, -1) => K::WeaponApsBonus,
             (203, -1) => K::AttackSpeedPct,
             (210, -1) => K::CooldownReductionPct,
             (212 | 229 | 230, 0) => K::MaxDamage,
@@ -1400,6 +1405,7 @@ impl ItemInstance {
                 | AffixKind::ArcaneBonusPct
                 | AffixKind::HolyBonusPct => a.value * 2.0,
                 AffixKind::AttackSpeedPct => a.value * 3.0,
+                AffixKind::WeaponApsBonus => a.value * 40.0,
                 AffixKind::AreaDamagePct | AffixKind::CooldownReductionPct => a.value * 1.5,
                 _ => a.value * 0.5,
             })
@@ -2283,6 +2289,8 @@ impl DerivedStats {
             let mut armor_pct = 0.0f32;
             let mut armor = item.map_or(0., |it| it.armor);
             let mut weapon_pct = 0.0f32;
+            let mut weapon_aps_bonus = 0.0f32;
+            let mut weapon_speed_pct = 0.0f32;
             let mut bonus_dmg = 0.0f32;
             let mut element_min = [0.0; 7];
             let mut element_delta = [0.0; 7];
@@ -2344,7 +2352,8 @@ impl DerivedStats {
                     AffixKind::ResourceMax => s.resource_bonus += af.value,
                     AffixKind::ArmorPct => armor_pct += af.value,
                     AffixKind::WeaponDamagePct => weapon_pct += af.value,
-                    AffixKind::WeaponSpeedPct => s.aps *= (1.0 + af.value * 0.01).max(0.0),
+                    AffixKind::WeaponSpeedPct => weapon_speed_pct += af.value,
+                    AffixKind::WeaponApsBonus => weapon_aps_bonus += af.value,
                     AffixKind::EliteDamagePct => s.elite_damage += af.value,
                     AffixKind::EliteReductionPct => s.elite_reduction += af.value,
                     AffixKind::MeleeReductionPct => s.melee_reduction += af.value,
@@ -2459,6 +2468,10 @@ impl DerivedStats {
                     | AffixKind::PassiveGrant
                     | AffixKind::ProcPower => {}
                 }
+            }
+            if weapon_aps_bonus != 0.0 || weapon_speed_pct != 0.0 {
+                s.aps =
+                    (s.aps + weapon_aps_bonus).max(0.1) * (1.0 + weapon_speed_pct * 0.01).max(0.0);
             }
             let Some(item) = item else { continue };
             // Item percentages apply to that item's own range, including socket
@@ -5300,5 +5313,83 @@ mod tests {
         save.inventory.bag.push(gear.clone());
         let rt = SaveData::from_json(&save.to_json()).unwrap();
         assert_eq!(rt.inventory.bag[0].affixes, gear.affixes);
+    }
+
+    #[test]
+    fn weapon_aps_bonus_adds_before_weapon_and_gear_attack_speed_pct() {
+        use crate::save::SaveData;
+        assert_eq!(
+            AffixModifier::kind_for(197, -1),
+            Some(AffixKind::WeaponApsBonus)
+        );
+        assert!(!AffixKind::WeaponApsBonus.is_percent());
+        assert_eq!(
+            AffixKind::from_u8(AffixKind::WeaponApsBonus as u8),
+            Some(AffixKind::WeaponApsBonus)
+        );
+        assert!(AffixModifier {
+            attribute: 197,
+            param: -1,
+            kind: AffixKind::WeaponApsBonus,
+            min: 0.21,
+            max: 0.25,
+        }
+        .is_valid());
+        assert!(!AffixModifier {
+            attribute: 197,
+            param: -1,
+            kind: AffixKind::WeaponApsBonus,
+            min: -0.15,
+            max: -0.04,
+        }
+        .is_valid());
+
+        let mut inv = Inventory::new();
+        inv.equipped[EquipSlot::Weapon as usize] = Some(ItemInstance {
+            uid: 2,
+            template_id: "echoing_mace".into(),
+            name: "回音狂怒".into(),
+            slot: EquipSlot::Weapon,
+            rarity: ItemRarity::Legendary,
+            item_level: 60,
+            req_level: 1,
+            app_sno: -1,
+            armor: 0.,
+            dmg_min: 100.,
+            dmg_max: 200.,
+            aps: 1.2,
+            affixes: vec![
+                ItemAffix {
+                    kind: AffixKind::WeaponSpeedPct,
+                    value: 10.,
+                    power_sno: -1,
+                },
+                ItemAffix {
+                    kind: AffixKind::WeaponApsBonus,
+                    value: 0.25,
+                    power_sno: -1,
+                },
+                ItemAffix {
+                    kind: AffixKind::AttackSpeedPct,
+                    value: 20.,
+                    power_sno: -1,
+                },
+            ],
+            sell_value: 100,
+            gems: vec![],
+        });
+        let s = DerivedStats::compute(1, &inv, -1);
+        // (1.2 + 0.25) * 1.10 * 1.20 = 1.914
+        assert!((s.aps - 1.914).abs() < 1e-4, "got aps={}", s.aps);
+
+        let mut save = SaveData::from_json("{}").unwrap();
+        save.inventory
+            .bag
+            .push(inv.equipped[EquipSlot::Weapon as usize].clone().unwrap());
+        let rt = SaveData::from_json(&save.to_json()).unwrap();
+        assert_eq!(
+            rt.inventory.bag[0].affixes[1].kind,
+            AffixKind::WeaponApsBonus
+        );
     }
 }
