@@ -43,10 +43,22 @@ pub enum Kind {
     FireConflagration,
     StandAlone,
     Harmony,
+    JungleFortitude,
+    HoldYourGround,
+    HolyCause,
+    BloodRitual,
+    GalvanizingWard,
+    SpiritGenSpeed,
+    SignatureArcanePower,
+    SpiritManaReturn,
+    MantraResonance,
+    BloodIsPower,
+    GrislyTribute,
+    RigorMortis,
 }
 
 impl Kind {
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 49] = [
         Self::Reduction,
         Self::Cooldown,
         Self::NonPhysical,
@@ -84,6 +96,18 @@ impl Kind {
         Self::FireConflagration,
         Self::StandAlone,
         Self::Harmony,
+        Self::JungleFortitude,
+        Self::HoldYourGround,
+        Self::HolyCause,
+        Self::BloodRitual,
+        Self::GalvanizingWard,
+        Self::SpiritGenSpeed,
+        Self::SignatureArcanePower,
+        Self::SpiritManaReturn,
+        Self::MantraResonance,
+        Self::BloodIsPower,
+        Self::GrislyTribute,
+        Self::RigorMortis,
     ];
 }
 
@@ -145,6 +169,20 @@ impl Rule {
             Kind::FireConflagration => class == HeroClass::Wizard && v <= 1. && s > 0. && s <= 30.,
             Kind::StandAlone => class == HeroClass::Necromancer && v <= 5. && s > 0. && s <= 1.,
             Kind::Harmony => class == HeroClass::Monk && v <= 1. && s == 0.,
+            Kind::JungleFortitude => class == HeroClass::WitchDoctor && v < 1. && s == 0.,
+            Kind::HoldYourGround => class == HeroClass::Crusader && v < 1. && s == 0.,
+            Kind::HolyCause => class == HeroClass::Crusader && v <= 5. && s > 0. && s < 1.,
+            Kind::BloodRitual => class == HeroClass::WitchDoctor && v < 1. && s > 0. && s < 1.,
+            Kind::GalvanizingWard => class == HeroClass::Wizard && v <= 5. && s > 0. && s <= 60.,
+            Kind::SpiritGenSpeed => class == HeroClass::Monk && v <= 5. && s == 0.,
+            Kind::SignatureArcanePower => class == HeroClass::Wizard && v <= 100. && s == 0.,
+            Kind::SpiritManaReturn => {
+                class == HeroClass::WitchDoctor && v <= 1000. && s > 0. && s <= 60.
+            }
+            Kind::MantraResonance => class == HeroClass::Monk && v < 1. && s > 0. && s <= 100.,
+            Kind::BloodIsPower => class == HeroClass::Necromancer && v <= 5. && s > 0. && s < 1.,
+            Kind::GrislyTribute => class == HeroClass::Necromancer && v <= 5. && s == 0.,
+            Kind::RigorMortis => class == HeroClass::Necromancer && v < 1. && s > 0. && s <= 30.,
         }
     }
 
@@ -252,6 +290,33 @@ impl Rule {
                     *r += (sum - own) * v;
                 }
             }
+            Kind::JungleFortitude => {
+                stats.damage_reduction = combine(stats.damage_reduction, v);
+                stats.passives.pet_damage_reduction =
+                    combine(stats.passives.pet_damage_reduction, v);
+            }
+            Kind::HoldYourGround => {
+                stats.passives.no_dodge = true;
+                if stats.shield_block.is_some() {
+                    stats.block_chance = (stats.block_chance + v * 100.).min(75.0);
+                }
+            }
+            Kind::HolyCause => {
+                stats.passives.all_damage += v;
+                stats.passives.holy_heal_pct += s;
+            }
+            Kind::BloodRitual => {
+                stats.passives.mana_from_hp = v;
+                stats.passives.max_hp_regen_pct += s;
+            }
+            Kind::GalvanizingWard => stats.passives.galvanizing_ward = Some((v, s)),
+            Kind::SpiritGenSpeed => stats.passives.spirit_gen_speed += v,
+            Kind::SignatureArcanePower => stats.passives.signature_arcane += v,
+            Kind::SpiritManaReturn => stats.passives.spirit_mana_return = Some((v, s)),
+            Kind::MantraResonance => stats.passives.mantra_resonance = Some((v, s)),
+            Kind::BloodIsPower => stats.passives.blood_is_power = Some((v, s)),
+            Kind::GrislyTribute => stats.passives.minion_loh_pct += v,
+            Kind::RigorMortis => stats.passives.rigor_mortis = Some((v, s)),
         }
     }
 
@@ -309,6 +374,34 @@ impl Rule {
                 format!("护甲 +{pct:.1}%，每名仆从降低 {:.1}%", s * 100.)
             }
             Kind::Harmony => format!("单一元素抗性的 {pct:.1}% 转为其他元素抗性"),
+            Kind::JungleFortitude => format!("你和宠物受到的伤害降低 {pct:.1}%"),
+            Kind::HoldYourGround => format!("无法躲闪，持盾格挡几率 +{pct:.1}%"),
+            Kind::HolyCause => {
+                format!(
+                    "武器伤害 +{pct:.1}%，神圣伤害治疗 {:.1}% 生命上限",
+                    s * 100.
+                )
+            }
+            Kind::BloodRitual => {
+                format!(
+                    "{pct:.1}% 法力消耗改为生命支付，每秒恢复 {:.1}% 生命上限",
+                    s * 100.
+                )
+            }
+            Kind::GalvanizingWard => {
+                format!("{s} 秒未受伤时获得 {pct:.1}% 生命上限护盾")
+            }
+            Kind::SpiritGenSpeed => format!("内力生成技能攻速 +{pct:.1}%"),
+            Kind::SignatureArcanePower => format!("修为法术造成伤害时回复 {v} 点奥能"),
+            Kind::SpiritManaReturn => format!("鬼魂法术在 {s} 秒内返还 {v} 点法力"),
+            Kind::MantraResonance => {
+                format!("真言消耗 -{pct:.1}%，激活真言时每秒恢复 {s} 点内力")
+            }
+            Kind::BloodIsPower => {
+                format!("累计损失 {pct:.1}% 生命上限后冷却缩短 {:.1}%", s * 100.)
+            }
+            Kind::GrislyTribute => format!("仆从命中为你恢复 {pct:.1}% 击中回血"),
+            Kind::RigorMortis => format!("毒性技能使敌人移速和攻速降低 {pct:.1}%，持续 {s} 秒"),
         }
     }
 }
@@ -349,6 +442,19 @@ pub struct Bonuses {
     pub(crate) fury_gen_bonus: f32,
     pub(crate) fire_conflag: Option<(f32, f32)>,
     pub(crate) stand_alone: Option<(f32, f32)>,
+    pub(crate) pet_damage_reduction: f32,
+    pub(crate) no_dodge: bool,
+    pub(crate) holy_heal_pct: f32,
+    pub(crate) mana_from_hp: f32,
+    pub(crate) max_hp_regen_pct: f32,
+    pub(crate) galvanizing_ward: Option<(f32, f32)>,
+    pub(crate) spirit_gen_speed: f32,
+    pub(crate) signature_arcane: f32,
+    pub(crate) spirit_mana_return: Option<(f32, f32)>,
+    pub(crate) mantra_resonance: Option<(f32, f32)>,
+    pub(crate) blood_is_power: Option<(f32, f32)>,
+    pub(crate) minion_loh_pct: f32,
+    pub(crate) rigor_mortis: Option<(f32, f32)>,
 }
 
 impl Bonuses {

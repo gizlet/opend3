@@ -76,7 +76,7 @@ fn rule(text: &str, class: HeroClass, lookup: impl Fn(u8) -> Option<f32>) -> Opt
     let mut shape = String::new();
     let mut params = Vec::new();
     while let Some((before, tail)) = rest.split_once("{c_green}") {
-        if params.len() >= 2 || before.contains(['@', '%', '~']) {
+        if params.len() >= 3 || before.contains(['@', '%', '~', '^']) {
             return None;
         }
         shape.push_str(before);
@@ -95,6 +95,14 @@ fn rule(text: &str, class: HeroClass, lookup: impl Fn(u8) -> Option<f32>) -> Opt
         {
             // Explicit one-decimal presentation. Keep the unrounded fraction.
             (raw, '~')
+        } else if let Some(raw) = term.strip_suffix('%') {
+            // Formula already evaluates to display percentage points (e.g. SF_0 * 100).
+            (
+                raw.strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(raw),
+                '^',
+            )
         } else if let Some(raw) = term.strip_prefix('[').and_then(|s| s.strip_suffix("|1|]")) {
             (raw, '@')
         } else {
@@ -121,7 +129,7 @@ fn rule(text: &str, class: HeroClass, lookup: impl Fn(u8) -> Option<f32>) -> Opt
         shape.push(unit);
         rest = next;
     }
-    if rest.contains(['@', '%', '~']) {
+    if rest.contains(['@', '%', '~', '^']) {
         return None;
     }
     shape.push_str(rest);
@@ -217,6 +225,45 @@ fn rule(text: &str, class: HeroClass, lookup: impl Fn(u8) -> Option<f32>) -> Opt
         ("你从物品中获得的单一元素抗性加成的%会转为提高全元素抗性。", &[v]) => {
             (Kind::Harmony, v, 0.)
         }
+        ("使你和宠物受到的所有伤害降低%。", &[v]) => (Kind::JungleFortitude, v, 0.),
+        ("你无法躲闪，但格挡几率提高^。", &[v]) => (Kind::HoldYourGround, v / 100., 0.),
+        (
+            "使你武器造成的伤害提高%。当你造成神圣伤害时，会获得最多相当于生命值上限%的治疗量。",
+            &[v, s],
+        ) => (Kind::HolyCause, v, s),
+        (
+            "使%的法力值消耗用生命值抵偿。此外，你可于每秒恢复生命值上限的%。",
+            &[v, s],
+        ) => (Kind::BloodRitual, v, s),
+        (
+            "只要你在过去的@秒内没有受到伤害，你即可获得一道护盾，吸收接下来受到的相当于你生命值%的伤害。",
+            &[s, v],
+        ) => (Kind::GalvanizingWard, v, s),
+        ("使内力生成技能的攻击速度提高%。", &[v]) => (Kind::SpiritGenSpeed, v, 0.),
+        (
+            "当你施放修为法术造成伤害时，你即可获得@点奥能。修为法术包括：{icon:bullet}魔法飞弹{icon:bullet}冲击震波{icon:bullet}幽魂之刃{icon:bullet}电刑",
+            &[v],
+        ) => (Kind::SignatureArcanePower, v, 0.),
+        (
+            "鬼魂类法术可在@秒内返还@点法力值。鬼魂法术包括：{icon:bullet}蚀魂{icon:bullet}惧灵{icon:bullet}群体混乱{icon:bullet}灵魂收割{icon:bullet}灵魂弹幕{icon:bullet}灵魂行走",
+            &[s, v],
+        ) => (Kind::SpiritManaReturn, v, s),
+        (
+            "使激活真言消耗的内力降低%，并且当有真言处于激活状态时，你可于每秒获得@点内力。",
+            &[v, s],
+        ) => (Kind::MantraResonance, v, s),
+        (
+            "累计损失最大生命值的%后，所有技能的冷却时间都将缩短%。每次当该被动特效触发时，每个技能的冷却时间只能以此种方式被缩短一次。",
+            &[v, s],
+        ) => (Kind::BloodIsPower, v, s),
+        (
+            "你的仆从击中一个敌人后为你恢复生命值，数值相当于你的击中回复生命数值的%。",
+            &[v],
+        ) => (Kind::GrislyTribute, v, 0.),
+        (
+            "毒性技能还会使敌人的速度降低%，攻击速度降低%，持续@秒。",
+            &[v, a, s],
+        ) if (v - a).abs() < 1e-6 => (Kind::RigorMortis, v, s),
         _ => return None,
     };
     let result = Rule {
@@ -667,5 +714,31 @@ mod tests {
             (harmony.kind, harmony.value, harmony.secondary),
             (Kind::Harmony, 0.4, 0.)
         );
+        let hold = rule(
+            "你无法躲闪，但格挡几率提高 {c_green}{Script Formula 1}%{/c_green} 。",
+            HeroClass::Crusader,
+            |i| (i == 1).then_some(30.),
+        )
+        .unwrap();
+        assert_eq!(
+            (hold.kind, hold.value, hold.secondary),
+            (Kind::HoldYourGround, 0.3, 0.)
+        );
+        let rigor = rule(
+            "毒性技能还会使敌人的速度降低 {c_green}[{Script Formula 0}*100]%{/c_green} ，攻击速度降低 {c_green}[{Script Formula 2}*100]%{/c_green} ，持续 {c_green}[{Script Formula 1}]{/c_green} 秒。",
+            HeroClass::Necromancer,
+            |i| [0.3, 5., 0.3].get(usize::from(i)).copied(),
+        )
+        .unwrap();
+        assert_eq!(
+            (rigor.kind, rigor.value, rigor.secondary),
+            (Kind::RigorMortis, 0.3, 5.)
+        );
+        assert!(rule(
+            "毒性技能还会使敌人的速度降低 {c_green}[{Script Formula 0}*100]%{/c_green} ，攻击速度降低 {c_green}[{Script Formula 2}*100]%{/c_green} ，持续 {c_green}[{Script Formula 1}]{/c_green} 秒。",
+            HeroClass::Necromancer,
+            |i| [0.3, 5., 0.2].get(usize::from(i)).copied(),
+        )
+        .is_none());
     }
 }
