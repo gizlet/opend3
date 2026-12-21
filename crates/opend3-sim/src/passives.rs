@@ -3,6 +3,13 @@
 use crate::items::DerivedStats;
 use crate::skills::HeroClass;
 
+/// 70-level `PowerFormulaTables` `"Healing"` curve (`index = level - 1`, levels `1..=70`).
+pub type HealingCurve = [f32; 70];
+
+pub fn healing_at(curve: &HealingCurve, level: u32) -> f32 {
+    curve[(level.clamp(1, 70) - 1) as usize]
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -65,10 +72,14 @@ pub enum Kind {
     SkillCostAndCooldown,
     SkillHitRoot,
     SkillCastMoveSpeed,
+    ResourceSpentHeal,
+    VigilantRegen,
+    BlockHeal,
+    LeechLifeOnHit,
 }
 
 impl Kind {
-    pub const ALL: [Self; 59] = [
+    pub const ALL: [Self; 63] = [
         Self::Reduction,
         Self::Cooldown,
         Self::NonPhysical,
@@ -128,7 +139,19 @@ impl Kind {
         Self::SkillCostAndCooldown,
         Self::SkillHitRoot,
         Self::SkillCastMoveSpeed,
+        Self::ResourceSpentHeal,
+        Self::VigilantRegen,
+        Self::BlockHeal,
+        Self::LeechLifeOnHit,
     ];
+
+    /// Whether this rule multiplies `value` by the `PowerFormulaTables` `"Healing"` curve.
+    pub const fn needs_healing_curve(self) -> bool {
+        matches!(
+            self,
+            Self::ResourceSpentHeal | Self::VigilantRegen | Self::BlockHeal | Self::LeechLifeOnHit
+        )
+    }
 
     /// Number of distinct target skill groups required in `PSKT` (`0` = untargeted).
     pub const fn required_groups(self) -> u8 {
@@ -243,16 +266,34 @@ impl Rule {
             Kind::SkillCastMoveSpeed => {
                 class == HeroClass::DemonHunter && v <= 2. && s > 0. && s <= 30.
             }
+            Kind::ResourceSpentHeal => {
+                matches!(
+                    class,
+                    HeroClass::Barbarian | HeroClass::Monk | HeroClass::Crusader
+                ) && v <= 1.
+                    && s > 0.
+                    && s <= 1.
+            }
+            Kind::VigilantRegen => class == HeroClass::Crusader && v <= 1. && s > 0. && s < 1.,
+            Kind::BlockHeal => class == HeroClass::Crusader && v <= 1. && s == 0.,
+            Kind::LeechLifeOnHit => class == HeroClass::DemonHunter && v <= 1. && s > 0. && s <= 5.,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn apply(self, stats: &mut DerivedStats) {
+        self.apply_with_healing(stats, None);
+    }
+
+    pub(crate) fn apply_with_healing(self, stats: &mut DerivedStats, healing: Option<f32>) {
         let Self {
+            class,
             kind,
             value: v,
             secondary: s,
             ..
         } = self;
+        let curve = healing.filter(|h| h.is_finite() && *h > 0.);
         match kind {
             Kind::Reduction => stats.damage_reduction = combine(stats.damage_reduction, v),
             Kind::Cooldown => stats.cooldown_reduction = combine(stats.cooldown_reduction, v),
@@ -388,6 +429,34 @@ impl Rule {
             | Kind::SkillCostAndCooldown
             | Kind::SkillHitRoot
             | Kind::SkillCastMoveSpeed => {}
+            Kind::ResourceSpentHeal => {
+                let Some(h) = curve else { return };
+                let slot = match class {
+                    HeroClass::Barbarian => 2,
+                    HeroClass::Monk => 3,
+                    HeroClass::Crusader => 7,
+                    _ => return,
+                };
+                stats.resources[slot].life_per_spent += v * h + stats.health_globe_bonus * s;
+            }
+            Kind::VigilantRegen => {
+                if let Some(h) = curve {
+                    stats.life_regen += v * h;
+                }
+                for x in &mut stats.element_reduction[1..] {
+                    *x = combine(*x, s);
+                }
+            }
+            Kind::BlockHeal => {
+                if let Some(h) = curve {
+                    stats.passives.heal_on_block += v * h;
+                }
+            }
+            Kind::LeechLifeOnHit => {
+                if let Some(h) = curve {
+                    stats.life_on_hit += v * h + stats.life_on_kill * s;
+                }
+            }
         }
     }
 
@@ -489,6 +558,16 @@ impl Rule {
             Kind::SkillCastMoveSpeed => {
                 format!("施放指定技能后移动速度 +{pct:.1}%，持续 {s} 秒")
             }
+            Kind::ResourceSpentHeal => {
+                format!("消耗资源回复生命，附加 {:.1}% 生命球治疗加成", s * 100.)
+            }
+            Kind::VigilantRegen => {
+                format!("生命回复提高，非物理伤害降低 {:.1}%", s * 100.)
+            }
+            Kind::BlockHeal => "成功格挡时回复生命".into(),
+            Kind::LeechLifeOnHit => {
+                format!("提高击中回血，附加 {:.1}% 击杀回血", s * 100.)
+            }
         }
     }
 }
@@ -542,6 +621,7 @@ pub struct Bonuses {
     pub(crate) blood_is_power: Option<(f32, f32)>,
     pub(crate) minion_loh_pct: f32,
     pub(crate) rigor_mortis: Option<(f32, f32)>,
+    pub(crate) heal_on_block: f32,
 }
 
 impl Bonuses {

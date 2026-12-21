@@ -315,6 +315,8 @@ pub struct HeroSim {
     set_powers: Vec<ItemAffix>,
     /// Active skill-targeted passives cached on loadout recompute.
     targeted_passives: Vec<ActiveTargetedPassive>,
+    /// Optional 70-level `PowerFormulaTables` `"Healing"` curve from `HCUR`.
+    healing_curve: Option<crate::passives::HealingCurve>,
     pub stats: DerivedStats,
 }
 
@@ -401,6 +403,7 @@ impl HeroSim {
             set_catalog: Arc::default(),
             set_powers: Vec::new(),
             targeted_passives: Vec::new(),
+            healing_curve: None,
             stats,
         }
     }
@@ -453,6 +456,10 @@ impl HeroSim {
         } else {
             self.discipline.min(limit)
         };
+    }
+
+    pub fn set_healing_curve(&mut self, curve: Option<crate::passives::HealingCurve>) {
+        self.healing_curve = curve;
     }
 
     pub fn discipline_max(&self) -> f32 {
@@ -881,9 +888,13 @@ impl HeroSim {
         }
         // A passive is evaluated once even when both an item and a selected
         // skill grant it. Only the current hero kit can activate a grant.
+        let healing = self
+            .healing_curve
+            .as_ref()
+            .map(|c| crate::passives::healing_at(c, self.level));
         for p in &self.passive_pool {
             if let Some(rule) = active_rule(p) {
-                rule.apply(&mut s);
+                rule.apply_with_healing(&mut s, healing);
             } else if p.rule.is_none() && self.equipped_passives.contains(&p.power_sno) {
                 match p.kind {
                     1 => s.armor *= 1.10,
@@ -6091,6 +6102,10 @@ impl CombatWorld {
             if gain > 0. {
                 self.hero.fury = (self.hero.fury + gain).min(self.hero.max_fury);
             }
+            let heal = self.hero.stats.passives.heal_on_block;
+            if heal > 0. && self.hero.is_alive() {
+                self.hero.hp = (self.hero.hp + heal).min(self.hero.max_hp);
+            }
             if let Some(block) = self.hero.stats.shield_block {
                 let amount = block.min + self.next_f32() * block.delta;
                 dmg = (dmg - amount).max(0.);
@@ -10379,5 +10394,92 @@ mod tests {
             (w.hero.cast_speed_timer, w.hero.cast_speed_bonus),
             (2.0, 0.6)
         );
+    }
+
+    #[test]
+    fn healing_curve_passives_scale_by_hero_level_and_trigger_on_block() {
+        use crate::items::{AffixKind as K, ItemAffix};
+        use crate::passives::{HealingCurve, Kind, Rule};
+
+        let mut curve: HealingCurve = [0.; 70];
+        for (i, slot) in curve.iter_mut().enumerate() {
+            *slot = ((i + 1) * 1000) as f32;
+        }
+        let mk_passive = |sno: i32, class, kind, value, secondary| {
+            let mut p = PassiveSpec::from_catalog(sno, "p", "p", 1);
+            p.rule = Some(Rule {
+                class,
+                kind,
+                value,
+                secondary,
+                grant: None,
+            });
+            p
+        };
+
+        // 1. Bloodthirst (Barbarian): 0.0018 * Healing(level) + 1% health_globe_bonus
+        let mut w = CombatWorld::new(flat_nav(40, 40), "test".into(), [42., 42., 0.], None);
+        w.hero.set_healing_curve(Some(curve));
+        w.hero.level = 70;
+        w.item_templates.push(test_gear(EquipSlot::Chest));
+        let mut gear = w.catalog_reward(None, ItemRarity::Common).unwrap();
+        gear.affixes.push(ItemAffix {
+            kind: K::HealthGlobeBonus,
+            value: 10_000.,
+            power_sno: 0,
+        });
+        gear.affixes.push(ItemAffix {
+            kind: K::LifeOnKill,
+            value: 200.,
+            power_sno: 0,
+        });
+        w.hero.inventory.equipped[EquipSlot::Chest as usize] = Some(gear);
+        w.hero.passive_pool = vec![mk_passive(
+            205217,
+            HeroClass::Barbarian,
+            Kind::ResourceSpentHeal,
+            0.0018,
+            0.01,
+        )];
+        w.hero.equipped_passives = vec![205217];
+        w.hero.recompute_stats(&[]);
+        // 0.0018 * 70_000 + 0.01 * 10_000 = 126 + 100 = 226
+        assert!((w.hero.stats.resources[2].life_per_spent - 226.).abs() < 1e-3);
+
+        // 2. Crusader: Vigilant (regen + 20% non-phys DR) + Renewal (heal on block)
+        w.hero
+            .set_class(HeroClass::Crusader, &Default::default(), &[]);
+        w.hero.passive_pool = vec![
+            mk_passive(310626, HeroClass::Crusader, Kind::VigilantRegen, 0.005, 0.2),
+            mk_passive(356173, HeroClass::Crusader, Kind::BlockHeal, 0.03, 0.),
+        ];
+        w.hero.equipped_passives = vec![310626, 356173];
+        w.hero.recompute_stats(&[]);
+        assert!((w.hero.stats.life_regen - 350.).abs() < 1e-3);
+        assert!((w.hero.stats.element_reduction[1] - 20.).abs() < 1e-3);
+        assert!((w.hero.stats.passives.heal_on_block - 2100.).abs() < 1e-3);
+        w.hero.stats.block_chance = 100.;
+        w.hero.max_hp = 10_000.;
+        w.hero.hp = 5_000.;
+        w.hero.shield_hp = 0.;
+        w.hero.armor = 0.;
+        w.apply_resisted_damage_to_hero(100.);
+        // Block halves 100 -> 50 dmg, Renewal heals +2100 -> 7050
+        assert!((w.hero.hp - 7050.).abs() < 1e-2);
+
+        // 3. DemonHunter: Leech (0.0345 * Healing(70) + 75% life_on_kill)
+        w.hero
+            .set_class(HeroClass::DemonHunter, &Default::default(), &[]);
+        w.hero.passive_pool = vec![mk_passive(
+            439525,
+            HeroClass::DemonHunter,
+            Kind::LeechLifeOnHit,
+            0.0345,
+            0.75,
+        )];
+        w.hero.equipped_passives = vec![439525];
+        w.hero.recompute_stats(&[]);
+        // 0.0345 * 70_000 + 0.75 * 200 = 2415 + 150 = 2565
+        assert!((w.hero.life_on_hit - 2565.).abs() < 1e-3);
     }
 }

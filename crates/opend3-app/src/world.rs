@@ -875,6 +875,10 @@ pub(crate) fn run_session(
     let generators = pack.catalog.primary_gains()?;
     let passive_rules = pack.catalog.passive_rules()?;
     let passive_targets = pack.catalog.passive_targets()?;
+    let healing_curve = pack.catalog.healing_curve()?;
+    if healing_curve.is_none() && passive_rules.values().any(|r| r.kind.needs_healing_curve()) {
+        return Err("HCUR missing for healing-curve passive".into());
+    }
     let mut resource_limits = [0.; 7];
     if !cast_inputs.is_empty() {
         for h in pack.catalog.heroes() {
@@ -1471,6 +1475,7 @@ pub(crate) fn run_session(
         world.exp_table = exp_table;
         world.hero.set_resource_limits(resource_limits);
         world.hero.set_discipline(discipline.clone());
+        world.hero.set_healing_curve(healing_curve);
         let pools_vec: Vec<(HeroClass, Vec<SkillSpec>, Vec<PassiveSpec>)> = HeroClass::ALL
             .iter()
             .map(|&cls| {
@@ -1541,6 +1546,7 @@ pub(crate) fn run_session(
         campaign.hero.set_catalog = set_catalog.clone();
         campaign.hero.set_resource_limits(resource_limits);
         campaign.hero.set_discipline(discipline.clone());
+        campaign.hero.set_healing_curve(healing_curve);
         campaign.affix_defs = affix_defs;
         campaign.gem_defs = gem_defs;
         campaign.drop_policy = drop_policy;
@@ -1957,6 +1963,7 @@ pub(crate) fn run_session(
     world.hero.default_weapon_app_sno = hero_weapon_sno;
     world.hero.set_resource_limits(resource_limits);
     world.hero.set_discipline(discipline);
+    world.hero.set_healing_curve(healing_curve);
     let desired_class = restore_hero(
         &mut world,
         opts,
