@@ -1370,6 +1370,8 @@ impl SkillSpec {
 pub struct PassiveSpec {
     pub power_sno: i32,
     pub rule: Option<crate::passives::Rule>,
+    /// Optional `(group, active_skill_sno)` bindings from `PSKT` for skill-targeted passives.
+    pub targets: Vec<(u8, i32)>,
     pub name: String,
     pub unlock_level: u8,
     /// `0 = +8% dmg`, `1 = +10% armor`, `2 = +4% crit`, `3 = +6% move/regen`.
@@ -1434,6 +1436,7 @@ impl PassiveSpec {
             name,
             unlock_level: unlock_level.max(1),
             rule: None,
+            targets: Vec::new(),
             kind,
         }
     }

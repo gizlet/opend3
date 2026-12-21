@@ -531,6 +531,7 @@ pub fn refresh_story<P: AsRef<Path>>(
     catalog.set_primary_gains(&economy.primary);
     catalog.set_affix_groups(&economy.groups);
     catalog.set_passive_rules(&economy.passives);
+    catalog.set_passive_targets(&economy.passive_targets);
     catalog.set_affixes(&affixes);
     catalog.set_recipes(&recipes);
     catalog.set_gems(&gems, &gem_recipes);

@@ -223,6 +223,14 @@ pub struct Discipline {
 }
 
 #[derive(Clone, Debug)]
+struct ActiveTargetedPassive {
+    kind: crate::passives::Kind,
+    value: f32,
+    secondary: f32,
+    targets: Vec<(u8, i32)>,
+}
+
+#[derive(Clone, Debug)]
 pub struct HeroSim {
     pub class: HeroClass,
     pub skills: [SkillSpec; ACTIVE_SKILL_SLOTS],
@@ -270,6 +278,7 @@ pub struct HeroSim {
     dash_first_hit: Option<f32>,
     dash_element: Option<usize>,
     dash_hatred_spender: bool,
+    dash_power_sno: i32,
     /// Nintendo Switch right-stick dodge roll state (evasive roll with i-frames).
     pub dodge_timer: f32,
     pub dodge_cd: f32,
@@ -280,6 +289,10 @@ pub struct HeroSim {
     pub buff_speed_bonus: f32,
     pub hit_speed_timer: f32,
     pub hit_speed_bonus: f32,
+    pub cast_speed_timer: f32,
+    pub cast_speed_bonus: f32,
+    pub vision_quest_timer: f32,
+    pub vision_quest_bonus: f32,
     pub no_damage_timer: f32,
     pub spirit_mana_bufs: Vec<(f32, f32)>,
     pub blood_loss_accum: f32,
@@ -300,6 +313,8 @@ pub struct HeroSim {
     pub set_catalog: Arc<SetCatalog>,
     /// Cache only the power targets needed at cast time, independent of skill slots.
     set_powers: Vec<ItemAffix>,
+    /// Active skill-targeted passives cached on loadout recompute.
+    targeted_passives: Vec<ActiveTargetedPassive>,
     pub stats: DerivedStats,
 }
 
@@ -353,6 +368,7 @@ impl HeroSim {
             dash_first_hit: None,
             dash_element: None,
             dash_hatred_spender: false,
+            dash_power_sno: 0,
             dodge_timer: 0.0,
             dodge_cd: 0.0,
             dodge_dir: [1.0, 0.0],
@@ -362,6 +378,10 @@ impl HeroSim {
             buff_speed_bonus: 0.0,
             hit_speed_timer: 0.0,
             hit_speed_bonus: 0.0,
+            cast_speed_timer: 0.0,
+            cast_speed_bonus: 0.0,
+            vision_quest_timer: 0.0,
+            vision_quest_bonus: 0.0,
             no_damage_timer: 0.0,
             spirit_mana_bufs: Vec::new(),
             blood_loss_accum: 0.0,
@@ -380,6 +400,7 @@ impl HeroSim {
             inventory,
             set_catalog: Arc::default(),
             set_powers: Vec::new(),
+            targeted_passives: Vec::new(),
             stats,
         }
     }
@@ -407,6 +428,10 @@ impl HeroSim {
         self.buff_speed_bonus = 0.0;
         self.hit_speed_timer = 0.0;
         self.hit_speed_bonus = 0.0;
+        self.cast_speed_timer = 0.0;
+        self.cast_speed_bonus = 0.0;
+        self.vision_quest_timer = 0.0;
+        self.vision_quest_bonus = 0.0;
         self.no_damage_timer = 0.0;
         self.spirit_mana_bufs.clear();
         self.blood_loss_accum = 0.0;
@@ -682,8 +707,92 @@ impl HeroSim {
     }
 
     fn bonuses(&self, spec: &SkillSpec) -> crate::items::SkillBonuses {
-        self.inventory
-            .skill_bonuses_with_sets(self.level, spec.power_sno, &self.set_powers)
+        use crate::passives::Kind;
+        let mut b =
+            self.inventory
+                .skill_bonuses_with_sets(self.level, spec.power_sno, &self.set_powers);
+        let combine_pct = |cur: f32, frac: f32| cur + (100. - cur).max(0.) * frac;
+        for tp in &self.targeted_passives {
+            match tp.kind {
+                Kind::SkillGroupDamage => {
+                    if tp
+                        .targets
+                        .iter()
+                        .any(|&(g, id)| g == 0 && id == spec.power_sno)
+                    {
+                        b.damage_pct += tp.value * 100.;
+                    }
+                }
+                Kind::SkillGroupDamageAndCooldown => {
+                    if tp
+                        .targets
+                        .iter()
+                        .any(|&(g, id)| g == 0 && id == spec.power_sno)
+                    {
+                        b.damage_pct += tp.value * 100.;
+                    }
+                    if tp
+                        .targets
+                        .iter()
+                        .any(|&(g, id)| g == 1 && id == spec.power_sno)
+                    {
+                        b.cooldown_pct = combine_pct(b.cooldown_pct, tp.secondary);
+                    }
+                }
+                Kind::SkillGroupCooldown => {
+                    if tp
+                        .targets
+                        .iter()
+                        .any(|&(g, id)| g == 0 && id == spec.power_sno)
+                    {
+                        b.cooldown_pct = combine_pct(b.cooldown_pct, tp.value);
+                    }
+                }
+                Kind::SkillCostAndCooldown => {
+                    if tp
+                        .targets
+                        .iter()
+                        .any(|&(g, id)| g == 0 && id == spec.power_sno)
+                    {
+                        b.cost_pct = combine_pct(b.cost_pct, tp.value);
+                    }
+                    if tp
+                        .targets
+                        .iter()
+                        .any(|&(g, id)| g == 1 && id == spec.power_sno)
+                    {
+                        b.cooldown_pct = combine_pct(b.cooldown_pct, tp.value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        b
+    }
+
+    fn targeted_attack_speed(&self, power_sno: i32) -> f32 {
+        let mut mult = 1.0f32;
+        for tp in &self.targeted_passives {
+            if tp.kind == crate::passives::Kind::SkillGroupAttackSpeed
+                && tp.targets.iter().any(|&(g, id)| g == 0 && id == power_sno)
+            {
+                mult *= 1. + tp.value;
+            }
+        }
+        mult
+    }
+
+    fn targeted_distant_damage(&self, power_sno: i32, dist2: f32) -> f32 {
+        let mut mult = 1.0f32;
+        for tp in &self.targeted_passives {
+            if tp.kind == crate::passives::Kind::DistantSkillDamage
+                && dist2 > tp.secondary * tp.secondary
+                && tp.targets.iter().any(|&(g, id)| g == 0 && id == power_sno)
+            {
+                mult *= 1. + tp.value;
+            }
+        }
+        mult
     }
 
     fn discounted_base(&self, spec: &SkillSpec, base: f32) -> f32 {
@@ -825,6 +934,43 @@ impl HeroSim {
             self.blood_loss_accum = 0.0;
             self.blood_cd_reduced = [false; ACTIVE_SKILL_SLOTS];
         }
+        self.targeted_passives.clear();
+        for p in &self.passive_pool {
+            if let Some(rule) = p.rule {
+                if rule.valid()
+                    && rule.kind.needs_targets()
+                    && rule.class == self.class
+                    && !p.targets.is_empty()
+                    && (self.equipped_passives.contains(&p.power_sno)
+                        || rule
+                            .grant
+                            .is_some_and(|id| self.inventory.grants_passive(self.level, id)))
+                {
+                    self.targeted_passives.push(ActiveTargetedPassive {
+                        kind: rule.kind,
+                        value: rule.value,
+                        secondary: rule.secondary,
+                        targets: p.targets.clone(),
+                    });
+                }
+            }
+        }
+        if !self
+            .targeted_passives
+            .iter()
+            .any(|tp| tp.kind == crate::passives::Kind::SkillCastMoveSpeed)
+        {
+            self.cast_speed_timer = 0.0;
+            self.cast_speed_bonus = 0.0;
+        }
+        if !self
+            .targeted_passives
+            .iter()
+            .any(|tp| tp.kind == crate::passives::Kind::SkillHitManaRegen)
+        {
+            self.vision_quest_timer = 0.0;
+            self.vision_quest_bonus = 0.0;
+        }
         self.refresh_resource_limit();
         self.xp_next = xp_for_level(self.level, exp_table);
     }
@@ -955,6 +1101,7 @@ impl HeroSim {
         self.dash_first_hit = None;
         self.dash_element = None;
         self.dash_hatred_spender = false;
+        self.dash_power_sno = 0;
         self.dash_hit_ids.clear();
     }
 
@@ -1321,6 +1468,7 @@ struct HitMeta {
     element: Option<usize>,
     hatred_spender: bool,
     from_summon: bool,
+    power_sno: i32,
 }
 
 fn cast_meta(hero: &HeroSim, spec: &SkillSpec, rune: u8, crit_bonus: f32) -> HitMeta {
@@ -1332,6 +1480,7 @@ fn cast_meta(hero: &HeroSim, spec: &SkillSpec, rune: u8, crit_bonus: f32) -> Hit
         element: spec.element(rune),
         hatred_spender,
         from_summon: false,
+        power_sno: spec.power_sno,
     }
 }
 
@@ -1344,6 +1493,7 @@ pub struct ProjectileSim {
     pub crit_bonus: f32,
     pub element: Option<usize>,
     pub hatred_spender: bool,
+    pub power_sno: i32,
     pub source: Option<MonsterSource>,
     pub id: u32,
     pub pos: [f32; 3],
@@ -1364,6 +1514,7 @@ pub struct HazardZoneSim {
     pub crit_bonus: f32,
     pub element: Option<usize>,
     pub hatred_spender: bool,
+    pub power_sno: i32,
     pub pos: [f32; 3],
     pub radius: f32,
     pub damage: f32,
@@ -1385,6 +1536,7 @@ pub struct SummonSim {
     pub crit_bonus: f32,
     pub element: Option<usize>,
     pub hatred_spender: bool,
+    pub power_sno: i32,
     pub id: u32,
     pub owner_class: HeroClass,
     pub pos: [f32; 3],
@@ -2928,6 +3080,18 @@ impl CombatWorld {
                 self.hero.hit_speed_bonus = 0.0;
             }
         }
+        if self.hero.cast_speed_timer > 0.0 {
+            self.hero.cast_speed_timer = (self.hero.cast_speed_timer - dt).max(0.0);
+            if self.hero.cast_speed_timer <= 0.0 {
+                self.hero.cast_speed_bonus = 0.0;
+            }
+        }
+        if self.hero.vision_quest_timer > 0.0 {
+            self.hero.vision_quest_timer = (self.hero.vision_quest_timer - dt).max(0.0);
+            if self.hero.vision_quest_timer <= 0.0 {
+                self.hero.vision_quest_bonus = 0.0;
+            }
+        }
         if let Some((sk, rem)) = self.hero.shrine_buff {
             let next = rem - dt;
             self.hero.shrine_buff = if next > 0.0 { Some((sk, next)) } else { None };
@@ -2989,6 +3153,9 @@ impl CombatWorld {
                 let mut regen = base + self.hero.stats.resource_for(self.hero.class).regen;
                 if self.hero.class == HeroClass::WitchDoctor {
                     regen += self.hero.max_fury * self.hero.stats.passives.mana_regen_pct;
+                    if self.hero.vision_quest_timer > 0.0 {
+                        regen *= 1. + self.hero.vision_quest_bonus;
+                    }
                     let mut bonus = 0.0f32;
                     for (rem, rate) in &mut self.hero.spirit_mana_bufs {
                         let step = (*rem).min(dt);
@@ -3130,6 +3297,7 @@ impl CombatWorld {
                 element: self.hero.dash_element,
                 hatred_spender: self.hero.dash_hatred_spender,
                 from_summon: false,
+                power_sno: self.hero.dash_power_sno,
             };
             for (i, id) in hits {
                 self.hero.dash_hit_ids.push(id);
@@ -3212,10 +3380,16 @@ impl CombatWorld {
                     } else {
                         0.0
                     };
+                    let cast_spd = if self.hero.cast_speed_timer > 0.0 {
+                        self.hero.cast_speed_bonus
+                    } else {
+                        0.0
+                    };
                     let spd = HERO_BASE_SPEED
                         * (self.hero.move_speed_mult
                             + self.hero.buff_speed_bonus
                             + hit_spd
+                            + cast_spd
                             + shrine_spd)
                         * move_speed_mult;
                     slide_move(&self.nav, &mut self.hero.pos, mx, my, spd, dt);
@@ -3223,7 +3397,10 @@ impl CombatWorld {
                 }
                 self.hero.ww_tick -= dt;
                 if self.hero.ww_tick <= 0.0 {
-                    self.hero.ww_tick = tick;
+                    let as_mult = self
+                        .hero
+                        .targeted_attack_speed(self.hero.skills[1].power_sno);
+                    self.hero.ww_tick = (tick / as_mult).max(0.05);
                     let hpos = self.hero.pos;
                     let eff_range = range * r_rad;
                     self.spawn_ring(
@@ -3311,8 +3488,17 @@ impl CombatWorld {
             } else {
                 0.0
             };
+            let cast_spd = if self.hero.cast_speed_timer > 0.0 {
+                self.hero.cast_speed_bonus
+            } else {
+                0.0
+            };
             let spd = HERO_BASE_SPEED
-                * (self.hero.move_speed_mult + self.hero.buff_speed_bonus + hit_spd + shrine_spd)
+                * (self.hero.move_speed_mult
+                    + self.hero.buff_speed_bonus
+                    + hit_spd
+                    + cast_spd
+                    + shrine_spd)
                     .clamp(0.8, 2.05);
             let moved = slide_move(&self.nav, &mut self.hero.pos, mx, my, spd, dt);
             self.hero.yaw = my.atan2(mx);
@@ -3398,6 +3584,34 @@ impl CombatWorld {
                 self.hero.spirit_mana_bufs.push((dur, amount / dur));
             }
         }
+        let cast_sno = self.hero.skills[slot].power_sno;
+        let mut cast_res_gain = 0.0f32;
+        let mut cast_spd_buff: Option<(f32, f32)> = None;
+        for tp in &self.hero.targeted_passives {
+            if !tp.targets.iter().any(|&(g, id)| g == 0 && id == cast_sno) {
+                continue;
+            }
+            match tp.kind {
+                crate::passives::Kind::SkillCastResource => cast_res_gain += tp.value,
+                crate::passives::Kind::SkillCastMoveSpeed => {
+                    let (b, d) = cast_spd_buff.unwrap_or((0., 0.));
+                    cast_spd_buff = Some((b.max(tp.value), d.max(tp.secondary)));
+                }
+                _ => {}
+            }
+        }
+        if cast_res_gain > 0. {
+            let gen_mult = if self.hero.class == HeroClass::Barbarian {
+                1. + self.hero.stats.passives.fury_gen_bonus
+            } else {
+                1.
+            };
+            self.hero.fury = (self.hero.fury + cast_res_gain * gen_mult).min(self.hero.max_fury);
+        }
+        if let Some((bonus, dur)) = cast_spd_buff {
+            self.hero.cast_speed_bonus = self.hero.cast_speed_bonus.max(bonus);
+            self.hero.cast_speed_timer = self.hero.cast_speed_timer.max(dur);
+        }
         self.hero.skill_cds[slot] = cooldown;
         self.hero.skill_cd_max[slot] = cooldown;
         self.hero.blood_cd_reduced[slot] = false;
@@ -3438,6 +3652,9 @@ impl CombatWorld {
                 .is_some_and(|(sp, r)| sp.cast_delta(*r) > 0. || sp.resource_delta > 0.)
         {
             rate *= 1. + self.hero.stats.passives.spirit_gen_speed;
+        }
+        if let Some((sp, _)) = self.hero.pending_primary.as_ref() {
+            rate *= self.hero.targeted_attack_speed(sp.power_sno);
         }
         self.hero.primary_rate = if rate.is_finite() && rate > 0. {
             rate
@@ -3638,6 +3855,7 @@ impl CombatWorld {
                         crit_bonus,
                         element: meta.element,
                         hatred_spender: meta.hatred_spender,
+                        power_sno: meta.power_sno,
                         source: None,
                         id,
                         pos: [hpos[0] + dx * 2.4, hpos[1] + dy * 2.4, hpos[2] + 3.8],
@@ -3700,6 +3918,7 @@ impl CombatWorld {
                     crit_bonus,
                     element: meta.element,
                     hatred_spender: meta.hatred_spender,
+                    power_sno: meta.power_sno,
                     pos: target_pos,
                     radius: eff_radius,
                     damage: self.hero_effective_damage() * mult,
@@ -3732,6 +3951,7 @@ impl CombatWorld {
                 self.hero.dash_crit_bonus = crit_bonus;
                 self.hero.dash_element = meta.element;
                 self.hero.dash_hatred_spender = meta.hatred_spender;
+                self.hero.dash_power_sno = meta.power_sno;
                 self.hero.dash_knockback = knockback;
                 if invuln {
                     self.hero.invuln_timer = self.hero.invuln_timer.max(duration + 0.12);
@@ -3852,6 +4072,7 @@ impl CombatWorld {
                         crit_bonus,
                         element: meta.element,
                         hatred_spender: meta.hatred_spender,
+                        power_sno: meta.power_sno,
                         id,
                         owner_class: self.hero.class,
                         pos: sp,
@@ -3925,6 +4146,7 @@ impl CombatWorld {
                             element: p.element,
                             hatred_spender: p.hatred_spender,
                             from_summon: false,
+                            power_sno: p.power_sno,
                         },
                         p.first_hit.clone(),
                     ));
@@ -4132,6 +4354,7 @@ impl CombatWorld {
                                     element: hz.element,
                                     hatred_spender: hz.hatred_spender,
                                     from_summon: false,
+                                    power_sno: hz.power_sno,
                                 },
                             ));
                         }
@@ -4192,6 +4415,7 @@ impl CombatWorld {
                                 element: s.element,
                                 hatred_spender: s.hatred_spender,
                                 from_summon: true,
+                                power_sno: s.power_sno,
                             },
                         ));
                     } else if s.state_time > 0.45 {
@@ -4323,7 +4547,8 @@ impl CombatWorld {
             .stats
             .passives
             .damage(distance, target.hp, target.max_hp)
-            * (1. + self.hero.stats.passives.all_damage);
+            * (1. + self.hero.stats.passives.all_damage)
+            * self.hero.targeted_distant_damage(meta.power_sno, distance);
         let steady_aim = self
             .hero
             .stats
@@ -4726,6 +4951,7 @@ impl CombatWorld {
                     crit_bonus: 0.,
                     element: None,
                     hatred_spender: false,
+                    power_sno: 0,
                     pos: mpos,
                     radius,
                     damage: death
@@ -4826,14 +5052,52 @@ impl CombatWorld {
                 self.hero.hit_speed_bonus = bonus;
                 self.hero.hit_speed_timer = self.hero.hit_speed_timer.max(dur);
             }
+            let mut vq: Option<(f32, f32)> = None;
+            for tp in &self.hero.targeted_passives {
+                if tp.kind == crate::passives::Kind::SkillHitManaRegen
+                    && tp
+                        .targets
+                        .iter()
+                        .any(|&(g, id)| g == 0 && id == meta.power_sno)
+                {
+                    let (b, d) = vq.unwrap_or((0., 0.));
+                    vq = Some((b.max(tp.value), d.max(tp.secondary)));
+                }
+            }
+            if let Some((bonus, dur)) = vq {
+                self.hero.vision_quest_bonus = self.hero.vision_quest_bonus.max(bonus);
+                self.hero.vision_quest_timer = self.hero.vision_quest_timer.max(dur);
+            }
         }
         let stun_dur = passives
             .lightning_stun
             .filter(|&(chance, _)| meta.element == Some(2) && self.next_f32() < chance)
             .map(|(_, dur)| dur);
+        let mut root_dur = 0.0f32;
+        let root_rolls: Vec<(f32, f32)> = self
+            .hero
+            .targeted_passives
+            .iter()
+            .filter(|tp| {
+                tp.kind == crate::passives::Kind::SkillHitRoot
+                    && tp
+                        .targets
+                        .iter()
+                        .any(|&(g, id)| g == 0 && id == meta.power_sno)
+            })
+            .map(|tp| (tp.value, tp.secondary))
+            .collect();
+        for (chance, dur) in root_rolls {
+            if self.next_f32() < chance {
+                root_dur = root_dur.max(dur);
+            }
+        }
         let m = &mut self.monsters[idx];
         if let Some(dur) = stun_dur {
             m.stun_timer = m.stun_timer.max(dur);
+        }
+        if root_dur > 0. {
+            m.immobilize_timer = m.immobilize_timer.max(root_dur);
         }
         if meta.hatred_spender {
             if let Some((frac, dur)) = passives.hatred_spender_slow {
@@ -5178,6 +5442,7 @@ impl CombatWorld {
                                 crit_bonus: 0.,
                                 element: None,
                                 hatred_spender: false,
+                                power_sno: 0,
                                 pos: tg.pos,
                                 radius: tg.radius,
                                 damage: m.outgoing_damage() * tg.params.scale(0.55),
@@ -5339,6 +5604,7 @@ impl CombatWorld {
                                 crit_bonus: 0.,
                                 element: None,
                                 hatred_spender: false,
+                                power_sno: 0,
                                 pos: hpos,
                                 radius: if aff == EliteAffix::Frozen { 7.5 } else { 6.2 },
                                 damage: m.outgoing_damage() * 0.65,
@@ -5360,6 +5626,7 @@ impl CombatWorld {
                                 crit_bonus: 0.,
                                 element: None,
                                 hatred_spender: false,
+                                power_sno: 0,
                                 pos: m.pos,
                                 radius: 6.0,
                                 damage: m.outgoing_damage() * 0.45,
@@ -5469,6 +5736,7 @@ impl CombatWorld {
                             crit_bonus: 0.,
                             element: None,
                             hatred_spender: false,
+                            power_sno: 0,
                             pos: m.pos,
                             radius: 9.5,
                             damage: m.outgoing_damage() * 1.4,
@@ -5625,6 +5893,7 @@ impl CombatWorld {
                 crit_bonus: 0.,
                 element: None,
                 hatred_spender: false,
+                power_sno: 0,
                 source: Some(source),
                 id,
                 pos,
@@ -9432,6 +9701,7 @@ mod tests {
                 element: Some(0),
                 hatred_spender: false,
                 from_summon: false,
+                power_sno: 0,
             },
         );
         assert_eq!(w.monsters[0].slow_timer, 0.);
@@ -9447,6 +9717,7 @@ mod tests {
                 element: Some(0),
                 hatred_spender: true,
                 from_summon: false,
+                power_sno: 0,
             },
         );
         assert_eq!(
@@ -9472,6 +9743,7 @@ mod tests {
                 element: Some(1), // Fire: neither Arcane nor Lightning
                 hatred_spender: false,
                 from_summon: false,
+                power_sno: 0,
             },
         );
         assert_eq!(w.monsters[0].slow_timer, 0.);
@@ -9487,6 +9759,7 @@ mod tests {
                 element: Some(5), // Arcane
                 hatred_spender: false,
                 from_summon: false,
+                power_sno: 0,
             },
         );
         assert_eq!(
@@ -9504,6 +9777,7 @@ mod tests {
                 element: Some(2), // Lightning
                 hatred_spender: false,
                 from_summon: false,
+                power_sno: 0,
             },
         );
         assert_eq!(w.monsters[0].stun_timer, 1.5);
@@ -9523,6 +9797,7 @@ mod tests {
                 element: Some(0),
                 hatred_spender: false,
                 from_summon: false,
+                power_sno: 0,
             },
         );
         assert_eq!(w.monsters[0].weaken_timer, 0.);
@@ -9537,6 +9812,7 @@ mod tests {
                 element: Some(4), // Poison
                 hatred_spender: false,
                 from_summon: false,
+                power_sno: 0,
             },
         );
         assert_eq!(
@@ -9560,6 +9836,7 @@ mod tests {
                 element: Some(0),
                 hatred_spender: false,
                 from_summon: false,
+                power_sno: 0,
             },
         );
         assert_eq!(
@@ -9893,5 +10170,214 @@ mod tests {
         assert!((w.hero.skill_cds[3] - 10.).abs() < 1e-4);
         assert!((w.hero.discounted_base(&spec, 20.) - 10.).abs() < 1e-4);
         assert!((w.hero.discounted_base(&other, 20.) - 20.).abs() < 1e-4);
+    }
+
+    #[test]
+    fn targeted_passives_scope_bonuses_and_triggers_to_exact_casc_skills() {
+        use crate::passives::{Kind, Rule};
+
+        let mk_passive = |sno: i32, class, kind, value, secondary, targets: Vec<(u8, i32)>| {
+            let mut p = PassiveSpec::from_catalog(sno, "p", "p", 1);
+            p.rule = Some(Rule {
+                class,
+                kind,
+                value,
+                secondary,
+                grant: None,
+            });
+            p.targets = targets;
+            p
+        };
+
+        // 1. Crusader: Blunt (dmg), ToweringShield (group 0 dmg, group 1 CDR), Fanaticism (AS)
+        let mut w = CombatWorld::new(flat_nav(40, 40), "test".into(), [42., 42., 0.], None);
+        w.hero
+            .set_class(HeroClass::Crusader, &Default::default(), &[]);
+        w.hero.passive_pool = vec![
+            mk_passive(
+                348773,
+                HeroClass::Crusader,
+                Kind::SkillGroupDamage,
+                0.2,
+                0.,
+                vec![(0, 325216), (0, 266766)],
+            ),
+            mk_passive(
+                356052,
+                HeroClass::Crusader,
+                Kind::SkillGroupDamageAndCooldown,
+                0.2,
+                0.3,
+                vec![(0, 285903), (1, 268530)],
+            ),
+            mk_passive(
+                357269,
+                HeroClass::Crusader,
+                Kind::SkillGroupAttackSpeed,
+                0.15,
+                0.,
+                vec![(0, 285903)],
+            ),
+        ];
+        w.hero.equipped_passives = vec![348773, 356052, 357269];
+        w.hero.recompute_stats(&[]);
+        let mut punish = w.hero.skills[0].clone();
+        punish.power_sno = 285903;
+        let mut glare = w.hero.skills[3].clone();
+        glare.power_sno = 268530;
+        let mut other = w.hero.skills[3].clone();
+        other.power_sno = 999999;
+        assert!((w.hero.bonuses(&punish).damage_pct - 20.).abs() < 1e-4);
+        assert_eq!(w.hero.bonuses(&punish).cooldown_pct, 0.);
+        assert!((w.hero.bonuses(&glare).cooldown_pct - 30.).abs() < 1e-4);
+        assert_eq!(w.hero.bonuses(&glare).damage_pct, 0.);
+        assert_eq!(w.hero.bonuses(&other).damage_pct, 0.);
+        assert!((w.hero.targeted_attack_speed(285903) - 1.15).abs() < 1e-4);
+        assert_eq!(w.hero.targeted_attack_speed(999999), 1.0);
+
+        // 2. Barbarian: NoEscape (>15 yd dmg on target skill only) + EarthenMight (+30 Fury on cast)
+        w.hero
+            .set_class(HeroClass::Barbarian, &Default::default(), &[]);
+        w.hero.passive_pool = vec![
+            mk_passive(
+                204725,
+                HeroClass::Barbarian,
+                Kind::DistantSkillDamage,
+                0.3,
+                15.,
+                vec![(0, 353447)],
+            ),
+            mk_passive(
+                361661,
+                HeroClass::Barbarian,
+                Kind::SkillCastResource,
+                30.,
+                0.,
+                vec![(0, 353447)],
+            ),
+        ];
+        w.hero.equipped_passives = vec![204725, 361661];
+        w.hero.recompute_stats(&[]);
+        assert_eq!(w.hero.targeted_distant_damage(353447, 15. * 15.), 1.0);
+        assert!((w.hero.targeted_distant_damage(353447, 16. * 16.) - 1.3).abs() < 1e-4);
+        assert_eq!(w.hero.targeted_distant_damage(999999, 25. * 25.), 1.0);
+        w.hero.skills[3].power_sno = 353447;
+        w.hero.skills[3].resource_delta = 0.;
+        w.hero.skills[3].cooldown = 2.;
+        w.hero.fury = 10.;
+        assert!(w.try_cast_instant_skill(3, false, 0., 0.));
+        assert!((w.hero.fury - 40.).abs() < 1e-4);
+
+        // 3. WitchDoctor: TribalRites (25% CDR) + VisionQuest (+40% mana regen on hit)
+        w.hero
+            .set_class(HeroClass::WitchDoctor, &Default::default(), &[]);
+        w.hero.passive_pool = vec![
+            mk_passive(
+                208601,
+                HeroClass::WitchDoctor,
+                Kind::SkillGroupCooldown,
+                0.25,
+                0.,
+                vec![(0, 102573)],
+            ),
+            mk_passive(
+                209041,
+                HeroClass::WitchDoctor,
+                Kind::SkillHitManaRegen,
+                0.4,
+                5.,
+                vec![(0, 103181)],
+            ),
+        ];
+        w.hero.equipped_passives = vec![208601, 209041];
+        w.hero.recompute_stats(&[]);
+        let mut dogs = w.hero.skills[3].clone();
+        dogs.power_sno = 102573;
+        assert!((w.hero.bonuses(&dogs).cooldown_pct - 25.).abs() < 1e-4);
+        w.spawn_monster(MonsterStats::default(), 0, [50., 42., 0.], 1, false, None);
+        w.monsters[0].hp = 10_000.;
+        w.monsters[0].max_hp = 10_000.;
+        w.damage_with_meta(
+            0,
+            10.,
+            [1., 0.],
+            0.,
+            false,
+            HitMeta {
+                power_sno: 103181,
+                ..HitMeta::default()
+            },
+        );
+        assert_eq!(
+            (w.hero.vision_quest_timer, w.hero.vision_quest_bonus),
+            (5.0, 0.4)
+        );
+
+        // 4. Necromancer: CommanderOfTheDead (group 0 cost, group 1 CDR) + BonePrison (root on hit)
+        w.hero
+            .set_class(HeroClass::Necromancer, &Default::default(), &[]);
+        w.hero.passive_pool = vec![
+            mk_passive(
+                472962,
+                HeroClass::Necromancer,
+                Kind::SkillCostAndCooldown,
+                0.3,
+                0.,
+                vec![(0, 453801), (1, 451537)],
+            ),
+            mk_passive(
+                472965,
+                HeroClass::Necromancer,
+                Kind::SkillHitRoot,
+                1.0,
+                3.,
+                vec![(0, 451490)],
+            ),
+        ];
+        w.hero.equipped_passives = vec![472962, 472965];
+        w.hero.recompute_stats(&[]);
+        let mut skel = w.hero.skills[3].clone();
+        skel.power_sno = 453801;
+        let mut golem = w.hero.skills[3].clone();
+        golem.power_sno = 451537;
+        assert!((w.hero.bonuses(&skel).cost_pct - 30.).abs() < 1e-4);
+        assert_eq!(w.hero.bonuses(&skel).cooldown_pct, 0.);
+        assert!((w.hero.bonuses(&golem).cooldown_pct - 30.).abs() < 1e-4);
+        assert_eq!(w.hero.bonuses(&golem).cost_pct, 0.);
+        w.monsters[0].immobilize_timer = 0.;
+        w.damage_with_meta(
+            0,
+            10.,
+            [1., 0.],
+            0.,
+            false,
+            HitMeta {
+                power_sno: 451490,
+                ..HitMeta::default()
+            },
+        );
+        assert_eq!(w.monsters[0].immobilize_timer, 3.0);
+
+        // 5. DemonHunter: TacticalAdvantage (+60% move speed for 2s on Vault cast)
+        w.hero
+            .set_class(HeroClass::DemonHunter, &Default::default(), &[]);
+        w.hero.passive_pool = vec![mk_passive(
+            218385,
+            HeroClass::DemonHunter,
+            Kind::SkillCastMoveSpeed,
+            0.6,
+            2.,
+            vec![(0, 111215)],
+        )];
+        w.hero.equipped_passives = vec![218385];
+        w.hero.recompute_stats(&[]);
+        w.hero.skills[2].power_sno = 111215;
+        w.hero.skills[2].resource_delta = 0.;
+        w.hero.skills[2].cooldown = 1.;
+        assert!(w.try_cast_instant_skill(2, false, 0., 0.));
+        assert_eq!(
+            (w.hero.cast_speed_timer, w.hero.cast_speed_bonus),
+            (2.0, 0.6)
+        );
     }
 }
