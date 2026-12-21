@@ -270,6 +270,32 @@ fn fixed_spawn(model: &DataModel, node: &AreaNode) -> Option<[f32; 2]> {
     spawn.map(|(_, p)| p)
 }
 
+/// Walkable navigation world and arrival spawn for a fixed area, mirroring
+/// `pack_fixed_area` tile filtering so pack-time validation matches runtime.
+pub(crate) fn fixed_nav(
+    arc: &CascArchive,
+    model: &DataModel,
+    node: &AreaNode,
+) -> Option<(opend3_sim::NavWorld, [f32; 3])> {
+    let plan = &node.plan;
+    if matches!(plan.kind, AreaLayoutKind::Stitched { .. }) {
+        return None;
+    }
+    let mut nav = opend3_sim::NavWorld::default();
+    for tile in &plan.tiles {
+        let s = Scene::parse(&arc.read_sno(tile.scene_sno).ok()?).ok()?;
+        if s.walkable_count() != 0 || plan.tiles.len() == 1 {
+            nav.push_tile(opend3_sim::NavTile::from_scene(
+                &s,
+                tile.origin[0],
+                tile.origin[1],
+            ));
+        }
+    }
+    let spawn = nav.find_spawn(fixed_spawn(model, node))?;
+    Some((nav, spawn))
+}
+
 /// A pool member has no guaranteed origin. A fixed scene can be an exact
 /// target only if there is a walkable route from the normal arrival point.
 pub(crate) fn fixed_scene_target(
@@ -297,18 +323,7 @@ pub(crate) fn fixed_scene_target(
             u16::try_from(scene.squares.1).ok()?,
         ],
     };
-    let mut nav = opend3_sim::NavWorld::default();
-    for tile in &plan.tiles {
-        let s = Scene::parse(&arc.read_sno(tile.scene_sno).ok()?).ok()?;
-        if s.walkable_count() != 0 || plan.tiles.len() == 1 {
-            nav.push_tile(opend3_sim::NavTile::from_scene(
-                &s,
-                tile.origin[0],
-                tile.origin[1],
-            ));
-        }
-    }
-    let spawn = nav.find_spawn(fixed_spawn(model, node))?;
+    let (nav, spawn) = fixed_nav(arc, model, node)?;
     target.reachable_point(&nav, spawn)?;
     Some(target)
 }

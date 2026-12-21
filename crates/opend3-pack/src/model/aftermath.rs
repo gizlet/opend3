@@ -111,11 +111,7 @@ fn branch<'a>(
         return None;
     };
     let empty = |o: &ObjectivePlan| {
-        o.group1 == -1
-            && o.sno1 == -1
-            && (o.group2 == -1 || (o.group2 == SnoGroup::Actor as i32 && o.sno2 == -1))
-            && o.gbid == -1
-            && o.condition_item == -1
+        [o.group1, o.sno1, o.group2, o.sno2, o.gbid, o.condition_item] == [-1; 6]
     };
     if normal.next_step != exit
         || aux.next_step != -2
@@ -179,12 +175,39 @@ fn reciprocal(a: &SceneEntry, b: &SceneEntry) -> bool {
     a.sno != b.sno
         && accepts(a, to_a.dest_start_id)
         && accepts(b, to_b.dest_start_id)
-        && to_b.quest_range < 0
-        && to_a.quest_range < 0
-        && to_a.dest_world != to_b.dest_world
+        && to_b.quest_range == -1
+        && to_a.quest_range == -1
         && [to_a, to_b].iter().all(|t| {
             t.dest_world > 0 && t.dest_level_area > 0 && t.pos.into_iter().all(f32::is_finite)
         })
+}
+
+fn arena_markers(
+    records: &[MarkerSet],
+    combat_range: i32,
+    is_exit_step: impl Fn(&Marker) -> bool,
+) -> Option<&Marker> {
+    let is_combat = |t: &&Marker| {
+        t.marker_type == 0
+            && t.sno_group == SnoGroup::Actor as i32
+            && t.sno_id > 0
+            && range_id(t) == Some(combat_range)
+            && t.pos.into_iter().all(f32::is_finite)
+    };
+    let is_exit = |t: &&Marker| {
+        t.marker_type == 28
+            && t.sno_id == -1
+            && t.sno_group == -1
+            && is_exit_step(t)
+            && t.pos.into_iter().all(f32::is_finite)
+    };
+    let set = one(records.iter().filter(|r| {
+        one(r.markers.iter().filter(is_combat)).is_some()
+            && one(r.markers.iter().filter(is_exit)).is_some()
+    }))?;
+    let combat = one(set.markers.iter().filter(is_combat))?;
+    let exit = one(set.markers.iter().filter(is_exit))?;
+    (combat.pos != exit.pos).then_some(exit)
 }
 
 /// An explicit combat range and a separate one-step marker adjacent to
@@ -195,24 +218,15 @@ fn arena_evidence(
     scene: &SceneEntry,
     quest: i32,
     step: i32,
+    combat_range: i32,
 ) -> Option<()> {
     let [portal] = scene.portals.as_slice() else {
         return None;
     };
     let records = sets(arc, scene)?;
-    let set = one(records.iter().filter(|r| {
-        r.markers.iter().any(|t| {
-            t.marker_type == 28
-                && t.sno_id == -1
-                && range_id(t).and_then(|r| interval(arc, m, r)) == Some([quest, step, quest, step])
-        })
-    }))?;
-    let exit = one(set.markers.iter().filter(|x| {
-        x.marker_type == 28
-            && x.sno_id == -1
-            && x.sno_group == -1
-            && range_id(x).and_then(|r| interval(arc, m, r)) == Some([quest, step, quest, step])
-    }))?;
+    let exit = arena_markers(&records, combat_range, |t| {
+        range_id(t).and_then(|id| interval(arc, m, id)) == Some([quest, step, quest, step])
+    })?;
     let [x, y, z] = exit.pos;
     let [px, py, pz] = portal.pos;
     ((x - px).hypot(y - py) <= NAV_CELL_SIZE
@@ -377,7 +391,7 @@ fn encounter(
         candidate(s)
             && s.nav_exits == 0
             && reciprocal(s, stairs)
-            && arena_evidence(arc, m, s, q.sno, route.approach.id).is_some()
+            && arena_evidence(arc, m, s, q.sno, route.approach.id, boss.quest_range_sno).is_some()
     }))?;
     let mut maps = Vec::new();
     let pairs = m.act_areas(act);
@@ -396,6 +410,9 @@ fn encounter(
         maps.push(plan);
     }
     let [mut first, mut second]: [AreaPlan; 2] = maps.try_into().ok()?;
+    if (first.world_sno, first.level_area_sno) == (second.world_sno, second.level_area_sno) {
+        return None;
+    }
     let (tiles, nav, spawn) = pair_layout(arc, stairs, room)?;
     let zone = nav.component(spawn).ok()?;
     let grounded = |marker: &Marker| {
@@ -545,18 +562,23 @@ mod tests {
         let a = scene(1, 42, 7);
         let b = scene(2, 7, 42);
         assert!(reciprocal(&a, &b));
-        for i in 0..6 {
+        for i in 0..5 {
             let mut changed = b.clone();
             match i {
                 0 => changed.starts.push(b.starts[0].clone()),
                 1 => changed.starts.clear(),
                 2 => changed.portals[0].dest_start_id = 41,
                 3 => changed.portals[0].quest_range = 23,
-                4 => changed.portals[0].pos[1] = f32::NAN,
-                _ => changed.portals[0].dest_world = a.portals[0].dest_world,
+                _ => changed.portals[0].pos[1] = f32::NAN,
             }
             assert!(!reciprocal(&a, &changed));
         }
+        let mut same_world = b.clone();
+        same_world.portals[0].dest_world = a.portals[0].dest_world;
+        assert!(reciprocal(&a, &same_world));
+        let mut bad_sentinel = b.clone();
+        bad_sentinel.portals[0].quest_range = -2;
+        assert!(!reciprocal(&a, &bad_sentinel));
     }
     #[test]
     fn only_exact_world_battle_and_group_convergence_select_a_room() {
@@ -632,7 +654,7 @@ mod tests {
         rev.steps[2].sets.reverse();
         rev.steps[3].sets.reverse();
         assert!(branch(&rev, &boss, 3, 8).is_some());
-        for i in 0..8 {
+        for i in 0..14 {
             let mut other = q.clone();
             match i {
                 0 => other.steps[0].sets[0].objectives[0].sno1 = 3,
@@ -642,9 +664,62 @@ mod tests {
                 4 => other.steps[3].sets[0].objectives[0].trigger = "other".into(),
                 5 => other.steps[2].sets[1].objectives[0].count = 0,
                 6 => other.steps[3].sets[1].objectives[0].group1 = 1,
-                _ => other.completions.clear(),
+                7 => other.steps[3].sets[1].objectives[0].sno1 = 0,
+                8 => other.steps[3].sets[1].objectives[0].group2 = 1,
+                9 => other.steps[3].sets[1].objectives[0].sno2 = 0,
+                10 => other.steps[3].sets[1].objectives[0].gbid = 0,
+                11 => other.steps[3].sets[1].objectives[0].condition_item = 0,
+                12 => other.completions.clear(),
+                _ => other.steps[3].sets[1].objectives[0].trigger.clear(),
             };
             assert!(branch(&other, &boss, 3, 8).is_none());
         }
+    }
+
+    #[test]
+    fn arena_evidence_requires_distinct_combat_and_exit_markers() {
+        let marker = |marker_type, sno_group, sno_id, pos, range: u32| Marker {
+            name: "exit".into(),
+            marker_type,
+            quat_xyzw: [0.; 4],
+            pos,
+            sno_group,
+            sno_id,
+            scale: 1.,
+            tags: vec![(2, opend3_formats::markerset::TAG_QUEST_RANGE, range)],
+        };
+        let combat = marker(0, SnoGroup::Actor as i32, 5991, [10., 20., 0.], 100);
+        let exit = marker(28, -1, -1, [40., 40., 0.], 200);
+        let is_exit = |m: &Marker| range_id(m) == Some(200);
+        let set = |markers| {
+            vec![MarkerSet {
+                version: 115,
+                sno_id: 1,
+                markers,
+            }]
+        };
+        assert!(arena_markers(&set(vec![combat.clone(), exit.clone()]), 100, is_exit).is_some());
+        // Exit alone cannot satisfy both combat and exit evidence.
+        assert!(arena_markers(&set(vec![exit.clone()]), 100, is_exit).is_none());
+        // Duplicate combat or duplicate exit markers are ambiguous.
+        assert!(arena_markers(
+            &set(vec![combat.clone(), combat.clone(), exit.clone()]),
+            100,
+            is_exit
+        )
+        .is_none());
+        assert!(arena_markers(
+            &set(vec![combat.clone(), exit.clone(), exit.clone()]),
+            100,
+            is_exit
+        )
+        .is_none());
+        // Coinciding positions or non-finite coordinates are rejected.
+        let mut same = combat.clone();
+        same.pos = exit.pos;
+        assert!(arena_markers(&set(vec![same, exit.clone()]), 100, is_exit).is_none());
+        let mut bad_nan = combat;
+        bad_nan.pos[0] = f32::NAN;
+        assert!(arena_markers(&set(vec![bad_nan, exit]), 100, is_exit).is_none());
     }
 }
