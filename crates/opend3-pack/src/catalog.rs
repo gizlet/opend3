@@ -2788,6 +2788,7 @@ pub fn collect_game_catalog(
     catalog.set_affix_groups(&economy.groups);
     catalog.set_passive_rules(&economy.passives);
     catalog.set_passive_targets(&economy.passive_targets);
+    catalog.set_healing_curve(economy.healing_curve.as_ref());
     catalog.set_cast_inputs(&economy.cast_inputs, economy.discipline.as_ref());
     catalog.set_monster_affixes(&monster_affixes);
     catalog.set_lore(&lore);

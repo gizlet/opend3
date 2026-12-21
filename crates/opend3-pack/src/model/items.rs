@@ -123,6 +123,7 @@ pub struct Economy {
     pub groups: super::affix_groups::GroupData,
     pub passives: super::passives::Rules,
     pub passive_targets: super::passives::Targets,
+    pub healing_curve: Option<opend3_sim::passives::HealingCurve>,
     pub discipline: Option<opend3_sim::combat::Discipline>,
     pub affixes: Vec<AffixData>,
     pub recipes: Vec<RecipeData>,
@@ -1088,11 +1089,14 @@ pub fn build_economy_with_recipe_rules(
 
     // A second source would make the association ambiguous. Keep the
     // affected specs unresolved instead of choosing by file order.
-    if let [curves] = formula_tables.as_slice() {
+    let healing_curve = if let [curves] = formula_tables.as_slice() {
         for (row, _) in &mut item_rows {
             row.resolve_curves(curves);
         }
-    }
+        super::passives::extract_healing_curve(Some(curves))
+    } else {
+        None
+    };
     // Items.
     let mut items_cov = Category::new("items");
     let mut items: Vec<ItemData> = Vec::new();
@@ -1355,6 +1359,7 @@ pub fn build_economy_with_recipe_rules(
         &power_strings,
         &affix_rows,
         &available,
+        healing_curve,
     );
     for row in &affix_rows {
         if is_junk(&row.name) {
@@ -1645,6 +1650,7 @@ pub fn build_economy_with_recipe_rules(
         groups,
         passives: passives.rules,
         passive_targets: passives.targets,
+        healing_curve: passives.healing_curve,
         discipline,
         affixes,
         recipes,

@@ -4,13 +4,13 @@ use super::{casts, coverage::Category};
 use crate::CatalogPack;
 use opend3_formats::{
     casc::CascArchive,
-    gamebalance::AffixRow,
+    gamebalance::{AffixRow, PowerFormulaTables},
     power::{Power, TagValue, EXPECTED_POWER_VERSION},
     stringlist::{StringList, EXPECTED_STRINGLIST_VERSION},
     SnoGroup,
 };
 use opend3_sim::{
-    passives::{Kind, Rule},
+    passives::{HealingCurve, Kind, Rule},
     skills::HeroClass,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -19,9 +19,29 @@ const TAG: [u8; 4] = *b"PSKL";
 const STRIDE: usize = 18;
 const TARGETS_TAG: [u8; 4] = *b"PSKT";
 const TARGET_STRIDE: usize = 9;
+const HEALING_TAG: [u8; 4] = *b"HCUR";
 pub type Rules = BTreeMap<i32, Rule>;
 /// Optional companion targets for skill-targeted passives: `passive_sno -> [(group, active_skill_sno)]`.
 pub type Targets = BTreeMap<i32, Vec<(u8, i32)>>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Param {
+    Scalar(f32),
+    HealingCoeff(f32),
+}
+
+pub(super) fn extract_healing_curve(tables: Option<&PowerFormulaTables>) -> Option<HealingCurve> {
+    let tables = tables?;
+    let mut curve = [0.0f32; 70];
+    for (i, slot) in curve.iter_mut().enumerate() {
+        let v = tables.value("Healing", i + 1)?;
+        if !v.is_finite() || v <= 0. {
+            return None;
+        }
+        *slot = v;
+    }
+    Some(curve)
+}
 
 fn source_power(arc: &CascArchive, id: i32) -> Option<Power> {
     if id <= 0 || arc.toc_entry(id)?.group != SnoGroup::Power as i32 {
@@ -73,12 +93,56 @@ fn passive_value(power: &Power, index: u8) -> Option<f32> {
         .then_some(value)
 }
 
+// Parse `<literal> * Table(Healing, Effective_Level)` only when the slot is
+// unique in `general_tags` and absent from `rune_tags`.
+fn passive_healing_coeff(power: &Power, index: u8) -> Option<f32> {
+    let tag = super::casts::script_tag(u32::from(index))?;
+    if power
+        .rune_tags
+        .iter()
+        .flatten()
+        .any(|entry| entry.id == tag)
+    {
+        return None;
+    }
+    let mut matches = power.general_tags.iter().filter(|entry| entry.id == tag);
+    let entry = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let TagValue::Formula { text, .. } = &entry.value else {
+        return None;
+    };
+    if text.len() > 1024 {
+        return None;
+    }
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let coeff = compact.strip_suffix("*Table(Healing,Effective_Level)")?;
+    if coeff.is_empty() || !coeff.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let value = coeff.parse::<f32>().ok()?;
+    (value.is_finite() && value > 0.).then_some(value)
+}
+
+fn passive_param(power: &Power, index: u8, has_healing_curve: bool) -> Option<Param> {
+    if let Some(v) = passive_value(power, index) {
+        return Some(Param::Scalar(v));
+    }
+    if has_healing_curve {
+        if let Some(c) = passive_healing_coeff(power, index) {
+            return Some(Param::HealingCoeff(c));
+        }
+    }
+    None
+}
+
 // Require the entire template, including units and secondary clauses. Formula
 // indices come from each term. The same text may refer to different slots.
 fn rule(
     text: &str,
     class: HeroClass,
-    lookup: impl Fn(u8) -> Option<f32>,
+    lookup: impl Fn(u8) -> Option<Param>,
     resolve_skill: impl Fn(&str) -> Option<i32>,
 ) -> Option<(Rule, Vec<(u8, i32)>)> {
     let normalized: String = text.chars().filter(|c| !c.is_whitespace()).collect();
@@ -95,7 +159,8 @@ fn rule(
             .strip_prefix("_green}")
             .or_else(|| close.strip_prefix('}'))?;
         let (field, unit) = if let Some(raw) = term.strip_prefix('[').and_then(|t| {
-            t.strip_suffix("*100]%")
+            t.strip_suffix("|1|*100]%")
+                .or_else(|| t.strip_suffix("*100]%"))
                 .or_else(|| t.strip_suffix("*100%]%"))
         }) {
             (raw, '%')
@@ -145,168 +210,207 @@ fn rule(
     shape.push_str(rest);
     let mut target_groups: Vec<(u8, &[&str])> = Vec::new();
     let (kind, value, secondary) = match (shape.as_str(), params.as_slice()) {
-        ("使受到的伤害降低%。", &[v]) => (Kind::Reduction, v, 0.),
-        ("使所有冷却时间缩短%。", &[v]) => (Kind::Cooldown, v, 0.),
-        ("受到的所有非物理伤害降低%。", &[v]) => (Kind::NonPhysical, v, 0.),
-        ("你的荆棘伤害提高%。", &[v]) => (Kind::Thorns, v, 0.),
-        ("护甲值提高%。棘刺伤害提高%。", &[v, s]) => (Kind::ArmorThorns, v, s),
-        ("你的最大精魂值提高@点。", &[v]) => (Kind::MaxEssence, v, 0.),
-        ("你的怒气不再衰减。相反，你每@秒获得@点怒气。", &[s, v]) => {
+        ("使受到的伤害降低%。", &[Param::Scalar(v)]) => (Kind::Reduction, v, 0.),
+        ("使所有冷却时间缩短%。", &[Param::Scalar(v)]) => (Kind::Cooldown, v, 0.),
+        ("受到的所有非物理伤害降低%。", &[Param::Scalar(v)]) => (Kind::NonPhysical, v, 0.),
+        ("你的荆棘伤害提高%。", &[Param::Scalar(v)]) => (Kind::Thorns, v, 0.),
+        ("护甲值提高%。棘刺伤害提高%。", &[Param::Scalar(v), Param::Scalar(s)]) => {
+            (Kind::ArmorThorns, v, s)
+        }
+        ("你的最大精魂值提高@点。", &[Param::Scalar(v)]) => (Kind::MaxEssence, v, 0.),
+        ("你的怒气不再衰减。相反，你每@秒获得@点怒气。", &[Param::Scalar(s), Param::Scalar(v)]) => {
             (Kind::FuryRegen, v, s)
         }
-        ("格挡一次攻击生成@点愤怒值。", &[v]) => (Kind::WrathOnBlock, v, 0.),
-        ("对@码内的敌人造成额外%的伤害。", &[s, v]) => (Kind::Close, v, s),
-        ("你对@码开外的敌人造成的伤害额外提高%。", &[s, v]) => {
+        ("格挡一次攻击生成@点愤怒值。", &[Param::Scalar(v)]) => (Kind::WrathOnBlock, v, 0.),
+        ("对@码内的敌人造成额外%的伤害。", &[Param::Scalar(s), Param::Scalar(v)]) => {
+            (Kind::Close, v, s)
+        }
+        ("你对@码开外的敌人造成的伤害额外提高%。", &[Param::Scalar(s), Param::Scalar(v)]) => {
             (Kind::Distant, v, s)
         }
-        ("对生命值低于%的敌人造成额外%的伤害。", &[s, v]) => (Kind::Wounded, v, s),
-        ("你对生命值高于%的敌人造成%的额外伤害。", &[s, v]) => {
+        ("对生命值低于%的敌人造成额外%的伤害。", &[Param::Scalar(s), Param::Scalar(v)]) => {
+            (Kind::Wounded, v, s)
+        }
+        ("你对生命值高于%的敌人造成%的额外伤害。", &[Param::Scalar(s), Param::Scalar(v)]) => {
             (Kind::Healthy, v, s)
         }
-        ("当目标周围@码范围内没有其他敌人时，对其造成暴击的几率提高%。", &[s, v]) => {
-            (Kind::IsolatedCrit, v, s)
-        }
-        ("持盾时，受到的所有伤害减少%，并且怒气消耗降低%。", &[v, s]) => {
-            (Kind::ShieldGuard, v, s)
-        }
-        ("在寒冷或冰冻持续期间，陷入寒冷或被冰冻的敌人受到的所有伤害提高%。", &[v]) => {
-            (Kind::ColdTarget, v, 0.)
-        }
-        ("你对被致盲、冰冻或陷入昏迷状态的敌人造成的伤害提高%。", &[v]) => {
-            (Kind::DisabledTarget, v, 0.)
-        }
-        ("周围@码范围内每个敌人都可以使你的生命恢复速度提高%。", &[s, v]) => {
-            (Kind::NearbyRegen, v, s)
-        }
-        ("你在装备上每镶嵌一颗宝石，可获得~点力量。", &[v]) => {
+        (
+            "当目标周围@码范围内没有其他敌人时，对其造成暴击的几率提高%。",
+            &[Param::Scalar(s), Param::Scalar(v)],
+        ) => (Kind::IsolatedCrit, v, s),
+        (
+            "持盾时，受到的所有伤害减少%，并且怒气消耗降低%。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => (Kind::ShieldGuard, v, s),
+        (
+            "在寒冷或冰冻持续期间，陷入寒冷或被冰冻的敌人受到的所有伤害提高%。",
+            &[Param::Scalar(v)],
+        ) => (Kind::ColdTarget, v, 0.),
+        (
+            "你对被致盲、冰冻或陷入昏迷状态的敌人造成的伤害提高%。",
+            &[Param::Scalar(v)],
+        ) => (Kind::DisabledTarget, v, 0.),
+        (
+            "周围@码范围内每个敌人都可以使你的生命恢复速度提高%。",
+            &[Param::Scalar(s), Param::Scalar(v)],
+        ) => (Kind::NearbyRegen, v, s),
+        ("你在装备上每镶嵌一颗宝石，可获得~点力量。", &[Param::Scalar(v)]) => {
             (Kind::GemStrength, v, 0.)
         }
-        ("你的主要技能生成额外@点憎恨值。", &[v]) => (Kind::PrimaryHatred, v, 0.),
-        ("你的主要技能可额外生成@点愤怒值。使愤怒值上限提高@点。", &[v, s]) => {
-            (Kind::PrimaryWrath, v, s)
-        }
-        ("对被减速或陷入寒冷敌人所造成的伤害提高%。", &[v]) => {
-            (Kind::SlowedOrColdTarget, v, 0.)
-        }
-        ("被你的憎恨值消耗技能命中的敌人其移动速度降低%，持续@秒。", &[v, s]) => {
-            (Kind::HatredSpenderSlow, v, s)
-        }
-        ("每当你击中敌人时，移动速度提高%，持续@秒。", &[v, s]) => {
-            (Kind::HitMoveSpeed, v, s)
-        }
-        ("闪电法术有%的几率使所有被击中的目标昏迷@秒。", &[v, s]) => {
-            (Kind::LightningStun, v, s)
-        }
-        ("受到奥能伤害的敌人减速%，持续@秒。", &[v, s]) => (Kind::ArcaneSlow, v, s),
-        ("当你对一名敌人造成毒性伤害时，其造成的伤害会降低%，持续@秒。", &[v, s]) => {
-            (Kind::PoisonWeaken, v, s)
-        }
-        ("你所造成的伤害可使敌人造成的伤害降低%，持续@秒。", &[v, s]) => {
-            (Kind::DamageWeaken, v, s)
-        }
-        ("使你的奥能上限提高@点，每秒恢复额外@点奥能。", &[v, s]) => {
-            (Kind::ArcaneReserve, v, s)
-        }
-        ("使你造成的所有伤害提高%，但你的护甲值和抗性降低%。", &[v, s]) => {
-            (Kind::GlassCannon, v, s)
-        }
-        ("使你造成的所有伤害提高%，但你的法力值消耗也会提高%。", &[v, s]) => {
-            (Kind::PierceTheVeil, v, s)
+        ("你的主要技能生成额外@点憎恨值。", &[Param::Scalar(v)]) => {
+            (Kind::PrimaryHatred, v, 0.)
         }
         (
+            "你的主要技能可额外生成@点愤怒值。使愤怒值上限提高@点。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => (Kind::PrimaryWrath, v, s),
+        ("对被减速或陷入寒冷敌人所造成的伤害提高%。", &[Param::Scalar(v)]) => {
+            (Kind::SlowedOrColdTarget, v, 0.)
+        }
+        (
+            "被你的憎恨值消耗技能命中的敌人其移动速度降低%，持续@秒。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => (Kind::HatredSpenderSlow, v, s),
+        (
+            "每当你击中敌人时，移动速度提高%，持续@秒。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => (Kind::HitMoveSpeed, v, s),
+        (
+            "闪电法术有%的几率使所有被击中的目标昏迷@秒。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => (Kind::LightningStun, v, s),
+        ("受到奥能伤害的敌人减速%，持续@秒。", &[Param::Scalar(v), Param::Scalar(s)]) => {
+            (Kind::ArcaneSlow, v, s)
+        }
+        (
+            "当你对一名敌人造成毒性伤害时，其造成的伤害会降低%，持续@秒。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => (Kind::PoisonWeaken, v, s),
+        (
+            "你所造成的伤害可使敌人造成的伤害降低%，持续@秒。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => (Kind::DamageWeaken, v, s),
+        (
+            "使你的奥能上限提高@点，每秒恢复额外@点奥能。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => (Kind::ArcaneReserve, v, s),
+        (
+            "使你造成的所有伤害提高%，但你的护甲值和抗性降低%。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => (Kind::GlassCannon, v, s),
+        (
+            "使你造成的所有伤害提高%，但你的法力值消耗也会提高%。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => (Kind::PierceTheVeil, v, s),
+        (
             "法力值上限提高%。并于每秒恢复法力值上限的%。巫医的攻击与防御技能都需要消耗法力值。",
-            &[v, s],
+            &[Param::Scalar(v), Param::Scalar(s)],
         ) => (Kind::ManaAttunement, v, s),
         (
             "使所有技能的戒律值消耗降低%。使你的护甲值以及对所有伤害的抗性提高%。猎魔人的许多战术或防御技能都需要消耗戒律值。",
-            &[v, s],
+            &[Param::Scalar(v), Param::Scalar(s)],
         ) => (Kind::Perfectionist, v, s),
-        ("只要在@码范围内没有任何敌人，你所造成的所有伤害即可提高%。", &[s, v]) => {
-            (Kind::SteadyAim, v, s)
-        }
-        ("怒气生成速度提高%。怒气上限提高@点。野蛮人需要消耗怒气来发起最为强力的攻击。", &[v, s]) => {
-            (Kind::Animosity, v, s)
-        }
-        ("对敌人造成的火焰伤害，可在敌人身上附加燃烧效果，使其受到暴击的几率提高%，持续@秒。", &[v, s]) => {
-            (Kind::FireConflagration, v, s)
-        }
-        ("护甲值提高%，但是每激活一个仆从，护甲值就会降低%。", &[v, s]) => {
-            (Kind::StandAlone, v, s)
-        }
-        ("你从物品中获得的单一元素抗性加成的%会转为提高全元素抗性。", &[v]) => {
+        (
+            "只要在@码范围内没有任何敌人，你所造成的所有伤害即可提高%。",
+            &[Param::Scalar(s), Param::Scalar(v)],
+        ) => (Kind::SteadyAim, v, s),
+        (
+            "怒气生成速度提高%。怒气上限提高@点。野蛮人需要消耗怒气来发起最为强力的攻击。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => (Kind::Animosity, v, s),
+        (
+            "对敌人造成的火焰伤害，可在敌人身上附加燃烧效果，使其受到暴击的几率提高%，持续@秒。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => (Kind::FireConflagration, v, s),
+        (
+            "护甲值提高%，但是每激活一个仆从，护甲值就会降低%。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => (Kind::StandAlone, v, s),
+        ("你从物品中获得的单一元素抗性加成的%会转为提高全元素抗性。", &[Param::Scalar(v)]) => {
             (Kind::Harmony, v, 0.)
         }
-        ("使你和宠物受到的所有伤害降低%。", &[v]) => (Kind::JungleFortitude, v, 0.),
-        ("你无法躲闪，但格挡几率提高^。", &[v]) => (Kind::HoldYourGround, v / 100., 0.),
+        ("使你和宠物受到的所有伤害降低%。", &[Param::Scalar(v)]) => (Kind::JungleFortitude, v, 0.),
+        ("你无法躲闪，但格挡几率提高^。", &[Param::Scalar(v)]) => {
+            (Kind::HoldYourGround, v / 100., 0.)
+        }
         (
             "使你武器造成的伤害提高%。当你造成神圣伤害时，会获得最多相当于生命值上限%的治疗量。",
-            &[v, s],
+            &[Param::Scalar(v), Param::Scalar(s)],
         ) => (Kind::HolyCause, v, s),
         (
             "使%的法力值消耗用生命值抵偿。此外，你可于每秒恢复生命值上限的%。",
-            &[v, s],
+            &[Param::Scalar(v), Param::Scalar(s)],
         ) => (Kind::BloodRitual, v, s),
         (
             "只要你在过去的@秒内没有受到伤害，你即可获得一道护盾，吸收接下来受到的相当于你生命值%的伤害。",
-            &[s, v],
+            &[Param::Scalar(s), Param::Scalar(v)],
         ) => (Kind::GalvanizingWard, v, s),
-        ("使内力生成技能的攻击速度提高%。", &[v]) => (Kind::SpiritGenSpeed, v, 0.),
+        ("使内力生成技能的攻击速度提高%。", &[Param::Scalar(v)]) => (Kind::SpiritGenSpeed, v, 0.),
         (
             "当你施放修为法术造成伤害时，你即可获得@点奥能。修为法术包括：{icon:bullet}魔法飞弹{icon:bullet}冲击震波{icon:bullet}幽魂之刃{icon:bullet}电刑",
-            &[v],
+            &[Param::Scalar(v)],
         ) => (Kind::SignatureArcanePower, v, 0.),
         (
             "鬼魂类法术可在@秒内返还@点法力值。鬼魂法术包括：{icon:bullet}蚀魂{icon:bullet}惧灵{icon:bullet}群体混乱{icon:bullet}灵魂收割{icon:bullet}灵魂弹幕{icon:bullet}灵魂行走",
-            &[s, v],
+            &[Param::Scalar(s), Param::Scalar(v)],
         ) => (Kind::SpiritManaReturn, v, s),
         (
             "使激活真言消耗的内力降低%，并且当有真言处于激活状态时，你可于每秒获得@点内力。",
-            &[v, s],
+            &[Param::Scalar(v), Param::Scalar(s)],
         ) => (Kind::MantraResonance, v, s),
         (
             "累计损失最大生命值的%后，所有技能的冷却时间都将缩短%。每次当该被动特效触发时，每个技能的冷却时间只能以此种方式被缩短一次。",
-            &[v, s],
+            &[Param::Scalar(v), Param::Scalar(s)],
         ) => (Kind::BloodIsPower, v, s),
         (
             "你的仆从击中一个敌人后为你恢复生命值，数值相当于你的击中回复生命数值的%。",
-            &[v],
+            &[Param::Scalar(v)],
         ) => (Kind::GrislyTribute, v, 0.),
         (
             "毒性技能还会使敌人的速度降低%，攻击速度降低%，持续@秒。",
-            &[v, a, s],
+            &[Param::Scalar(v), Param::Scalar(a), Param::Scalar(s)],
         ) if (v - a).abs() < 1e-6 => (Kind::RigorMortis, v, s),
-        ("骨刺、鲜血虹吸和恐镰的攻击速度加快%。", &[v]) => {
+        ("骨刺、鲜血虹吸和恐镰的攻击速度加快%。", &[Param::Scalar(v)]) => {
             target_groups.push((0, &["骨刺", "鲜血虹吸", "恐镰"]));
             (Kind::SkillGroupAttackSpeed, v, 0.)
         }
-        ("惩罚、烈焰斩、链击和正义的攻击速度提高%。", &[v]) => {
+        ("惩罚、烈焰斩、链击和正义的攻击速度提高%。", &[Param::Scalar(v)]) => {
             target_groups.push((0, &["惩罚", "烈焰斩", "链击", "正义"]));
             (Kind::SkillGroupAttackSpeed, v, 0.)
         }
-        ("使正义和祝福之锤的伤害提高%。", &[v]) => {
+        ("使正义和祝福之锤的伤害提高%。", &[Param::Scalar(v)]) => {
             target_groups.push((0, &["正义", "祝福之锤"]));
             (Kind::SkillGroupDamage, v, 0.)
         }
-        ("惩罚、盾牌猛击和祝福之盾的伤害提高%。盾闪的冷却时间缩短%。", &[v, s]) => {
+        (
+            "惩罚、盾牌猛击和祝福之盾的伤害提高%。盾闪的冷却时间缩短%。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => {
             target_groups.push((0, &["惩罚", "盾牌猛击", "祝福之盾"]));
             target_groups.push((1, &["盾闪"]));
             (Kind::SkillGroupDamageAndCooldown, v, s)
         }
-        ("用上古之矛、武器飞掷、裂地斩以及山崩地裂对@码以外的敌人造成的伤害提高%。", &[s, v]) => {
+        (
+            "用上古之矛、武器飞掷、裂地斩以及山崩地裂对@码以外的敌人造成的伤害提高%。",
+            &[Param::Scalar(s), Param::Scalar(v)],
+        ) => {
             target_groups.push((0, &["上古之矛", "武器飞掷", "裂地斩", "山崩地裂"]));
             (Kind::DistantSkillDamage, v, s)
         }
-        ("当山崩地裂或地震被触发时，获得@点怒气。", &[v]) => {
+        ("当山崩地裂或地震被触发时，获得@点怒气。", &[Param::Scalar(v)]) => {
             target_groups.push((0, &["山崩地裂", "地震"]));
             (Kind::SkillCastResource, v, 0.)
         }
-        ("当你使用尸蛛、烈焰炸弹、蟾蜍之疫或剧毒飞镖造成伤害时，你的法力值恢复速度提高%，持续@秒。", &[v, s]) => {
+        (
+            "当你使用尸蛛、烈焰炸弹、蟾蜍之疫或剧毒飞镖造成伤害时，你的法力值恢复速度提高%，持续@秒。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => {
             target_groups.push((0, &["尸蛛", "烈焰炸弹", "蟾蜍之疫", "剧毒飞镖"]));
             (Kind::SkillHitManaRegen, v, s)
         }
         (
             "使以下技能的冷却时间缩短%：{icon:bullet}妖术{icon:bullet}僵尸巨兽{icon:bullet}鬼娃大军{icon:bullet}召唤僵尸犬{icon:bullet}巫毒狂舞{icon:bullet}群体混乱",
-            &[v],
+            &[Param::Scalar(v)],
         ) => {
             target_groups.push((
                 0,
@@ -321,22 +425,48 @@ fn rule(
             ));
             (Kind::SkillGroupCooldown, v, 0.)
         }
-        ("号令骸骨的精魂消耗和号令傀儡的冷却时间降低%。", &[v]) => {
+        ("号令骸骨的精魂消耗和号令傀儡的冷却时间降低%。", &[Param::Scalar(v)]) => {
             target_groups.push((0, &["号令骸骨"]));
             target_groups.push((1, &["号令傀儡"]));
             (Kind::SkillCostAndCooldown, v, 0.)
         }
-        ("骨矛、骨刺和骨魂有%的几率将敌人困在白骨牢笼中，持续@秒。", &[v, s]) => {
+        (
+            "骨矛、骨刺和骨魂有%的几率将敌人困在白骨牢笼中，持续@秒。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => {
             target_groups.push((0, &["骨矛", "骨刺", "骨魂"]));
             (Kind::SkillHitRoot, v, s)
         }
         (
             "每当你使用影轮翻、暗影之力、烟雾弹，或在使用闪避射击进行后空翻时，你的移动速度即可提高%，持续@秒。",
-            &[v, s],
+            &[Param::Scalar(v), Param::Scalar(s)],
         ) => {
             target_groups.push((0, &["影轮翻", "暗影之力", "烟雾弹", "闪避射击"]));
             (Kind::SkillCastMoveSpeed, v, s)
         }
+        (
+            "每消耗1点怒气即可恢复@点生命值。治疗量加成为生命球治疗加成的%。",
+            &[Param::HealingCoeff(v), Param::Scalar(s)],
+        ) => (Kind::ResourceSpentHeal, v, s),
+        (
+            "你所消耗的每1点内力，都可为你恢复@点生命值。治疗量的加成为生命球治疗加成的%。",
+            &[Param::HealingCoeff(v), Param::Scalar(s)],
+        ) => (Kind::ResourceSpentHeal, v, s),
+        (
+            "每消耗1点愤怒值可使你恢复@点生命值。治疗量加成为生命球治疗加成的%。",
+            &[Param::HealingCoeff(v), Param::Scalar(s)],
+        ) => (Kind::ResourceSpentHeal, v, s),
+        (
+            "恢复的生命值提高@点。受到的所有非物理伤害降低%。",
+            &[Param::HealingCoeff(v), Param::Scalar(s)],
+        ) => (Kind::VigilantRegen, v, s),
+        ("每当你成功格挡时，都可获得@点生命值。", &[Param::HealingCoeff(v)]) => {
+            (Kind::BlockHeal, v, 0.)
+        }
+        (
+            "获得@点击中回复生命。治疗量提高，数值相当于你的消灭回复生命的%。",
+            &[Param::HealingCoeff(v), Param::Scalar(s)],
+        ) => (Kind::LeechLifeOnHit, v, s),
         _ => return None,
     };
     let result = Rule {
@@ -399,6 +529,7 @@ fn grant_texts(arc: &CascArchive) -> Option<HashMap<String, String>> {
 pub(super) struct Compiled {
     pub rules: Rules,
     pub targets: Targets,
+    pub healing_curve: Option<HealingCurve>,
     // Affix hash to the granting ItemPassive SNO. The original parameter is
     // retained in the save. The catalog resolves it to the current skill.
     pub affixes: HashMap<i32, i32>,
@@ -411,10 +542,14 @@ pub(super) fn compile(
     text: &HashMap<String, String>,
     affixes: &[AffixRow],
     generators: &HashSet<HeroClass>,
+    healing_curve: Option<HealingCurve>,
 ) -> (Compiled, [Category; 2]) {
     let mut numeric = Category::new("passive_rule_inputs");
     let mut links = Category::new("item_grant_links");
-    let mut out = Compiled::default();
+    let mut out = Compiled {
+        healing_curve,
+        ..Compiled::default()
+    };
     let mut names = HashMap::new();
     let supported_locale = arc
         .active_locale()
@@ -441,6 +576,7 @@ pub(super) fn compile(
                 .or_insert(Some(id));
         }
     }
+    let has_healing_curve = healing_curve.is_some();
     for (&id, &cls) in heroes {
         let value = (|| {
             let class = cls?;
@@ -458,7 +594,7 @@ pub(super) fn compile(
             rule(
                 text.get(&format!("{key}_var_stats"))?,
                 class,
-                |index| passive_value(&power, index),
+                |index| passive_param(&power, index, has_healing_curve),
                 |skill_name| {
                     class_actives
                         .get(&(class, skill_name.to_owned()))
@@ -570,6 +706,46 @@ impl CatalogPack {
         };
         decode_targets(b).ok_or_else(|| "invalid PSKT section".into())
     }
+    pub(crate) fn set_healing_curve(&mut self, curve: Option<&HealingCurve>) {
+        let Some(curve) = curve else {
+            return;
+        };
+        let mut bytes = Vec::with_capacity(8 + curve.len() * 4);
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&(curve.len() as u32).to_le_bytes());
+        for &v in curve {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.set_section(HEALING_TAG, bytes);
+    }
+    pub fn healing_curve(&self) -> Result<Option<HealingCurve>, String> {
+        let Some(b) = self.section(HEALING_TAG) else {
+            return Ok(None);
+        };
+        decode_healing_curve(b)
+            .map(Some)
+            .ok_or_else(|| "invalid HCUR section".into())
+    }
+}
+fn decode_healing_curve(bytes: &[u8]) -> Option<HealingCurve> {
+    let (header, body) = bytes.split_at_checked(8)?;
+    let (cells, tail) = body.as_chunks::<4>();
+    if !tail.is_empty()
+        || header[..4] != 1u32.to_le_bytes()
+        || u32::from_le_bytes(header[4..].try_into().ok()?) as usize != 70
+        || cells.len() != 70
+    {
+        return None;
+    }
+    let mut out = [0.0f32; 70];
+    for (slot, raw) in out.iter_mut().zip(cells) {
+        let v = f32::from_le_bytes(*raw);
+        if !v.is_finite() || v <= 0. {
+            return None;
+        }
+        *slot = v;
+    }
+    Some(out)
 }
 fn decode_targets(bytes: &[u8]) -> Option<Targets> {
     let (header, body) = bytes.split_at_checked(8)?;
@@ -688,8 +864,8 @@ mod tests {
                 s,
                 class,
                 |i| match i {
-                    1 => Some(0.34),
-                    3 => Some(0.12),
+                    1 => Some(Param::Scalar(0.34)),
+                    3 => Some(Param::Scalar(0.12)),
                     _ => None,
                 },
                 no_skill,
@@ -717,9 +893,9 @@ mod tests {
                 HeroClass::Necromancer,
                 |i| {
                     if i == 0 {
-                        Some(25.)
+                        Some(Param::Scalar(25.))
                     } else {
-                        Some(0.1)
+                        Some(Param::Scalar(0.1))
                     }
                 },
                 no_skill,
@@ -760,8 +936,8 @@ mod tests {
                 s,
                 HeroClass::Wizard,
                 |i| match i {
-                    7 => Some(15.),
-                    3 => Some(0.3),
+                    7 => Some(Param::Scalar(15.)),
+                    3 => Some(Param::Scalar(0.3)),
                     _ => None,
                 },
                 |_| None,
@@ -824,6 +1000,20 @@ mod tests {
         let first_row = dup[8..17].to_vec();
         dup[17..26].copy_from_slice(&first_row);
         assert!(decode_targets(&dup).is_none());
+
+        assert!(c.healing_curve().unwrap().is_none());
+        let mut curve = [0.0f32; 70];
+        for (i, slot) in curve.iter_mut().enumerate() {
+            *slot = (i as f32 + 1.) * 390.;
+        }
+        c.set_healing_curve(Some(&curve));
+        assert_eq!(c.healing_curve().unwrap(), Some(curve));
+        let hb = c.section(HEALING_TAG).unwrap();
+        assert_eq!(hb.len(), 8 + 70 * 4);
+        assert!(decode_healing_curve(&hb[..hb.len() - 4]).is_none());
+        let mut bad_cell = hb.to_vec();
+        bad_cell[8..12].copy_from_slice(&0.0f32.to_le_bytes());
+        assert!(decode_healing_curve(&bad_cell).is_none());
     }
 
     #[test]
@@ -832,7 +1022,7 @@ mod tests {
         let cull = rule(
             "对被减速或陷入寒冷敌人所造成的伤害提高{c_green}[{ScriptFormula0}*100%]%{/c_green}。",
             HeroClass::DemonHunter,
-            |i| (i == 0).then_some(0.2),
+            |i| (i == 0).then_some(Param::Scalar(0.2)),
             no_skill,
         )
         .unwrap()
@@ -844,7 +1034,7 @@ mod tests {
         let thrill = rule(
             "被你的憎恨值消耗技能命中的敌人其移动速度降低{c_green}[{ScriptFormula0}*100]%{/c_green}，持续{c_green}{ScriptFormula1}{/c_green}秒。",
             HeroClass::DemonHunter,
-            |i| [0.8, 2.].get(usize::from(i)).copied(),
+            |i| [0.8, 2.].get(usize::from(i)).copied().map(Param::Scalar),
             no_skill,
         )
         .unwrap()
@@ -856,7 +1046,7 @@ mod tests {
         let pursuit = rule(
             "每当你击中敌人时，移动速度提高{c_green}[{ScriptFormula0}*100]%{/c_green}，持续{c_green}{ScriptFormula1}{/c_green}秒。",
             HeroClass::DemonHunter,
-            |i| [0.2, 4.].get(usize::from(i)).copied(),
+            |i| [0.2, 4.].get(usize::from(i)).copied().map(Param::Scalar),
             no_skill,
         )
         .unwrap()
@@ -868,7 +1058,7 @@ mod tests {
         let paralysis = rule(
             "闪电法术有{c_green}[{ScriptFormula0}*100]%{/c_green}的几率使所有被击中的目标昏迷{c_green}[{ScriptFormula1}|1|]{/c_green}秒。",
             HeroClass::Wizard,
-            |i| [0.15, 1.5].get(usize::from(i)).copied(),
+            |i| [0.15, 1.5].get(usize::from(i)).copied().map(Param::Scalar),
             no_skill,
         )
         .unwrap()
@@ -880,7 +1070,7 @@ mod tests {
         let flux = rule(
             "受到奥能伤害的敌人减速{c_green}[{ScriptFormula1}*100]%{/c_green}，持续{c_green}{ScriptFormula0}{/c_green}秒。",
             HeroClass::Wizard,
-            |i| [2., 0.8].get(usize::from(i)).copied(),
+            |i| [2., 0.8].get(usize::from(i)).copied().map(Param::Scalar),
             no_skill,
         )
         .unwrap()
@@ -892,7 +1082,7 @@ mod tests {
         let bad_med = rule(
             "当你对一名敌人造成毒性伤害时，其造成的伤害会降低{c_green}[{ScriptFormula0}*100]%{/c_green}，持续{c_green}{ScriptFormula1}{/c_green}秒。",
             HeroClass::WitchDoctor,
-            |i| [0.25, 5.].get(usize::from(i)).copied(),
+            |i| [0.25, 5.].get(usize::from(i)).copied().map(Param::Scalar),
             no_skill,
         )
         .unwrap()
@@ -904,7 +1094,7 @@ mod tests {
         let resolve = rule(
             "你所造成的伤害可使敌人造成的伤害降低{c_green}[{ScriptFormula0}*100]%{/c_green}，持续{c_green}[{ScriptFormula1}]{/c_green}秒。",
             HeroClass::Monk,
-            |i| [0.2, 4.].get(usize::from(i)).copied(),
+            |i| [0.2, 4.].get(usize::from(i)).copied().map(Param::Scalar),
             no_skill,
         )
         .unwrap()
@@ -917,7 +1107,7 @@ mod tests {
         let astral = rule(
             "使你的奥能上限提高 {c_green}{script formula 0}{/c_green} 点，每秒恢复额外 {c_green}[{Script Formula 1}|1|]{/c_green} 点奥能。",
             HeroClass::Wizard,
-            |i| [20., 2.5].get(usize::from(i)).copied(),
+            |i| [20., 2.5].get(usize::from(i)).copied().map(Param::Scalar),
             no_skill,
         )
         .unwrap()
@@ -929,7 +1119,7 @@ mod tests {
         let steady = rule(
             "只要在 {c_green}{script formula 1}{/c_green} 码范围内没有任何敌人，你所造成的所有伤害即可提高 {c_green}[{script formula 0}*100]%{/c_green} 。",
             HeroClass::DemonHunter,
-            |i| [0.2, 10.].get(usize::from(i)).copied(),
+            |i| [0.2, 10.].get(usize::from(i)).copied().map(Param::Scalar),
             no_skill,
         )
         .unwrap()
@@ -941,7 +1131,7 @@ mod tests {
         let harmony = rule(
             "你从物品中获得的单一元素抗性加成的 {c_green}[{Script Formula 2} * 100]%{/c_green} 会转为提高全元素抗性。",
             HeroClass::Monk,
-            |i| (i == 2).then_some(0.4),
+            |i| (i == 2).then_some(Param::Scalar(0.4)),
             no_skill,
         )
         .unwrap()
@@ -953,7 +1143,7 @@ mod tests {
         let hold = rule(
             "你无法躲闪，但格挡几率提高 {c_green}{Script Formula 1}%{/c_green} 。",
             HeroClass::Crusader,
-            |i| (i == 1).then_some(30.),
+            |i| (i == 1).then_some(Param::Scalar(30.)),
             no_skill,
         )
         .unwrap()
@@ -965,7 +1155,7 @@ mod tests {
         let rigor = rule(
             "毒性技能还会使敌人的速度降低 {c_green}[{Script Formula 0}*100]%{/c_green} ，攻击速度降低 {c_green}[{Script Formula 2}*100]%{/c_green} ，持续 {c_green}[{Script Formula 1}]{/c_green} 秒。",
             HeroClass::Necromancer,
-            |i| [0.3, 5., 0.3].get(usize::from(i)).copied(),
+            |i| [0.3, 5., 0.3].get(usize::from(i)).copied().map(Param::Scalar),
             no_skill,
         )
         .unwrap()
@@ -977,7 +1167,7 @@ mod tests {
         assert!(rule(
             "毒性技能还会使敌人的速度降低 {c_green}[{Script Formula 0}*100]%{/c_green} ，攻击速度降低 {c_green}[{Script Formula 2}*100]%{/c_green} ，持续 {c_green}[{Script Formula 1}]{/c_green} 秒。",
             HeroClass::Necromancer,
-            |i| [0.3, 5., 0.2].get(usize::from(i)).copied(),
+            |i| [0.3, 5., 0.2].get(usize::from(i)).copied().map(Param::Scalar),
             no_skill,
         )
         .is_none());
@@ -994,7 +1184,7 @@ mod tests {
         let (ts_rule, ts_tgts) = rule(
             "惩罚、盾牌猛击和祝福之盾的伤害提高 {c_green}[{Script Formula 0} * 100]%{/c_green} 。\n\n盾闪的冷却时间缩短 {c_green}[{Script Formula 1} * 100]%{/c_green} 。",
             HeroClass::Crusader,
-            |i| [0.2, 0.3].get(usize::from(i)).copied(),
+            |i| [0.2, 0.3].get(usize::from(i)).copied().map(Param::Scalar),
             |name| skills.get(name).copied(),
         )
         .unwrap();
@@ -1009,14 +1199,14 @@ mod tests {
         assert!(rule(
             "惩罚、盾牌猛击和祝福之盾的伤害提高 {c_green}[{Script Formula 0} * 100]%{/c_green} 。\n\n盾闪的冷却时间缩短 {c_green}[{Script Formula 1} * 100]%{/c_green} 。",
             HeroClass::Crusader,
-            |i| [0.2, 0.3].get(usize::from(i)).copied(),
+            |i| [0.2, 0.3].get(usize::from(i)).copied().map(Param::Scalar),
             |name| (name != "盾闪").then(|| skills.get(name).copied()).flatten(),
         )
         .is_none());
         let (cotd_rule, cotd_tgts) = rule(
             "号令骸骨的精魂消耗和号令傀儡的冷却时间降低 {c_green}[{Script Formula 0}*100]%{/c_green} 。",
             HeroClass::Necromancer,
-            |i| (i == 0).then_some(0.3),
+            |i| (i == 0).then_some(Param::Scalar(0.3)),
             |name| skills.get(name).copied(),
         )
         .unwrap();
@@ -1025,5 +1215,42 @@ mod tests {
             (Kind::SkillCostAndCooldown, 0.3, 0.)
         );
         assert_eq!(cotd_tgts, vec![(0, 453801), (1, 451537)]);
+
+        // Healing-curve templates require HealingCoeff and reject plain scalars.
+        let trans = rule(
+            "你所消耗的每1点内力，都可为你恢复 {c_green}[{Script Formula 0}]{/c_green} 点生命值。\n\n治疗量的加成为生命球治疗加成的 {c_green}[{Script Formula 1}|1| * 100]%{/c_green} 。",
+            HeroClass::Monk,
+            |i| match i {
+                0 => Some(Param::HealingCoeff(0.0008)),
+                1 => Some(Param::Scalar(0.004)),
+                _ => None,
+            },
+            no_skill,
+        )
+        .unwrap()
+        .0;
+        assert_eq!(
+            (trans.kind, trans.value, trans.secondary),
+            (Kind::ResourceSpentHeal, 0.0008, 0.004)
+        );
+        assert!(rule(
+            "每当你成功格挡时，都可获得 {c_green}{Script Formula 0}{/c_green} 点生命值。",
+            HeroClass::Crusader,
+            |i| (i == 0).then_some(Param::Scalar(0.03)),
+            no_skill,
+        )
+        .is_none());
+        let renewal = rule(
+            "每当你成功格挡时，都可获得 {c_green}{Script Formula 0}{/c_green} 点生命值。",
+            HeroClass::Crusader,
+            |i| (i == 0).then_some(Param::HealingCoeff(0.03)),
+            no_skill,
+        )
+        .unwrap()
+        .0;
+        assert_eq!(
+            (renewal.kind, renewal.value, renewal.secondary),
+            (Kind::BlockHeal, 0.03, 0.)
+        );
     }
 }
