@@ -124,6 +124,9 @@ pub(crate) fn verify_quest_rooms(
             || model
                 .aftermath_map(n.plan.world_sno, n.plan.level_area_sno)
                 .is_some()
+            || model
+                .quest_cave_map(n.plan.world_sno, n.plan.level_area_sno)
+                .is_some()
     }) {
         let id = &node.plan.id;
         let valid = world.read_area(id).is_ok_and(|area| {

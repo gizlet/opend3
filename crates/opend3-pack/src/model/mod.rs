@@ -22,6 +22,7 @@ pub mod items;
 pub mod passives;
 pub mod powers;
 pub mod primary;
+mod quest_cave;
 mod quest_floor;
 mod quest_grid;
 pub mod quests;
@@ -59,6 +60,7 @@ pub struct ActInfo {
 pub struct DataModel {
     pub acts: Vec<ActInfo>,
     aftermaths: Vec<aftermath::Aftermath>,
+    quest_caves: Vec<quest_cave::QuestCave>,
     quest_floors: BTreeMap<(i32, i32), quest_floor::QuestFloor>,
     pub scenes: SceneIndex,
     pub worlds: HashMap<i32, WorldRecord>,
@@ -224,6 +226,7 @@ impl DataModel {
             inferred_pairs,
             quest_floors: BTreeMap::new(),
             aftermaths: vec![],
+            quest_caves: vec![],
             names,
             level_areas: HashMap::new(),
             idf: HashMap::new(),
@@ -239,6 +242,7 @@ impl DataModel {
         model.idf = model.token_idf();
         model.quest_floors = quest_floor::discover(arc, &model);
         model.aftermaths = aftermath::discover(arc, &model);
+        model.quest_caves = quest_cave::discover(arc, &model);
         model
     }
 

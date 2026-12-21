@@ -358,6 +358,9 @@ impl DataModel {
         if let Some(plan) = self.aftermath_map(world, la) {
             return Some(plan.clone());
         }
+        if let Some(plan) = self.quest_cave_map(world, la) {
+            return Some(plan.clone());
+        }
         if let Some(f) = self.quest_floors.get(&(world, la)) {
             return Some(f.plan.clone());
         }
