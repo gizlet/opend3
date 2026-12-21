@@ -1168,7 +1168,7 @@ impl SkillEffect {
             Self::MeleeCone { .. }
                 | Self::Dash { .. }
                 | Self::CrowdControl { .. }
-                | Self::Projectile { count: 1, .. }
+                | Self::Projectile { .. }
         )
     }
 
@@ -1241,8 +1241,7 @@ pub struct WeaponHit {
 
 impl WeaponHit {
     pub fn valid(self) -> bool {
-        // Same supported numeric interval as the existing formula evaluator.
-        self.formula < 64 && (0.25..=12.).contains(&self.coefficient)
+        self.formula < 64 && (0.25..=150.).contains(&self.coefficient)
     }
 }
 
