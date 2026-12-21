@@ -268,6 +268,8 @@ pub struct HeroSim {
     pub dash_hit_ids: Vec<u32>,
     /// First-hit gain belongs to the active dash, independent of later skill changes.
     dash_first_hit: Option<f32>,
+    dash_element: Option<usize>,
+    dash_hatred_spender: bool,
     /// Nintendo Switch right-stick dodge roll state (evasive roll with i-frames).
     pub dodge_timer: f32,
     pub dodge_cd: f32,
@@ -276,6 +278,8 @@ pub struct HeroSim {
     pub buff_dmg_bonus: f32,
     pub buff_armor_bonus: f32,
     pub buff_speed_bonus: f32,
+    pub hit_speed_timer: f32,
+    pub hit_speed_bonus: f32,
     pub potion_cd: f32,
     pub hit_flash: f32,
     pub invuln_timer: f32,
@@ -343,6 +347,8 @@ impl HeroSim {
             dash_knockback: 5.5,
             dash_hit_ids: Vec::new(),
             dash_first_hit: None,
+            dash_element: None,
+            dash_hatred_spender: false,
             dodge_timer: 0.0,
             dodge_cd: 0.0,
             dodge_dir: [1.0, 0.0],
@@ -350,6 +356,8 @@ impl HeroSim {
             buff_dmg_bonus: 0.0,
             buff_armor_bonus: 0.0,
             buff_speed_bonus: 0.0,
+            hit_speed_timer: 0.0,
+            hit_speed_bonus: 0.0,
             potion_cd: 0.0,
             hit_flash: 0.0,
             invuln_timer: 0.0,
@@ -389,6 +397,8 @@ impl HeroSim {
         self.buff_dmg_bonus = 0.0;
         self.buff_armor_bonus = 0.0;
         self.buff_speed_bonus = 0.0;
+        self.hit_speed_timer = 0.0;
+        self.hit_speed_bonus = 0.0;
         self.shield_hp = 0.0;
         self.state = AnimState::Idle;
         self.state_time = 0.0;
@@ -755,6 +765,10 @@ impl HeroSim {
         self.crit_damage = s.crit_damage;
         self.life_on_hit = s.life_on_hit;
         self.move_speed_mult = s.move_speed_mult;
+        if s.passives.hit_move_speed.is_none() {
+            self.hit_speed_timer = 0.0;
+            self.hit_speed_bonus = 0.0;
+        }
         self.refresh_resource_limit();
         self.xp_next = xp_for_level(self.level, exp_table);
     }
@@ -865,6 +879,8 @@ impl HeroSim {
     fn end_dash(&mut self) {
         self.dash_timer = 0.;
         self.dash_first_hit = None;
+        self.dash_element = None;
+        self.dash_hatred_spender = false;
         self.dash_hit_ids.clear();
     }
 
@@ -1027,6 +1043,8 @@ pub struct MonsterSim {
     pub blind_timer: f32,
     pub chill_timer: f32,
     pub immobilize_timer: f32,
+    pub weaken_timer: f32,
+    pub weaken_frac: f32,
     pub behavior: MonsterBehavior,
     pub is_skeleton: bool,
     pub behavior_cd: f32,
@@ -1041,6 +1059,15 @@ pub struct MonsterSim {
 }
 
 impl MonsterSim {
+    #[inline]
+    fn outgoing_damage(&self) -> f32 {
+        if self.weaken_timer > 0. {
+            self.damage * (1. - self.weaken_frac).clamp(0., 1.)
+        } else {
+            self.damage
+        }
+    }
+
     fn can_separate(&self) -> bool {
         self.immobilize_timer <= 0. && !self.behavior.is_fixed()
     }
@@ -1210,11 +1237,31 @@ struct VolleyGain {
     spent: AtomicBool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct HitMeta {
+    crit_bonus: f32,
+    element: Option<usize>,
+    hatred_spender: bool,
+}
+
+fn cast_meta(hero: &HeroSim, spec: &SkillSpec, rune: u8, crit_bonus: f32) -> HitMeta {
+    let hatred_spender = hero.class == HeroClass::DemonHunter
+        && !hero.uses_discipline(spec)
+        && (spec.cast_delta(rune) < 0. || spec.resource_per_sec > 0.);
+    HitMeta {
+        crit_bonus,
+        element: spec.element(rune),
+        hatred_spender,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ProjectileSim {
     first_hit: Option<Arc<VolleyGain>>,
     /// Hero skill critical chance captured at cast time.
     pub crit_bonus: f32,
+    pub element: Option<usize>,
+    pub hatred_spender: bool,
     pub source: Option<MonsterSource>,
     pub id: u32,
     pub pos: [f32; 3],
@@ -1233,6 +1280,8 @@ pub struct ProjectileSim {
 pub struct HazardZoneSim {
     /// Hero skill critical chance captured at cast time.
     pub crit_bonus: f32,
+    pub element: Option<usize>,
+    pub hatred_spender: bool,
     pub pos: [f32; 3],
     pub radius: f32,
     pub damage: f32,
@@ -1252,6 +1301,8 @@ pub struct HazardZoneSim {
 pub struct SummonSim {
     /// Hero skill critical chance captured at cast time.
     pub crit_bonus: f32,
+    pub element: Option<usize>,
+    pub hatred_spender: bool,
     pub id: u32,
     pub owner_class: HeroClass,
     pub pos: [f32; 3],
@@ -2052,6 +2103,8 @@ impl CombatWorld {
             blind_timer: 0.0,
             chill_timer: 0.0,
             immobilize_timer: 0.0,
+            weaken_timer: 0.0,
+            weaken_frac: 0.0,
             behavior: st.behavior,
             monster_type: st.monster_type,
             is_skeleton: st.is_skeleton,
@@ -2179,6 +2232,8 @@ impl CombatWorld {
             blind_timer: 0.0,
             chill_timer: 0.0,
             immobilize_timer: 0.0,
+            weaken_timer: 0.0,
+            weaken_frac: 0.0,
             behavior: MonsterBehavior::Melee,
             monster_type: None,
             is_skeleton: id.contains("skeleton"),
@@ -2290,6 +2345,8 @@ impl CombatWorld {
             blind_timer: 0.0,
             chill_timer: 0.0,
             immobilize_timer: 0.0,
+            weaken_timer: 0.0,
+            weaken_frac: 0.0,
             behavior: MonsterBehavior::Goblin,
             monster_type: None,
             is_skeleton: false,
@@ -2769,6 +2826,12 @@ impl CombatWorld {
                 self.hero.shield_hp = 0.0;
             }
         }
+        if self.hero.hit_speed_timer > 0.0 {
+            self.hero.hit_speed_timer = (self.hero.hit_speed_timer - dt).max(0.0);
+            if self.hero.hit_speed_timer <= 0.0 {
+                self.hero.hit_speed_bonus = 0.0;
+            }
+        }
         if let Some((sk, rem)) = self.hero.shrine_buff {
             let next = rem - dt;
             self.hero.shrine_buff = if next > 0.0 { Some((sk, next)) } else { None };
@@ -2941,9 +3004,14 @@ impl CombatWorld {
             }
             let dmg = self.hero_effective_damage() * self.hero.dash_dmg_mult;
             let kb = self.hero.dash_knockback;
+            let dash_meta = HitMeta {
+                crit_bonus: self.hero.dash_crit_bonus,
+                element: self.hero.dash_element,
+                hatred_spender: self.hero.dash_hatred_spender,
+            };
             for (i, id) in hits {
                 self.hero.dash_hit_ids.push(id);
-                self.damage_with_skill_crit(i, dmg, dir, kb, false, self.hero.dash_crit_bonus);
+                self.damage_with_meta(i, dmg, dir, kb, false, dash_meta);
                 if let Some(gain) = self.hero.dash_first_hit.take() {
                     self.hero.fury = (self.hero.fury + gain).min(self.hero.max_fury);
                 }
@@ -3012,8 +3080,16 @@ impl CombatWorld {
                         } else {
                             0.0
                         };
+                    let hit_spd = if self.hero.hit_speed_timer > 0.0 {
+                        self.hero.hit_speed_bonus
+                    } else {
+                        0.0
+                    };
                     let spd = HERO_BASE_SPEED
-                        * (self.hero.move_speed_mult + self.hero.buff_speed_bonus + shrine_spd)
+                        * (self.hero.move_speed_mult
+                            + self.hero.buff_speed_bonus
+                            + hit_spd
+                            + shrine_spd)
                         * move_speed_mult;
                     slide_move(&self.nav, &mut self.hero.pos, mx, my, spd, dt);
                     self.hero.yaw = my.atan2(mx);
@@ -3035,17 +3111,16 @@ impl CombatWorld {
                         .skill_damage_mult(&self.hero.skills[1], rune, dmg_mult);
                     let dmg = self.hero_effective_damage() * mult;
                     let targets = self.monsters_in_radius(hpos, eff_range);
+                    let ch_meta = cast_meta(
+                        &self.hero,
+                        &self.hero.skills[1],
+                        rune,
+                        self.hero.bonuses(&self.hero.skills[1]).crit_pct * 0.01,
+                    );
                     for idx in targets {
                         let mp = self.monsters[idx].pos;
                         let (dx, dy) = norm_xy(mp[0] - hpos[0], mp[1] - hpos[1]);
-                        self.damage_with_skill_crit(
-                            idx,
-                            dmg,
-                            [dx, dy],
-                            1.4,
-                            false,
-                            self.hero.bonuses(&self.hero.skills[1]).crit_pct * 0.01,
-                        );
+                        self.damage_with_meta(idx, dmg, [dx, dy], 1.4, false, ch_meta);
                     }
                     self.damage_props_in_radius(hpos, eff_range);
                 }
@@ -3104,8 +3179,13 @@ impl CombatWorld {
             } else {
                 0.0
             };
+            let hit_spd = if self.hero.hit_speed_timer > 0.0 {
+                self.hero.hit_speed_bonus
+            } else {
+                0.0
+            };
             let spd = HERO_BASE_SPEED
-                * (self.hero.move_speed_mult + self.hero.buff_speed_bonus + shrine_spd)
+                * (self.hero.move_speed_mult + self.hero.buff_speed_bonus + hit_spd + shrine_spd)
                     .clamp(0.8, 2.05);
             let moved = slide_move(&self.nav, &mut self.hero.pos, mx, my, spd, dt);
             self.hero.yaw = my.atan2(mx);
@@ -3289,6 +3369,7 @@ impl CombatWorld {
     fn fire_skill_effect(&mut self, spec: &SkillSpec, rune: u8, first_hit: Option<f32>) -> bool {
         let bonuses = self.hero.bonuses(spec);
         let crit_bonus = bonuses.crit_pct * 0.01;
+        let meta = cast_meta(&self.hero, spec, rune, crit_bonus);
         let hpos = self.hero.pos;
         let fx = self.hero.yaw.cos();
         let fy = self.hero.yaw.sin();
@@ -3337,7 +3418,7 @@ impl CombatWorld {
                     hit_any |= first_hit.is_none()
                         || (target.is_alive() && target.behavior != MonsterBehavior::Destructible);
                     let (dx, dy) = norm_xy(mp[0] - hpos[0], mp[1] - hpos[1]);
-                    self.damage_with_skill_crit(i, dmg, [dx, dy], knockback, true, crit_bonus);
+                    self.damage_with_meta(i, dmg, [dx, dy], knockback, true, meta);
                 }
                 self.damage_props_in_radius(ring_pos, eff_range * 0.72);
                 hit_any
@@ -3380,6 +3461,8 @@ impl CombatWorld {
                     self.projectiles.push(ProjectileSim {
                         first_hit: volley.clone(),
                         crit_bonus,
+                        element: meta.element,
+                        hatred_spender: meta.hatred_spender,
                         source: None,
                         id,
                         pos: [hpos[0] + dx * 2.4, hpos[1] + dy * 2.4, hpos[2] + 3.8],
@@ -3440,6 +3523,8 @@ impl CombatWorld {
                 let eff_radius = radius * r_rad;
                 self.hazards.push(HazardZoneSim {
                     crit_bonus,
+                    element: meta.element,
+                    hatred_spender: meta.hatred_spender,
                     pos: target_pos,
                     radius: eff_radius,
                     damage: self.hero_effective_damage() * mult,
@@ -3470,6 +3555,8 @@ impl CombatWorld {
                 self.hero.dash_timer = duration;
                 self.hero.dash_dmg_mult = self.hero.skill_damage_mult(spec, rune, dmg_mult);
                 self.hero.dash_crit_bonus = crit_bonus;
+                self.hero.dash_element = meta.element;
+                self.hero.dash_hatred_spender = meta.hatred_spender;
                 self.hero.dash_knockback = knockback;
                 if invuln {
                     self.hero.invuln_timer = self.hero.invuln_timer.max(duration + 0.12);
@@ -3536,13 +3623,13 @@ impl CombatWorld {
                     }
                     let mp = self.monsters[idx].pos;
                     let (dx, dy) = norm_xy(mp[0] - hpos[0], mp[1] - hpos[1]);
-                    self.damage_with_skill_crit(
+                    self.damage_with_meta(
                         idx,
                         dmg,
                         [dx, dy],
                         if pull { 0.0 } else { 2.5 },
                         true,
-                        crit_bonus,
+                        meta,
                     );
                 }
                 self.damage_props_in_radius(hpos, eff_range);
@@ -3588,6 +3675,8 @@ impl CombatWorld {
                     let id = self.alloc_id();
                     self.summons.push(SummonSim {
                         crit_bonus,
+                        element: meta.element,
+                        hatred_spender: meta.hatred_spender,
                         id,
                         owner_class: self.hero.class,
                         pos: sp,
@@ -3648,7 +3737,11 @@ impl CombatWorld {
                         p.dir,
                         p.color,
                         m.pos,
-                        p.crit_bonus,
+                        HitMeta {
+                            crit_bonus: p.crit_bonus,
+                            element: p.element,
+                            hatred_spender: p.hatred_spender,
+                        },
                         p.first_hit.clone(),
                     ));
                     if !p.pierce {
@@ -3666,7 +3759,7 @@ impl CombatWorld {
         for (pos, rad) in prop_hits {
             self.damage_props_in_radius(pos, rad + 1.0);
         }
-        for (idx, dmg, dir, col, pos, bonus, first_hit) in hits {
+        for (idx, dmg, dir, col, pos, meta, first_hit) in hits {
             // A prior impact in this very batch (or its splash) can kill the
             // same target. Claim the credit only for a live monster at impact.
             let target = &self.monsters[idx];
@@ -3680,7 +3773,7 @@ impl CombatWorld {
                     self.hero.fury = (self.hero.fury + gain.amount).min(self.hero.max_fury);
                 }
             }
-            self.damage_with_skill_crit(idx, dmg, dir, 1.8, false, bonus);
+            self.damage_with_meta(idx, dmg, dir, 1.8, false, meta);
             self.spawn_ring(pos, 0.8, 3.8, [col[0], col[1], col[2], 0.72], 0.16);
         }
     }
@@ -3766,7 +3859,7 @@ impl CombatWorld {
     }
 
     fn step_hazards(&mut self, dt: f32) {
-        let mut monster_hits: Vec<(usize, f32, f32, f32)> = Vec::new();
+        let mut monster_hits: Vec<(usize, f32, f32, HitMeta)> = Vec::new();
         let mut hero_dmg = 0.0f32;
         let mut rings = Vec::new();
         let hpos = self.hero.pos;
@@ -3841,7 +3934,16 @@ impl CombatWorld {
                             && dist2_xy([m.pos[0], m.pos[1]], [hz.pos[0], hz.pos[1]])
                                 <= (hz.radius + m.radius).powi(2)
                         {
-                            monster_hits.push((i, dmg, hz.slow_frac, hz.crit_bonus));
+                            monster_hits.push((
+                                i,
+                                dmg,
+                                hz.slow_frac,
+                                HitMeta {
+                                    crit_bonus: hz.crit_bonus,
+                                    element: hz.element,
+                                    hatred_spender: hz.hatred_spender,
+                                },
+                            ));
                         }
                     }
                 }
@@ -3854,14 +3956,14 @@ impl CombatWorld {
         for (pos, r0, r1, col, dur) in rings {
             self.spawn_ring(pos, r0, r1, col, dur);
         }
-        for (idx, dmg, slow, bonus) in monster_hits {
+        for (idx, dmg, slow, meta) in monster_hits {
             if slow > 0.0 {
                 if let Some(m) = self.monsters.get_mut(idx) {
                     m.slow_timer = m.slow_timer.max(0.6);
                     m.slow_frac = m.slow_frac.max(slow);
                 }
             }
-            self.damage_with_skill_crit(idx, dmg, [0.0, 0.0], 0.0, false, bonus);
+            self.damage_with_meta(idx, dmg, [0.0, 0.0], 0.0, false, meta);
         }
         if hero_dmg > 0.0 {
             self.apply_resisted_damage_to_hero(hero_dmg);
@@ -3869,7 +3971,7 @@ impl CombatWorld {
     }
 
     fn step_summons(&mut self, dt: f32) {
-        let mut hits: Vec<(usize, f32, [f32; 2], f32)> = Vec::new();
+        let mut hits: Vec<(usize, f32, [f32; 2], HitMeta)> = Vec::new();
         let hpos = self.hero.pos;
         let mut summons = std::mem::take(&mut self.summons);
         for s in &mut summons {
@@ -3891,7 +3993,16 @@ impl CombatWorld {
                         s.state = AnimState::Attack1;
                         s.state_time = 0.0;
                         let (nx, ny) = norm_xy(dx, dy);
-                        hits.push((ti, s.damage, [nx, ny], s.crit_bonus));
+                        hits.push((
+                            ti,
+                            s.damage,
+                            [nx, ny],
+                            HitMeta {
+                                crit_bonus: s.crit_bonus,
+                                element: s.element,
+                                hatred_spender: s.hatred_spender,
+                            },
+                        ));
                     } else if s.state_time > 0.45 {
                         s.state = AnimState::Idle;
                     }
@@ -3917,8 +4028,8 @@ impl CombatWorld {
         }
         summons.retain(|s| s.ttl > 0.0 && s.hp > 0.0);
         self.summons = summons;
-        for (idx, dmg, dir, bonus) in hits {
-            self.damage_with_skill_crit(idx, dmg, dir, 1.0, false, bonus);
+        for (idx, dmg, dir, meta) in hits {
+            self.damage_with_meta(idx, dmg, dir, 1.0, false, meta);
         }
     }
 
@@ -3949,6 +4060,7 @@ impl CombatWorld {
             return 1.;
         }
         self.hero.stats.passives.control(
+            m.slow_timer > 0.,
             m.chill_timer > 0.,
             m.freeze_timer > 0.,
             m.blind_timer > 0.,
@@ -3976,6 +4088,29 @@ impl CombatWorld {
         allow_stagger: bool,
         crit_bonus: f32,
     ) {
+        self.damage_with_meta(
+            idx,
+            raw_dmg,
+            kb_dir,
+            kb_dist,
+            allow_stagger,
+            HitMeta {
+                crit_bonus,
+                ..HitMeta::default()
+            },
+        );
+    }
+
+    fn damage_with_meta(
+        &mut self,
+        idx: usize,
+        raw_dmg: f32,
+        kb_dir: [f32; 2],
+        kb_dist: f32,
+        allow_stagger: bool,
+        meta: HitMeta,
+    ) {
+        let crit_bonus = meta.crit_bonus;
         let Some(target) = self.monsters.get(idx).filter(|m| m.is_alive()) else {
             return;
         };
@@ -4044,6 +4179,7 @@ impl CombatWorld {
         let (kb_dir, kb_dist) = if self.in_proc {
             (kb_dir, kb_dist)
         } else {
+            self.apply_passive_on_hit(idx, &stats, meta);
             self.apply_on_hit_control(idx, &stats, kb_dir, kb_dist)
         };
         // Splash is a separate stat. A Power SNO is never a generic damage proc.
@@ -4209,7 +4345,7 @@ impl CombatWorld {
                     skel,
                     expl,
                     gob,
-                    m.damage,
+                    m.outgoing_damage(),
                 )
             } else {
                 if allow_stagger && !fixed && !m.is_elite && !gob && m.state != AnimState::Attack1 {
@@ -4217,7 +4353,17 @@ impl CombatWorld {
                     m.state_time = 0.0;
                 }
                 (
-                    m.id, m.pos, false, 0, m.is_elite, m.is_boss, None, skel, expl, gob, m.damage,
+                    m.id,
+                    m.pos,
+                    false,
+                    0,
+                    m.is_elite,
+                    m.is_boss,
+                    None,
+                    skel,
+                    expl,
+                    gob,
+                    m.outgoing_damage(),
                 )
             }
         };
@@ -4346,6 +4492,8 @@ impl CombatWorld {
                 let radius = death.map_or(10.5, |s| s.range);
                 self.hazards.push(HazardZoneSim {
                     crit_bonus: 0.,
+                    element: None,
+                    hatred_spender: false,
                     pos: mpos,
                     radius,
                     damage: death
@@ -4433,6 +4581,49 @@ impl CombatWorld {
         }
         if pickup_pressed {
             self.try_pickup_nearest_item(14.0);
+        }
+    }
+
+    fn apply_passive_on_hit(&mut self, idx: usize, stats: &DerivedStats, meta: HitMeta) {
+        if self.monsters[idx].behavior == MonsterBehavior::Destructible {
+            return;
+        }
+        let passives = stats.passives;
+        if self.hero.is_alive() {
+            if let Some((bonus, dur)) = passives.hit_move_speed {
+                self.hero.hit_speed_bonus = bonus;
+                self.hero.hit_speed_timer = self.hero.hit_speed_timer.max(dur);
+            }
+        }
+        let stun_dur = passives
+            .lightning_stun
+            .filter(|&(chance, _)| meta.element == Some(2) && self.next_f32() < chance)
+            .map(|(_, dur)| dur);
+        let m = &mut self.monsters[idx];
+        if let Some(dur) = stun_dur {
+            m.stun_timer = m.stun_timer.max(dur);
+        }
+        if meta.hatred_spender {
+            if let Some((frac, dur)) = passives.hatred_spender_slow {
+                m.slow_timer = m.slow_timer.max(dur);
+                m.slow_frac = m.slow_frac.max(frac);
+            }
+        }
+        if meta.element == Some(5) {
+            if let Some((frac, dur)) = passives.arcane_slow {
+                m.slow_timer = m.slow_timer.max(dur);
+                m.slow_frac = m.slow_frac.max(frac);
+            }
+        }
+        if meta.element == Some(4) {
+            if let Some((frac, dur)) = passives.poison_weaken {
+                m.weaken_timer = m.weaken_timer.max(dur);
+                m.weaken_frac = m.weaken_frac.max(frac);
+            }
+        }
+        if let Some((frac, dur)) = passives.damage_weaken {
+            m.weaken_timer = m.weaken_timer.max(dur);
+            m.weaken_frac = m.weaken_frac.max(frac);
         }
     }
 
@@ -4527,6 +4718,10 @@ impl CombatWorld {
             m.slow_timer = (m.slow_timer - dt).max(0.0);
             if m.slow_timer <= 0.0 {
                 m.slow_frac = 0.0;
+            }
+            m.weaken_timer = (m.weaken_timer - dt).max(0.0);
+            if m.weaken_timer <= 0.0 {
+                m.weaken_frac = 0.0;
             }
             if m.is_elite && !m.affixes.is_empty() {
                 m.affix_cd = (m.affix_cd - dt).max(0.0);
@@ -4715,7 +4910,8 @@ impl CombatWorld {
                             if dist2_xy([hpos[0], hpos[1]], [m.pos[0], m.pos[1]])
                                 <= (tg.radius + HERO_RADIUS).powi(2)
                             {
-                                hero_hits.push((m.damage * tg.params.scale(1.45), source));
+                                hero_hits
+                                    .push((m.outgoing_damage() * tg.params.scale(1.45), source));
                             }
                         } else if tg.kind == 1 {
                             boss_summon_origins.push(m.pos);
@@ -4723,9 +4919,11 @@ impl CombatWorld {
                         } else if tg.kind == 3 {
                             new_hazards.push(HazardZoneSim {
                                 crit_bonus: 0.,
+                                element: None,
+                                hatred_spender: false,
                                 pos: tg.pos,
                                 radius: tg.radius,
-                                damage: m.damage * tg.params.scale(0.55),
+                                damage: m.outgoing_damage() * tg.params.scale(0.55),
                                 tick: if tg.params.tick > 0. {
                                     tg.params.tick.max(0.033)
                                 } else {
@@ -4752,7 +4950,7 @@ impl CombatWorld {
                                         m.pos[2] + 3.4,
                                     ],
                                     [a.cos(), a.sin()],
-                                    m.damage * tg.params.scale(0.8),
+                                    m.outgoing_damage() * tg.params.scale(0.8),
                                     [1.0, 0.34, 0.22, 0.95],
                                     source,
                                 ));
@@ -4766,7 +4964,8 @@ impl CombatWorld {
                             if dist2_xy([hpos[0], hpos[1]], [tg.pos[0], tg.pos[1]])
                                 <= (tg.radius + HERO_RADIUS).powi(2)
                             {
-                                hero_hits.push((m.damage * tg.params.scale(1.35), source));
+                                hero_hits
+                                    .push((m.outgoing_damage() * tg.params.scale(1.35), source));
                             }
                         }
                         m.boss_special_cd = if !m.is_boss {
@@ -4881,9 +5080,11 @@ impl CombatWorld {
                         EliteAffix::Frozen | EliteAffix::Arcane | EliteAffix::Jailer => {
                             new_hazards.push(HazardZoneSim {
                                 crit_bonus: 0.,
+                                element: None,
+                                hatred_spender: false,
                                 pos: hpos,
                                 radius: if aff == EliteAffix::Frozen { 7.5 } else { 6.2 },
-                                damage: m.damage * 0.65,
+                                damage: m.outgoing_damage() * 0.65,
                                 tick: 0.75,
                                 tick_timer: 0.0,
                                 age: 0.0,
@@ -4900,9 +5101,11 @@ impl CombatWorld {
                         EliteAffix::Molten => {
                             new_hazards.push(HazardZoneSim {
                                 crit_bonus: 0.,
+                                element: None,
+                                hatred_spender: false,
                                 pos: m.pos,
                                 radius: 6.0,
-                                damage: m.damage * 0.45,
+                                damage: m.outgoing_damage() * 0.45,
                                 tick: 0.45,
                                 tick_timer: 0.0,
                                 age: 0.0,
@@ -4949,7 +5152,7 @@ impl CombatWorld {
                         dt,
                     );
                     if d <= m.radius + HERO_RADIUS + 2.2 {
-                        hero_hits.push((m.damage * 1.28, source));
+                        hero_hits.push((m.outgoing_damage() * 1.28, source));
                         m.charge_timer = 0.0;
                     } else if !moved {
                         m.charge_timer = 0.0;
@@ -4967,7 +5170,7 @@ impl CombatWorld {
                             new_enemy_projs.push((
                                 [m.pos[0] + nx * 2.0, m.pos[1] + ny * 2.0, m.pos[2] + 3.4],
                                 [nx, ny],
-                                m.damage * basic.scale(0.92),
+                                m.outgoing_damage() * basic.scale(0.92),
                                 [1.0, 0.34, 0.22, 0.95],
                                 source.for_power(basic),
                             ));
@@ -5007,9 +5210,11 @@ impl CombatWorld {
                         new_rings.push((m.pos, 1.0, 9.5, [1.0, 0.40, 0.10, 0.95], 0.45));
                         new_hazards.push(HazardZoneSim {
                             crit_bonus: 0.,
+                            element: None,
+                            hatred_spender: false,
                             pos: m.pos,
                             radius: 9.5,
-                            damage: m.damage * 1.4,
+                            damage: m.outgoing_damage() * 1.4,
                             tick: 1.0,
                             tick_timer: 0.0,
                             age: 0.0,
@@ -5080,9 +5285,10 @@ impl CombatWorld {
                         // A fixed attacker cannot close a gap during the windup.
                         if d <= m.attack_range + if stationary { 0. } else { 2.8 } {
                             let vamp = m.affixes.contains(&EliteAffix::Vampiric);
-                            hero_hits.push((m.damage * basic.scale(1.), source.for_power(basic)));
+                            let dealt = m.outgoing_damage();
+                            hero_hits.push((dealt * basic.scale(1.), source.for_power(basic)));
                             if vamp {
-                                m.hp = (m.hp + m.damage * 0.6).min(m.max_hp);
+                                m.hp = (m.hp + dealt * 0.6).min(m.max_hp);
                             }
                         }
                     }
@@ -5159,6 +5365,8 @@ impl CombatWorld {
             self.enemy_projectiles.push(ProjectileSim {
                 first_hit: None,
                 crit_bonus: 0.,
+                element: None,
+                hatred_spender: false,
                 source: Some(source),
                 id,
                 pos,
@@ -5262,6 +5470,8 @@ impl CombatWorld {
                     blind_timer: 0.0,
                     chill_timer: 0.0,
                     immobilize_timer: 0.0,
+                    weaken_timer: 0.0,
+                    weaken_frac: 0.0,
                     behavior: MonsterBehavior::Melee,
                     monster_type: stats.monster_type,
                     is_skeleton: stats.is_skeleton,
@@ -6127,6 +6337,8 @@ impl CombatWorld {
                 blind_timer: 0.0,
                 chill_timer: 0.0,
                 immobilize_timer: 0.0,
+                weaken_timer: 0.0,
+                weaken_frac: 0.0,
                 behavior: bh,
                 monster_type: None,
                 is_skeleton: false,
@@ -8885,5 +9097,168 @@ mod tests {
             "goblin loot fountain must drop >= 4 gold piles"
         );
         assert!(world.sound_events.contains(&SoundEvent::GoblinDeath));
+    }
+
+    #[test]
+    fn on_hit_passives_slow_stun_weaken_and_boost_speed_cleanly() {
+        let mut w = CombatWorld::new(flat_nav(40, 40), "test".into(), [45., 45., 0.], None);
+        w.spawn_monster(MonsterStats::default(), 0, [50., 45., 0.], 1, false, None);
+        w.monsters[0].hp = 10_000.;
+        w.monsters[0].max_hp = 10_000.;
+        w.monsters[0].damage = 100.;
+        w.monsters[0].behavior = MonsterBehavior::Melee;
+        // 1. DemonHunter Thrill of the Hunt + Hot Pursuit + Cull the Weak
+        w.hero.class = HeroClass::DemonHunter;
+        w.hero.stats.passives.hatred_spender_slow = Some((0.8, 2.0));
+        w.hero.stats.passives.hit_move_speed = Some((0.2, 4.0));
+        w.damage_with_meta(
+            0,
+            100.,
+            [0.; 2],
+            0.,
+            false,
+            HitMeta {
+                crit_bonus: 0.,
+                element: Some(0),
+                hatred_spender: false,
+            },
+        );
+        assert_eq!(w.monsters[0].slow_timer, 0.);
+        assert_eq!((w.hero.hit_speed_timer, w.hero.hit_speed_bonus), (4.0, 0.2));
+        w.damage_with_meta(
+            0,
+            100.,
+            [0.; 2],
+            0.,
+            false,
+            HitMeta {
+                crit_bonus: 0.,
+                element: Some(0),
+                hatred_spender: true,
+            },
+        );
+        assert_eq!(
+            (w.monsters[0].slow_timer, w.monsters[0].slow_frac),
+            (2.0, 0.8)
+        );
+
+        // 2. Wizard Arcane Slow & Lightning Stun respect exact element
+        w.monsters[0].slow_timer = 0.;
+        w.monsters[0].slow_frac = 0.;
+        w.monsters[0].stun_timer = 0.;
+        w.hero.stats.passives = Default::default();
+        w.hero.stats.passives.arcane_slow = Some((0.8, 2.0));
+        w.hero.stats.passives.lightning_stun = Some((1.0, 1.5));
+        w.damage_with_meta(
+            0,
+            10.,
+            [0.; 2],
+            0.,
+            false,
+            HitMeta {
+                crit_bonus: 0.,
+                element: Some(1), // Fire: neither Arcane nor Lightning
+                hatred_spender: false,
+            },
+        );
+        assert_eq!(w.monsters[0].slow_timer, 0.);
+        assert_eq!(w.monsters[0].stun_timer, 0.);
+        w.damage_with_meta(
+            0,
+            10.,
+            [0.; 2],
+            0.,
+            false,
+            HitMeta {
+                crit_bonus: 0.,
+                element: Some(5), // Arcane
+                hatred_spender: false,
+            },
+        );
+        assert_eq!(
+            (w.monsters[0].slow_timer, w.monsters[0].slow_frac),
+            (2.0, 0.8)
+        );
+        w.damage_with_meta(
+            0,
+            10.,
+            [0.; 2],
+            0.,
+            false,
+            HitMeta {
+                crit_bonus: 0.,
+                element: Some(2), // Lightning
+                hatred_spender: false,
+            },
+        );
+        assert_eq!(w.monsters[0].stun_timer, 1.5);
+
+        // 3. WitchDoctor Bad Medicine (Poison) & Monk Resolve weaken outgoing damage
+        w.hero.stats.passives = Default::default();
+        w.hero.stats.passives.poison_weaken = Some((0.25, 5.0));
+        assert_eq!(w.monsters[0].outgoing_damage(), 100.);
+        w.damage_with_meta(
+            0,
+            10.,
+            [0.; 2],
+            0.,
+            false,
+            HitMeta {
+                crit_bonus: 0.,
+                element: Some(0),
+                hatred_spender: false,
+            },
+        );
+        assert_eq!(w.monsters[0].weaken_timer, 0.);
+        w.damage_with_meta(
+            0,
+            10.,
+            [0.; 2],
+            0.,
+            false,
+            HitMeta {
+                crit_bonus: 0.,
+                element: Some(4), // Poison
+                hatred_spender: false,
+            },
+        );
+        assert_eq!(
+            (w.monsters[0].weaken_timer, w.monsters[0].weaken_frac),
+            (5.0, 0.25)
+        );
+        assert_eq!(w.monsters[0].outgoing_damage(), 75.);
+
+        w.monsters[0].weaken_timer = 0.;
+        w.monsters[0].weaken_frac = 0.;
+        w.hero.stats.passives = Default::default();
+        w.hero.stats.passives.damage_weaken = Some((0.2, 4.0));
+        w.damage_with_meta(
+            0,
+            10.,
+            [0.; 2],
+            0.,
+            false,
+            HitMeta {
+                crit_bonus: 0.,
+                element: Some(0),
+                hatred_spender: false,
+            },
+        );
+        assert_eq!(
+            (w.monsters[0].weaken_timer, w.monsters[0].weaken_frac),
+            (4.0, 0.2)
+        );
+        assert_eq!(w.monsters[0].outgoing_damage(), 80.);
+
+        // Destructibles never trigger Hot Pursuit or debuffs.
+        w.monsters[0].behavior = MonsterBehavior::Destructible;
+        w.monsters[0].weaken_timer = 0.;
+        w.monsters[0].weaken_frac = 0.;
+        w.hero.hit_speed_timer = 0.;
+        w.hero.hit_speed_bonus = 0.;
+        w.hero.stats.passives.hit_move_speed = Some((0.2, 4.0));
+        w.damage_with_meta(0, 10., [0.; 2], 0., false, HitMeta::default());
+        assert_eq!(w.hero.hit_speed_timer, 0.);
+        assert_eq!(w.monsters[0].weaken_timer, 0.);
     }
 }
