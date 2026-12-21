@@ -55,10 +55,20 @@ pub enum Kind {
     BloodIsPower,
     GrislyTribute,
     RigorMortis,
+    SkillGroupAttackSpeed,
+    SkillGroupDamage,
+    SkillGroupDamageAndCooldown,
+    DistantSkillDamage,
+    SkillCastResource,
+    SkillHitManaRegen,
+    SkillGroupCooldown,
+    SkillCostAndCooldown,
+    SkillHitRoot,
+    SkillCastMoveSpeed,
 }
 
 impl Kind {
-    pub const ALL: [Self; 49] = [
+    pub const ALL: [Self; 59] = [
         Self::Reduction,
         Self::Cooldown,
         Self::NonPhysical,
@@ -108,7 +118,37 @@ impl Kind {
         Self::BloodIsPower,
         Self::GrislyTribute,
         Self::RigorMortis,
+        Self::SkillGroupAttackSpeed,
+        Self::SkillGroupDamage,
+        Self::SkillGroupDamageAndCooldown,
+        Self::DistantSkillDamage,
+        Self::SkillCastResource,
+        Self::SkillHitManaRegen,
+        Self::SkillGroupCooldown,
+        Self::SkillCostAndCooldown,
+        Self::SkillHitRoot,
+        Self::SkillCastMoveSpeed,
     ];
+
+    /// Number of distinct target skill groups required in `PSKT` (`0` = untargeted).
+    pub const fn required_groups(self) -> u8 {
+        match self {
+            Self::SkillGroupDamageAndCooldown | Self::SkillCostAndCooldown => 2,
+            Self::SkillGroupAttackSpeed
+            | Self::SkillGroupDamage
+            | Self::DistantSkillDamage
+            | Self::SkillCastResource
+            | Self::SkillHitManaRegen
+            | Self::SkillGroupCooldown
+            | Self::SkillHitRoot
+            | Self::SkillCastMoveSpeed => 1,
+            _ => 0,
+        }
+    }
+
+    pub const fn needs_targets(self) -> bool {
+        self.required_groups() > 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -183,6 +223,26 @@ impl Rule {
             Kind::BloodIsPower => class == HeroClass::Necromancer && v <= 5. && s > 0. && s < 1.,
             Kind::GrislyTribute => class == HeroClass::Necromancer && v <= 5. && s == 0.,
             Kind::RigorMortis => class == HeroClass::Necromancer && v < 1. && s > 0. && s <= 30.,
+            Kind::SkillGroupAttackSpeed => {
+                matches!(class, HeroClass::Crusader | HeroClass::Necromancer) && v <= 5. && s == 0.
+            }
+            Kind::SkillGroupDamage => class == HeroClass::Crusader && v <= 5. && s == 0.,
+            Kind::SkillGroupDamageAndCooldown => {
+                class == HeroClass::Crusader && v <= 5. && s > 0. && s < 1.
+            }
+            Kind::DistantSkillDamage => {
+                class == HeroClass::Barbarian && v <= 5. && s > 0. && s <= 200.
+            }
+            Kind::SkillCastResource => class == HeroClass::Barbarian && v <= 200. && s == 0.,
+            Kind::SkillHitManaRegen => {
+                class == HeroClass::WitchDoctor && v <= 5. && s > 0. && s <= 60.
+            }
+            Kind::SkillGroupCooldown => class == HeroClass::WitchDoctor && v < 1. && s == 0.,
+            Kind::SkillCostAndCooldown => class == HeroClass::Necromancer && v < 1. && s == 0.,
+            Kind::SkillHitRoot => class == HeroClass::Necromancer && v <= 1. && s > 0. && s <= 30.,
+            Kind::SkillCastMoveSpeed => {
+                class == HeroClass::DemonHunter && v <= 2. && s > 0. && s <= 30.
+            }
         }
     }
 
@@ -317,6 +377,17 @@ impl Rule {
             Kind::BloodIsPower => stats.passives.blood_is_power = Some((v, s)),
             Kind::GrislyTribute => stats.passives.minion_loh_pct += v,
             Kind::RigorMortis => stats.passives.rigor_mortis = Some((v, s)),
+            // Skill-targeted passives bind to specific CASC skill SNOs on HeroSim.
+            Kind::SkillGroupAttackSpeed
+            | Kind::SkillGroupDamage
+            | Kind::SkillGroupDamageAndCooldown
+            | Kind::DistantSkillDamage
+            | Kind::SkillCastResource
+            | Kind::SkillHitManaRegen
+            | Kind::SkillGroupCooldown
+            | Kind::SkillCostAndCooldown
+            | Kind::SkillHitRoot
+            | Kind::SkillCastMoveSpeed => {}
         }
     }
 
@@ -402,6 +473,22 @@ impl Rule {
             }
             Kind::GrislyTribute => format!("仆从命中为你恢复 {pct:.1}% 击中回血"),
             Kind::RigorMortis => format!("毒性技能使敌人移速和攻速降低 {pct:.1}%，持续 {s} 秒"),
+            Kind::SkillGroupAttackSpeed => format!("指定技能攻击速度提高 {pct:.1}%"),
+            Kind::SkillGroupDamage => format!("指定技能伤害提高 {pct:.1}%"),
+            Kind::SkillGroupDamageAndCooldown => {
+                format!("指定技能伤害 +{pct:.1}%，盾闪冷却缩短 {:.1}%", s * 100.)
+            }
+            Kind::DistantSkillDamage => format!("指定技能对 {s} 码外敌人伤害 +{pct:.1}%"),
+            Kind::SkillCastResource => format!("触发指定技能时获得 {v} 点怒气"),
+            Kind::SkillHitManaRegen => {
+                format!("指定技能造成伤害时法力恢复 +{pct:.1}%，持续 {s} 秒")
+            }
+            Kind::SkillGroupCooldown => format!("指定技能冷却时间缩短 {pct:.1}%"),
+            Kind::SkillCostAndCooldown => format!("指定技能消耗与冷却降低 {pct:.1}%"),
+            Kind::SkillHitRoot => format!("指定技能有 {pct:.1}% 几率禁锢敌人 {s} 秒"),
+            Kind::SkillCastMoveSpeed => {
+                format!("施放指定技能后移动速度 +{pct:.1}%，持续 {s} 秒")
+            }
         }
     }
 }

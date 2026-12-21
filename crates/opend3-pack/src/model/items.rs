@@ -122,6 +122,7 @@ pub struct Economy {
     pub primary: super::primary::Table,
     pub groups: super::affix_groups::GroupData,
     pub passives: super::passives::Rules,
+    pub passive_targets: super::passives::Targets,
     pub discipline: Option<opend3_sim::combat::Discipline>,
     pub affixes: Vec<AffixData>,
     pub recipes: Vec<RecipeData>,
@@ -898,6 +899,7 @@ pub fn build_economy_with_recipe_rules(
     let mut discipline: Option<opend3_sim::combat::Discipline> = None;
     let mut seen_hunter = false;
     let mut active_refs = BTreeSet::new();
+    let mut active_owners = BTreeMap::new();
     let mut passive_refs = BTreeMap::new();
     let mut runes = super::runes::RuneData::default();
     let rune_text = super::runes::attributes(arc);
@@ -972,11 +974,11 @@ pub fn build_economy_with_recipe_rules(
                         }
                         seen_hunter = true;
                     }
+                    let valid_kit = kit.version
+                        == opend3_formats::skillkit::EXPECTED_SKILLKIT_VERSION
+                        && kit.sno_id == hero.skillkit_sno;
                     for passive in &kit.passives {
-                        let owner = (kit.version
-                            == opend3_formats::skillkit::EXPECTED_SKILLKIT_VERSION
-                            && kit.sno_id == hero.skillkit_sno)
-                            .then_some(cls);
+                        let owner = valid_kit.then_some(cls);
                         passive_refs
                             .entry(passive.power_sno)
                             .and_modify(|slot| *slot = None)
@@ -985,6 +987,11 @@ pub fn build_economy_with_recipe_rules(
                     generators.observe(cls, &kit, hero.skillkit_sno);
                     let starters = cls.build_skills(&HashMap::new());
                     for a in kit.actives {
+                        let owner = valid_kit.then_some(cls);
+                        active_owners
+                            .entry(a.power_sno)
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(owner);
                         if !active_refs.insert(a.power_sno) {
                             // Conflicting class or category references cannot be
                             // represented by a single row keyed by Power SNO.
@@ -1340,8 +1347,15 @@ pub fn build_economy_with_recipe_rules(
     let ambiguous_affixes = duplicate_ids(affix_rows.iter().map(|r| r.hash));
     let (primary, [primary_kits, primary_headers], available) =
         generators.compile(arc, &active_skills, &power_strings);
-    let (passives, [passive_inputs, grant_links]) =
-        super::passives::compile(arc, &passive_refs, &power_strings, &affix_rows, &available);
+    active_owners.retain(|id, _| active_skills.contains_key(id));
+    let (passives, [passive_inputs, grant_links]) = super::passives::compile(
+        arc,
+        &passive_refs,
+        &active_owners,
+        &power_strings,
+        &affix_rows,
+        &available,
+    );
     for row in &affix_rows {
         if is_junk(&row.name) {
             excluded_affixes.add(false, || row.name.clone());
@@ -1630,6 +1644,7 @@ pub fn build_economy_with_recipe_rules(
         primary,
         groups,
         passives: passives.rules,
+        passive_targets: passives.targets,
         discipline,
         affixes,
         recipes,

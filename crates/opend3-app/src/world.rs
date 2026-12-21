@@ -874,6 +874,7 @@ pub(crate) fn run_session(
     let hits = pack.catalog.weapon_hits()?;
     let generators = pack.catalog.primary_gains()?;
     let passive_rules = pack.catalog.passive_rules()?;
+    let passive_targets = pack.catalog.passive_targets()?;
     let mut resource_limits = [0.; 7];
     if !cast_inputs.is_empty() {
         for h in pack.catalog.heroes() {
@@ -908,10 +909,13 @@ pub(crate) fn run_session(
             let mut pools = build_hero_skill_pools(pack, &pnames, &cast_inputs, &elements, &hits);
             let mut known = HashSet::new();
             let mut installed = HashSet::new();
+            let mut installed_targets = HashSet::new();
             for (&class, (skills, passives)) in &mut pools {
                 let mut members = 0;
                 let mut starters = 0;
+                let mut class_active_snos = HashSet::new();
                 for skill in skills {
+                    class_active_snos.insert(skill.power_sno);
                     if let Some(row) = generators.get(&skill.power_sno) {
                         if !row.compatible(class, skill)
                             || !known.insert(skill.power_sno)
@@ -947,6 +951,24 @@ pub(crate) fn run_session(
                             return Err("PSKL inconsistent passive owner".into());
                         }
                         p.rule = Some(rule);
+                        let tgts = passive_targets.get(&p.power_sno);
+                        if rule.kind.needs_targets() {
+                            let Some(list) = tgts else {
+                                return Err("PSKT missing targets for targeted passive".into());
+                            };
+                            let groups_ok = (0..rule.kind.required_groups())
+                                .all(|g| list.iter().any(|&(rg, _)| rg == g));
+                            if list.is_empty()
+                                || !groups_ok
+                                || !list.iter().all(|&(_, id)| class_active_snos.contains(&id))
+                            {
+                                return Err("PSKT invalid target skills for passive".into());
+                            }
+                            installed_targets.insert(p.power_sno);
+                            p.targets = list.clone();
+                        } else if tgts.is_some() {
+                            return Err("PSKT unexpected targets for untargeted passive".into());
+                        }
                     }
                 }
             }
@@ -955,6 +977,9 @@ pub(crate) fn run_session(
             }
             if installed.len() != passive_rules.len() {
                 return Err("PSKL references an unknown passive skill".into());
+            }
+            if installed_targets.len() != passive_targets.len() {
+                return Err("PSKT references an unknown passive skill".into());
             }
             let mut installed_hits = HashSet::new();
             for skill in pools.values().flat_map(|(active, _)| active) {
