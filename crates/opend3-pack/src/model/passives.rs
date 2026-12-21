@@ -58,7 +58,28 @@ fn when_enabled(text: &str) -> Option<&str> {
     if text.len() > 1024 {
         return None;
     }
-    let (gate, arms) = text.split_once('?')?;
+    let trimmed = text.trim();
+    let inner = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .filter(|s| {
+            let mut depth = 0i32;
+            for ch in s.chars() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth < 0 {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            depth == 0
+        })
+        .unwrap_or(trimmed);
+    let (gate, arms) = inner.split_once('?')?;
     let (yes, no) = arms.split_once(':')?;
     let amount = yes.trim();
     let cond: String = gate.chars().filter(|c| !c.is_whitespace()).collect();
@@ -467,6 +488,54 @@ fn rule(
             "获得@点击中回复生命。治疗量提高，数值相当于你的消灭回复生命的%。",
             &[Param::HealingCoeff(v), Param::Scalar(s)],
         ) => (Kind::LeechLifeOnHit, v, s),
+        ("当怒气接近上限时，野蛮人可造成额外%的伤害。", &[Param::Scalar(v)]) => {
+            let Some(Param::Scalar(s)) = lookup(2) else {
+                return None;
+            };
+            (Kind::HighResourceDamage, v, s)
+        }
+        (
+            "当生命值低于%时，所有技能消耗的怒气减少%，消耗怒气恢复的生命值加倍，受到的伤害降低%。",
+            &[Param::Scalar(v), Param::Scalar(c), Param::Scalar(d)],
+        ) if (c - d).abs() < 1e-6 => (Kind::LowHealthFuryGuard, v, c),
+        (
+            "你的僵尸犬、僵尸巨兽以及你自身的生命值提高%。此外，你同一时间只能额外召唤@只僵尸犬。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => {
+            target_groups.push((0, &["召唤僵尸犬"]));
+            target_groups.push((1, &["僵尸巨兽"]));
+            (Kind::PetHealthAndCap, v, s)
+        }
+        (
+            "你的僵尸犬和僵尸巨兽的伤害提高%。此外，你同一时间只能额外召唤@只僵尸犬。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => {
+            target_groups.push((0, &["召唤僵尸犬"]));
+            target_groups.push((1, &["僵尸巨兽"]));
+            (Kind::PetDamageAndCap, v, s)
+        }
+        (
+            "被刀扇、尖刺陷阱、铁蒺藜、手雷以及箭塔击中或造成减速、寒冷效果的敌人，造成的伤害降低%，持续@秒。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => {
+            target_groups.push((0, &["刀扇", "尖刺陷阱", "铁蒺藜", "手雷", "箭塔"]));
+            (Kind::SkillOrChillWeaken, v, s)
+        }
+        (
+            "每当你施放修为法术时，你即可获得“灵光一闪”的效果。当累积@次“灵光一闪”效果时，你的下一个非修为法术可造成额外%的伤害。修为法术包括：{icon:bullet}魔法飞弹{icon:bullet}冲击震波{icon:bullet}幽魂之刃{icon:bullet}电刑",
+            &[Param::Scalar(s), Param::Scalar(v)],
+        ) => (Kind::SignatureEmpower, v, s),
+        (
+            "对敌人造成奥术、冰霜、火焰或闪电伤害时将会使他们从你的攻击中受到的伤害提高%，持续@秒。每种类型伤害可叠加一层效果，最多可叠加@层。武器造成的元素伤害将会累加至元素易伤上。",
+            &[Param::Scalar(v), Param::Scalar(s), Param::Scalar(cap)],
+        ) if (cap - 4.0).abs() < 1e-6 => (Kind::ElementalExposure, v, s),
+        (
+            "使用亡者领域、亡者大军和血魂双分后的@秒内你不会损失生命值。该效果每@秒只能生效一次。",
+            &[Param::Scalar(v), Param::Scalar(s)],
+        ) => {
+            target_groups.push((0, &["亡者领域", "亡者大军", "血魂双分"]));
+            (Kind::SkillCastInvuln, v, s)
+        }
         _ => return None,
     };
     let result = Rule {
@@ -833,6 +902,7 @@ mod tests {
             passive_value(&make("(sLevel > 0) ? 0.25 : 0"), 2),
             Some(0.25)
         );
+        assert_eq!(passive_value(&make("(sLevel ? 1 : 0)"), 2), Some(1.0));
         assert_eq!(casts::script_value(&p, 2, 0), None);
         assert_eq!(passive_value(&p, 3), None);
         p.rune_tags[3].push(p.general_tags[0].clone());
