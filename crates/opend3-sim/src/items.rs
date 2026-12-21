@@ -314,10 +314,17 @@ pub enum AffixKind {
     DisciplineMax = 136,
     /// A validated, group-only ItemPassive Power reference.
     PassiveGrant = 137,
+    DisciplineRegen = 138,
+    FireBonusPct = 139,
+    LightningBonusPct = 140,
+    ColdBonusPct = 141,
+    PoisonBonusPct = 142,
+    ArcaneBonusPct = 143,
+    HolyBonusPct = 144,
 }
 
 impl AffixKind {
-    pub const ALL: [Self; 138] = [
+    pub const ALL: [Self; 145] = [
         Self::Strength,
         Self::Dexterity,
         Self::Intelligence,
@@ -456,6 +463,13 @@ impl AffixKind {
         Self::HolyThorns,
         Self::DisciplineMax,
         Self::PassiveGrant,
+        Self::DisciplineRegen,
+        Self::FireBonusPct,
+        Self::LightningBonusPct,
+        Self::ColdBonusPct,
+        Self::PoisonBonusPct,
+        Self::ArcaneBonusPct,
+        Self::HolyBonusPct,
     ];
 
     pub const fn from_u8(v: u8) -> Option<Self> {
@@ -542,6 +556,7 @@ impl AffixKind {
             Self::ArcanePowerRegen => format!("{value:+.1} 奥能每秒回复"),
             Self::SpiritRegen => format!("{value:+.1} 内力每秒回复"),
             Self::HatredRegen => format!("{value:+.1} 憎恨每秒回复"),
+            Self::DisciplineRegen => format!("{value:+.1} 戒律每秒回复"),
             Self::WrathRegen => format!("{value:+.1} 圣怒每秒回复"),
             Self::ManaOnHit => format!("{value:+.1} 法力击中回复"),
             Self::ManaOnKill => format!("{value:+.1} 法力消灭回复"),
@@ -582,6 +597,12 @@ impl AffixKind {
             Self::PoisonDamagePct => format!("{value:+.1}% 毒素技能伤害"),
             Self::ArcaneDamagePct => format!("{value:+.1}% 奥术技能伤害"),
             Self::HolyDamagePct => format!("{value:+.1}% 神圣技能伤害"),
+            Self::FireBonusPct => format!("{value:+.1}% 火焰伤害"),
+            Self::LightningBonusPct => format!("{value:+.1}% 闪电伤害"),
+            Self::ColdBonusPct => format!("{value:+.1}% 冰霜伤害"),
+            Self::PoisonBonusPct => format!("{value:+.1}% 毒性伤害"),
+            Self::ArcaneBonusPct => format!("{value:+.1}% 奥术伤害"),
+            Self::HolyBonusPct => format!("{value:+.1}% 神圣伤害"),
             Self::FearOnHitPct => format!("{value:+.1}% 恐惧几率"),
             Self::BlindOnHitPct => format!("{value:+.1}% 致盲几率"),
             Self::ChillOnHitPct => format!("{value:+.1}% 冰冷几率"),
@@ -673,6 +694,12 @@ impl AffixKind {
                 | Self::PoisonDamagePct
                 | Self::ArcaneDamagePct
                 | Self::HolyDamagePct
+                | Self::FireBonusPct
+                | Self::LightningBonusPct
+                | Self::ColdBonusPct
+                | Self::PoisonBonusPct
+                | Self::ArcaneBonusPct
+                | Self::HolyBonusPct
                 | Self::FearOnHitPct
                 | Self::BlindOnHitPct
                 | Self::ChillOnHitPct
@@ -834,6 +861,7 @@ impl AffixModifier {
             (158, 2) => K::FuryRegen,
             (158, 3) => K::SpiritRegen,
             (158, 5) => K::HatredRegen,
+            (158, 6) => K::DisciplineRegen,
             (158, 7) => K::WrathRegen,
             (347, 0) => K::ManaOnHit,
             (350, 0) => K::ManaOnKill,
@@ -867,6 +895,12 @@ impl AffixModifier {
             (1132, 4) => K::PoisonReductionPct,
             (1132, 5) => K::ArcaneReductionPct,
             (1132, 6) => K::HolyReductionPct,
+            (243, 1) => K::FireBonusPct,
+            (243, 2) => K::LightningBonusPct,
+            (243, 3) => K::ColdBonusPct,
+            (243, 4) => K::PoisonBonusPct,
+            (243, 5) => K::ArcaneBonusPct,
+            (243, 6) => K::HolyBonusPct,
             (244, 0) => K::PhysicalDamagePct,
             (244, 1) => K::FireDamagePct,
             (244, 2) => K::LightningDamagePct,
@@ -941,6 +975,7 @@ impl AffixModifier {
                     | K::ArcanePowerRegen
                     | K::SpiritRegen
                     | K::HatredRegen
+                    | K::DisciplineRegen
                     | K::WrathRegen
                     | K::ManaOnHit
                     | K::ManaOnKill
@@ -969,6 +1004,12 @@ impl AffixModifier {
                     | K::PoisonDamagePct
                     | K::ArcaneDamagePct
                     | K::HolyDamagePct
+                    | K::FireBonusPct
+                    | K::LightningBonusPct
+                    | K::ColdBonusPct
+                    | K::PoisonBonusPct
+                    | K::ArcaneBonusPct
+                    | K::HolyBonusPct
                     | K::DamageUndeadPct
                     | K::DamageDemonPct
                     | K::DamageBeastPct
@@ -1351,7 +1392,13 @@ impl ItemInstance {
                 }
                 AffixKind::DamagePct
                 | AffixKind::SkillDamagePct
-                | AffixKind::ElementalDamagePct => a.value * 2.0,
+                | AffixKind::ElementalDamagePct
+                | AffixKind::FireBonusPct
+                | AffixKind::LightningBonusPct
+                | AffixKind::ColdBonusPct
+                | AffixKind::PoisonBonusPct
+                | AffixKind::ArcaneBonusPct
+                | AffixKind::HolyBonusPct => a.value * 2.0,
                 AffixKind::AttackSpeedPct => a.value * 3.0,
                 AffixKind::AreaDamagePct | AffixKind::CooldownReductionPct => a.value * 1.5,
                 _ => a.value * 0.5,
@@ -2096,6 +2143,9 @@ pub struct DerivedStats {
     pub resist: [f32; 7],
     pub element_reduction: [f32; 7],
     pub element_damage: [f32; 7],
+    /// Legacy Damage_Type_Percent_Bonus (attr 243, params 1..=6): adds % of
+    /// physical weapon/flat damage as bonus elemental damage.
+    pub element_type_bonus: [f32; 7],
     pub resources: [ResourceStats; 9],
     /// Percent chance on hit to stun / slow the target.
     pub hit_effect: f32,
@@ -2218,6 +2268,8 @@ impl DerivedStats {
         let mut aps_pct = 0.0f32;
         let mut life_pct = 0.0f32;
         let mut ms_pct = 0.0f32;
+        let mut phys_min = 0.0f32;
+        let mut phys_max = 0.0f32;
 
         // Set affixes use the same stat arithmetic, with no item-local base or multiplier.
         let gear = inv
@@ -2340,6 +2392,7 @@ impl DerivedStats {
                     AffixKind::ArcanePowerRegen => s.resources[1].regen += af.value,
                     AffixKind::SpiritRegen => s.resources[3].regen += af.value,
                     AffixKind::HatredRegen => s.resources[5].regen += af.value,
+                    AffixKind::DisciplineRegen => s.resources[6].regen += af.value,
                     AffixKind::WrathRegen => s.resources[7].regen += af.value,
                     AffixKind::ManaOnHit => s.resources[0].on_hit += af.value,
                     AffixKind::ManaOnKill => s.resources[0].on_kill += af.value,
@@ -2380,6 +2433,12 @@ impl DerivedStats {
                     AffixKind::PoisonDamagePct => s.element_damage[4] += af.value,
                     AffixKind::ArcaneDamagePct => s.element_damage[5] += af.value,
                     AffixKind::HolyDamagePct => s.element_damage[6] += af.value,
+                    AffixKind::FireBonusPct => s.element_type_bonus[1] += af.value,
+                    AffixKind::LightningBonusPct => s.element_type_bonus[2] += af.value,
+                    AffixKind::ColdBonusPct => s.element_type_bonus[3] += af.value,
+                    AffixKind::PoisonBonusPct => s.element_type_bonus[4] += af.value,
+                    AffixKind::ArcaneBonusPct => s.element_type_bonus[5] += af.value,
+                    AffixKind::HolyBonusPct => s.element_type_bonus[6] += af.value,
                     // Read the target at cast time, so changing one skill cannot
                     // grant the same modifier to another skill in its slot.
                     AffixKind::PowerDamagePct
@@ -2410,9 +2469,16 @@ impl DerivedStats {
             } else {
                 1.0
             };
+            phys_min += (lo + bonus_dmg) * factor;
+            phys_max += (hi + bonus_dmg) * factor;
             bonus_dmg += element_min.iter().sum::<f32>();
             s.damage_min += (lo + bonus_dmg) * factor;
             s.damage_max += (hi + bonus_dmg + element_delta.iter().sum::<f32>()) * factor;
+        }
+        let elem_bonus = s.element_type_bonus.iter().sum::<f32>().max(0.0) * 0.01;
+        if elem_bonus > 0.0 {
+            s.damage_min += phys_min * elem_bonus;
+            s.damage_max += phys_max.max(phys_min) * elem_bonus;
         }
         if strength_per_gem > 0. {
             // Effects are stored with the item. Only an occupied socket on
@@ -3792,7 +3858,7 @@ mod tests {
     fn bleed_and_defense_tags_preserve_units_targets_and_sources_in_saves() {
         use crate::save::SaveData;
         assert_eq!(AffixKind::from_u8(119), Some(AffixKind::DamageHumanPct));
-        for (attribute, param) in [(700, -1), (243, 1), (1293, 42)] {
+        for (attribute, param) in [(700, -1), (243, 0), (243, 7), (1293, 42)] {
             assert_eq!(AffixModifier::kind_for(attribute, param), None);
         }
         let mut save = SaveData::from_json("{}").unwrap();
@@ -5111,5 +5177,128 @@ mod tests {
         );
         assert!(down.dmg_pct < -20.0);
         assert!(!down.is_net_upgrade());
+    }
+
+    #[test]
+    fn discipline_regen_and_element_type_bonus_preserve_units_and_black_weapon_scaling() {
+        use crate::save::SaveData;
+        assert_eq!(
+            AffixModifier::kind_for(158, 6),
+            Some(AffixKind::DisciplineRegen)
+        );
+        let elem_pairs = [
+            (1, AffixKind::FireBonusPct),
+            (2, AffixKind::LightningBonusPct),
+            (3, AffixKind::ColdBonusPct),
+            (4, AffixKind::PoisonBonusPct),
+            (5, AffixKind::ArcaneBonusPct),
+            (6, AffixKind::HolyBonusPct),
+        ];
+        for (param, kind) in elem_pairs {
+            assert_eq!(AffixModifier::kind_for(243, param), Some(kind));
+            assert!(kind.is_percent());
+            assert_eq!(AffixKind::from_u8(kind as u8), Some(kind));
+            let m = AffixModifier {
+                attribute: 243,
+                param,
+                kind,
+                min: 3.,
+                max: 6.,
+            };
+            assert!(m.is_valid());
+            assert!(m.supports_set_bonus());
+        }
+        assert!(AffixModifier {
+            attribute: 158,
+            param: 6,
+            kind: AffixKind::DisciplineRegen,
+            min: 2.,
+            max: 2.,
+        }
+        .supports_set_bonus());
+        assert_eq!(AffixModifier::kind_for(243, 0), None);
+        assert_eq!(AffixModifier::kind_for(243, 7), None);
+
+        // Compare pure physical ("black") weapon vs weapon with flat elemental damage:
+        // attr 243 must scale only the physical base, never double-dipping flat elemental.
+        let mut inv = Inventory::new();
+        let weapon = ItemInstance {
+            uid: 1,
+            template_id: "black_sword".into(),
+            name: "物理剑".into(),
+            slot: EquipSlot::Weapon,
+            rarity: ItemRarity::Rare,
+            item_level: 10,
+            req_level: 1,
+            app_sno: -1,
+            armor: 0.,
+            dmg_min: 100.,
+            dmg_max: 200.,
+            aps: 1.4,
+            affixes: vec![
+                ItemAffix {
+                    kind: AffixKind::FireBase,
+                    value: 50.,
+                    power_sno: -1,
+                },
+                ItemAffix {
+                    kind: AffixKind::FireDelta,
+                    value: 50.,
+                    power_sno: -1,
+                },
+            ],
+            sell_value: 50,
+            gems: vec![],
+        };
+        inv.equipped[EquipSlot::Weapon as usize] = Some(weapon);
+        let base_stats = DerivedStats::compute(1, &inv, -1);
+        let set_bonuses = [
+            ItemAffix {
+                kind: AffixKind::DisciplineRegen,
+                value: 2.,
+                power_sno: -1,
+            },
+            ItemAffix {
+                kind: AffixKind::FireBonusPct,
+                value: 3.,
+                power_sno: -1,
+            },
+            ItemAffix {
+                kind: AffixKind::ColdBonusPct,
+                value: 3.,
+                power_sno: -1,
+            },
+            ItemAffix {
+                kind: AffixKind::LightningBonusPct,
+                value: 4.,
+                power_sno: -1,
+            },
+        ];
+        let boosted = DerivedStats::compute_with_sets(
+            1,
+            &inv,
+            -1,
+            0,
+            ([10., 8., 8., 9.], [3., 1., 1., 2.]),
+            &set_bonuses,
+            0.,
+        );
+        // 10% total attr 243 applies to physical (100..200) -> (+10..+20), NOT to FireBase/Delta (50..100).
+        assert!((boosted.damage_min - (base_stats.damage_min + 10.)).abs() < 1e-4);
+        assert!((boosted.damage_max - (base_stats.damage_max + 20.)).abs() < 1e-4);
+        // Distinct from attr 244 element_damage skill multipliers (which stay 0).
+        assert_eq!(boosted.element_damage, [0.; 7]);
+        assert_eq!(boosted.element_type_bonus[1], 3.);
+        assert_eq!(boosted.element_type_bonus[2], 4.);
+        assert_eq!(boosted.element_type_bonus[3], 3.);
+        assert_eq!(boosted.resources[6].regen, 2.);
+
+        // SaveData roundtrip preserves DisciplineRegen and all 6 attr 243 kinds.
+        let mut gear = inv.equipped[EquipSlot::Weapon as usize].clone().unwrap();
+        gear.affixes = set_bonuses.to_vec();
+        let mut save = SaveData::from_json("{}").unwrap();
+        save.inventory.bag.push(gear.clone());
+        let rt = SaveData::from_json(&save.to_json()).unwrap();
+        assert_eq!(rt.inventory.bag[0].affixes, gear.affixes);
     }
 }
