@@ -11,32 +11,66 @@ const TAG_HITS: [u8; 4] = *b"WHIT";
 const BYTES: usize = 10;
 pub type HitTable = BTreeMap<i32, [Option<WeaponHit>; 6]>;
 
+fn range_cap_only(action: &str) -> bool {
+    let compact: String = action.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut rest = compact.as_str();
+    while let Some((_, tail)) = rest.split_once("最多") {
+        let Some(after) = tail.strip_prefix("{c_green}{ScriptFormula") else {
+            return false;
+        };
+        let Some((digits, end)) = after.split_once("}{/c_green}码内") else {
+            return false;
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        rest = end;
+    }
+    true
+}
+
 /// A literal percentage expression, directly attached to the weapon term.
 /// Other locales and more complicated expressions need their own evidence.
 fn weapon_term(text: &str) -> Option<u8> {
     let (before, after) = text.split_once("武器伤害")?;
     let (prefix, term) = before.rsplit_once("{c_green}[{Script Formula ")?;
-    // Resource and cooldown headers can have units of time. Only the action
-    // leading up to the term may qualify its delivery. A later stun duration
-    // does not make the initial hit periodic.
+    // Resource and cooldown headers, or trailing charge paragraphs, can carry
+    // per-stack/per-cast text unrelated to the direct hit. Scope those checks
+    // to the damage paragraph while keeping global multi-hit rejections intact.
     let action = prefix.trim_end().rsplit("\n\n").next()?;
+    let after_para = after.split("\n\n").next().unwrap_or(after);
+    let after_sent = after_para.split('。').next().unwrap_or(after_para);
     let ambiguous = |s: &str, markers: &[&str]| markers.iter().any(|m| s.contains(m));
+    let para_per_markers = ["每次", "每层", "每点", "每消耗", "消耗所有"];
+    let para_ambiguous = ambiguous(action, &para_per_markers)
+        || ambiguous(after_sent, &para_per_markers)
+        || (ambiguous(after_para, &para_per_markers) && ambiguous(after_para, &["伤害", "额外"]));
     if !action.ends_with("造成")
         || after.contains("武器伤害")
         || text.contains(char::REPLACEMENT_CHARACTER)
-        || ambiguous(text, &[
-            "引导", "每秒", "每次", "每层", "每点", "每消耗", "消耗所有", "总计", "总共", "一共",
-            "格挡几率", "连续", "第三", "分裂", "重复", "连击", "多次", "逐渐", "额外造成",
-        ])
-        || ambiguous(action, &[
-            "秒", "持续", "延时", "期间", "每", "多段", "一串", "一簇", "两把", "道道", "围绕",
-            "死亡", "被消灭", "几率", "陷阱", "着地时", "四面八方", "震荡", "振荡", "电击附近",
-            "旋转前进", "发射", "触发", "如果", "额外", "再次", "反复", "最多",
-        ])
+        || ambiguous(
+            text,
+            &[
+                "引导", "每秒", "总计", "总共", "一共", "格挡几率", "连续", "第三", "分裂",
+                "重复", "连击", "多次", "逐渐", "额外造成", "弹跳",
+            ],
+        )
+        || para_ambiguous
+        || ambiguous(after, &["伤害提高", "伤害增加", "伤害都会"])
+        || ambiguous(
+            action,
+            &[
+                "秒", "持续", "延时", "期间", "每", "多段", "一串", "一簇", "两把", "道道",
+                "围绕", "死亡", "被消灭", "几率", "陷阱", "着地时", "四面八方", "震荡", "振荡",
+                "电击附近", "旋转前进", "发射", "触发", "如果", "额外", "再次", "反复",
+            ],
+        )
+        || (action.contains("最多") && !range_cap_only(action))
         // Counted volleys and multiple entities may each be assigned a
-        // fraction of a displayed total. Only admit a single summoned weapon.
+        // fraction of a displayed total. Only admit single-entity summons.
         || (action.contains('股') && !action.contains("一股"))
-        || (action.contains("召唤") && !ambiguous(action, &["召唤一把", "召唤一根"]))
+        || (action.contains("召唤")
+            && !ambiguous(action, &["召唤一把", "召唤一根", "召唤骨魂", "召唤碎矛"]))
     {
         return None;
     }
@@ -261,10 +295,27 @@ mod tests {
             bad[offset] = v;
             assert!(decode(&bad).is_none());
         }
-        for val in [f32::NAN, 0., f32::INFINITY, 30.] {
+        for val in [f32::NAN, 0., f32::INFINITY, 200.] {
             let mut bad = raw.to_vec();
             bad[14..].copy_from_slice(&val.to_le_bytes());
             assert!(decode(&bad).is_none());
         }
+        let mut high = raw.to_vec();
+        high[14..].copy_from_slice(&120.0f32.to_le_bytes());
+        assert_eq!(decode(&high).unwrap()[&82][4].unwrap().coefficient, 120.);
+    }
+
+    #[test]
+    fn header_charge_and_range_cap_clauses_do_not_hide_direct_hits() {
+        let charge_header = "{c_gold}冷却时间：{/c_gold}每层充能 12 秒\n\n对敌人造成 {c_green}[{Script Formula 6}*100]%{/c_green} 的武器伤害。";
+        assert_eq!(weapon_term(charge_header), Some(6));
+        let range_cap = "对位于前方最多 {c_green}{Script Formula 14}{/c_green} 码内的敌人造成 {c_green}[{Script Formula 13}*100]%{/c_green} 的武器伤害。";
+        assert_eq!(weapon_term(range_cap), Some(13));
+        let frenzy_base = "奋力挥击造成 {c_green}[{Script Formula 14}*100]%{/c_green} 的武器伤害。每次挥击可使攻击速度提高 15%。";
+        assert_eq!(weapon_term(frenzy_base), Some(14));
+        let frenzy_stack_dmg = "奋力挥击造成 {c_green}[{Script Formula 14}*100]%{/c_green} 的武器伤害。每次狂乱效果可使造成的伤害提高 2.5%。";
+        assert_eq!(weapon_term(frenzy_stack_dmg), None);
+        let bounce = "掷出一个头骨，对敌人造成 {c_green}[{Script Formula 19} * 100]%{/c_green} 的武器伤害，最多可额外弹跳 2 次。";
+        assert_eq!(weapon_term(bounce), None);
     }
 }

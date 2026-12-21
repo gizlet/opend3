@@ -1258,6 +1258,8 @@ fn cast_meta(hero: &HeroSim, spec: &SkillSpec, rune: u8, crit_bonus: f32) -> Hit
 #[derive(Clone, Debug)]
 pub struct ProjectileSim {
     first_hit: Option<Arc<VolleyGain>>,
+    /// Non-zero for multi-projectile hero volleys so each cast hits a target at most once.
+    volley_id: u32,
     /// Hero skill critical chance captured at cast time.
     pub crit_bonus: f32,
     pub element: Option<usize>,
@@ -1369,6 +1371,7 @@ pub struct CombatWorld {
     pub hero: HeroSim,
     pub monsters: Vec<MonsterSim>,
     pub projectiles: Vec<ProjectileSim>,
+    volley_hits: HashMap<u32, Vec<u32>>,
     pub enemy_projectiles: Vec<ProjectileSim>,
     pub hazards: Vec<HazardZoneSim>,
     pub summons: Vec<SummonSim>,
@@ -1461,6 +1464,7 @@ impl CombatWorld {
             hero,
             monsters: Vec::new(),
             projectiles: Vec::new(),
+            volley_hits: HashMap::new(),
             enemy_projectiles: Vec::new(),
             hazards: Vec::new(),
             summons: Vec::new(),
@@ -3448,6 +3452,7 @@ impl CombatWorld {
                         spent: AtomicBool::new(false),
                     })
                 });
+                let volley_id = if n > 1 { self.alloc_id() } else { 0 };
                 for i in 0..n {
                     let frac = if n == 1 {
                         0.0
@@ -3460,6 +3465,7 @@ impl CombatWorld {
                     let id = self.alloc_id();
                     self.projectiles.push(ProjectileSim {
                         first_hit: volley.clone(),
+                        volley_id,
                         crit_bonus,
                         element: meta.element,
                         hatred_spender: meta.hatred_spender,
@@ -3725,12 +3731,20 @@ impl CombatWorld {
             p.remaining_dist -= step;
             let mut keep = p.remaining_dist > 0.0;
             for (i, m) in self.monsters.iter().enumerate() {
-                if !m.is_alive() || p.hit_ids.contains(&m.id) {
+                let volley_hit = p.volley_id != 0
+                    && self
+                        .volley_hits
+                        .get(&p.volley_id)
+                        .is_some_and(|ids| ids.contains(&m.id));
+                if !m.is_alive() || p.hit_ids.contains(&m.id) || volley_hit {
                     continue;
                 }
                 let r = p.radius + m.radius + 0.8;
                 if dist2_xy([p.pos[0], p.pos[1]], [m.pos[0], m.pos[1]]) <= r * r {
                     p.hit_ids.push(m.id);
+                    if p.volley_id != 0 {
+                        self.volley_hits.entry(p.volley_id).or_default().push(m.id);
+                    }
                     hits.push((
                         i,
                         p.damage,
@@ -3756,6 +3770,11 @@ impl CombatWorld {
         }
         let prop_hits: Vec<([f32; 3], f32)> = alive.iter().map(|p| (p.pos, p.radius)).collect();
         self.projectiles = alive;
+        if !self.volley_hits.is_empty() {
+            let live = &self.projectiles;
+            self.volley_hits
+                .retain(|&vid, _| live.iter().any(|p| p.volley_id == vid));
+        }
         for (pos, rad) in prop_hits {
             self.damage_props_in_radius(pos, rad + 1.0);
         }
@@ -5364,6 +5383,7 @@ impl CombatWorld {
             let id = self.alloc_id();
             self.enemy_projectiles.push(ProjectileSim {
                 first_hit: None,
+                volley_id: 0,
                 crit_bonus: 0.,
                 element: None,
                 hatred_spender: false,
@@ -6019,6 +6039,7 @@ impl CombatWorld {
             self.hero
                 .set_class(cls, power_names, &self.exp_table.clone());
             self.projectiles.clear();
+            self.volley_hits.clear();
             self.hazards.clear();
             self.summons.clear();
             self.drops.clear();
@@ -8292,6 +8313,16 @@ mod damage_tests {
             pierce: false,
             homing: false,
         };
+        assert!(skill.weapon_hit(4).is_some());
+        skill.effect = SkillEffect::GroundDot {
+            cast_range: 10.,
+            radius: 5.,
+            dmg_mult: 1.,
+            tick: 0.5,
+            duration: 3.,
+            delay: 0.,
+            slow_frac: 0.,
+        };
         assert!(skill.weapon_hit(4).is_none());
     }
 
@@ -9260,5 +9291,39 @@ mod tests {
         w.damage_with_meta(0, 10., [0.; 2], 0., false, HitMeta::default());
         assert_eq!(w.hero.hit_speed_timer, 0.);
         assert_eq!(w.monsters[0].weaken_timer, 0.);
+    }
+
+    #[test]
+    fn multi_projectile_volley_hits_each_monster_at_most_once() {
+        let mut w = CombatWorld::new(flat_nav(40, 40), "test".into(), [45., 45., 0.], None);
+        w.spawn_monster(MonsterStats::default(), 0, [49., 45., 0.], 1, false, None);
+        w.monsters[0].hp = 10_000.;
+        w.monsters[0].max_hp = 10_000.;
+        w.hero.yaw = 0.;
+        let mut spec = HeroClass::DemonHunter.build_six_skills(&Default::default())[1].clone();
+        spec.effect = SkillEffect::Projectile {
+            count: 5,
+            spread_rad: 0.05,
+            speed: 45.,
+            range: 40.,
+            dmg_mult: 3.6,
+            radius: 3.5,
+            pierce: false,
+            homing: false,
+        };
+        w.hero.skills[1] = spec.clone();
+        w.hero.crit_chance = 0.;
+        let hp_before = w.monsters[0].hp;
+        w.fire_skill_effect(&spec, 0, None);
+        assert_eq!(w.projectiles.len(), 5);
+        for _ in 0..10 {
+            w.step_projectiles(0.05);
+        }
+        let dealt = hp_before - w.monsters[0].hp;
+        let single_max = (w.hero_effective_damage() * 3.6 * 1.12 * 1.15).ceil() + 2.;
+        assert!(
+            dealt > 0. && dealt <= single_max,
+            "volley should hit monster once, dealt={dealt} single_max={single_max}"
+        );
     }
 }
