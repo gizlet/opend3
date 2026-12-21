@@ -2892,8 +2892,9 @@ impl CombatWorld {
             }
             if self.hero.class == HeroClass::DemonHunter {
                 if let Some(d) = &self.hero.discipline_rules {
+                    let regen = (d.regen + self.hero.stats.resources[6].regen).max(0.0);
                     self.hero.discipline =
-                        (self.hero.discipline + d.regen * dt).min(self.hero.discipline_max());
+                        (self.hero.discipline + regen * dt).clamp(0.0, self.hero.discipline_max());
                 }
             }
             self.step_hero(input, dt);
@@ -6625,6 +6626,15 @@ mod damage_tests {
         }
         assert!((w.hero.discipline - 2.).abs() < 0.001);
         assert!((w.hero.fury - 4.).abs() < 0.001);
+        w.hero.stats.resources[6].regen = 2.;
+        for _ in 0..30 {
+            w.step(CombatInput {
+                dt: 1. / 30.,
+                ..Default::default()
+            });
+        }
+        assert!((w.hero.discipline - 5.).abs() < 0.001);
+        w.hero.stats.resources[6].regen = 0.;
         w.hero.discipline = 34.;
         w.hero.stats.resources[6].max = 0.;
         w.hero.refresh_resource_limit();
