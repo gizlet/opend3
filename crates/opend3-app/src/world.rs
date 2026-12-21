@@ -808,10 +808,11 @@ pub(crate) struct Transition {
     pub hero: Option<SaveData>,
 }
 
-fn is_fixed_encounter_site(o: &opend3_sim::story::Objective) -> bool {
+fn is_encounter_floor_site(o: &opend3_sim::story::Objective) -> bool {
     o.kind == opend3_sim::story::ObjectiveKind::KillActor
         && !o.sites.is_empty()
-        && o.approximation.starts_with("marked group for ")
+        && (o.approximation.starts_with("marked group for ")
+            || o.approximation.starts_with("marked encounter for "))
 }
 
 pub fn run_world(source: WorldSource, opts: &Opts) -> Result<(), String> {
@@ -1227,7 +1228,7 @@ pub(crate) fn run_session(
             .flat_map(|q| &q.steps)
             .flat_map(|s| &s.sets)
             .flat_map(|s| &s.objectives)
-            .filter(|o| is_fixed_encounter_site(o))
+            .filter(|o| is_encounter_floor_site(o))
             .map(|o| &o.area)
         {
             let floor = nodes
@@ -1256,6 +1257,17 @@ pub(crate) fn run_session(
             .flat_map(|s| &s.objectives)
             .filter_map(|o| Some((o.area.as_str(), o.scene?)))
             .collect();
+        let site_targets: Vec<_> = story
+            .quests
+            .iter()
+            .filter(|q| opts.act.is_none_or(|a| q.act == a))
+            .flat_map(|q| &q.steps)
+            .flat_map(|s| &s.sets)
+            .flat_map(|s| &s.objectives)
+            .filter(|o| !o.sites.is_empty())
+            .collect();
+        let mut verified_site_objectives = 0usize;
+        let mut verified_sites = 0usize;
         let mut waves = 0usize;
         let mut spawns = 0usize;
         let mut borrowed = 0usize;
@@ -1295,6 +1307,30 @@ pub(crate) fn run_session(
                 .component(sp)
                 .map_err(|e| format!("{}: {e}", n.id))?;
             total_actors += crate::story_test::validate_actors(&component, &n.id, &npcs, &gizmos)?;
+            for obj in site_targets.iter().filter(|o| o.area == n.id) {
+                if n.is_drlg
+                    || obj.kind != opend3_sim::story::ObjectiveKind::KillActor
+                    || obj.sites.len() != obj.needed as usize
+                {
+                    return Err(format!("{}: invalid quest sites for {}", n.id, obj.target));
+                }
+                for &pos in &obj.sites {
+                    if !pos.into_iter().all(f32::is_finite)
+                        || !component.contains(pos)
+                        || !meta
+                            .nav
+                            .height_at(pos[0], pos[1])
+                            .is_some_and(|h| (h - pos[2]).abs() <= 0.001)
+                    {
+                        return Err(format!(
+                            "{}: unreachable or ungrounded quest site {} at {:?}",
+                            n.id, obj.target, pos
+                        ));
+                    }
+                    verified_sites += 1;
+                }
+                verified_site_objectives += 1;
+            }
             for portal in &meta.portals {
                 if !component.contains(portal.pos)
                     || find_nearby_portal(&meta.portals, portal.pos, 17.5)
@@ -1376,8 +1412,11 @@ pub(crate) fn run_session(
         if scenes != scene_targets.len() {
             return Err("missing area for quest scene".into());
         }
+        if verified_site_objectives != site_targets.len() {
+            return Err("missing area for quest sites".into());
+        }
         println!(
-            "PASS --test-world-graph | walked={} portals={total_portals} actors={total_actors} triggers={active_zones}/{available_zones} ambient_waves={waves} borrowed={borrowed} spawned={spawns} kinds={} quest_scenes={scenes} encounter_stairs={walked_stairs}",
+            "PASS --test-world-graph | walked={} portals={total_portals} actors={total_actors} triggers={active_zones}/{available_zones} ambient_waves={waves} borrowed={borrowed} spawned={spawns} kinds={} quest_scenes={scenes} quest_sites={verified_sites} encounter_stairs={walked_stairs}",
             nodes.len(), kinds.len()
         );
         return Ok(());

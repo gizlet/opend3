@@ -134,6 +134,10 @@ pub(super) struct FixedGroup {
     unresolved_sites: bool,
 }
 
+fn site_xy_bits(pos: [f32; 3]) -> [u32; 2] {
+    [pos[0], pos[1]].map(|v| if v == 0. { 0 } else { v.to_bits() })
+}
+
 impl FixedGroup {
     fn add_at(&mut self, source: Option<super::actors::FixedSpawn>, pos: Option<[f32; 3]>) {
         let Some((actor, count, spawner)) =
@@ -169,11 +173,8 @@ impl FixedGroup {
         if self.unresolved_sites || self.sites.len() != self.members.len() {
             return false;
         }
-        !self
-            .sites
-            .iter()
-            .enumerate()
-            .any(|(i, p)| self.sites[..i].contains(p))
+        let mut seen = BTreeSet::new();
+        self.sites.iter().all(|&p| seen.insert(site_xy_bits(p)))
     }
 }
 
@@ -183,8 +184,7 @@ pub(super) type FixedGroups = HashMap<i32, BTreeMap<String, FixedGroup>>;
 /// A candidate dungeon pool is never a live wave. If a marker set is
 /// unreadable, do not bind a subset of a potentially larger group.
 pub(super) fn fixed_groups(arc: &CascArchive, model: &DataModel, graph: &AreaGraph) -> FixedGroups {
-    use opend3_formats::{markerset::MarkerSet, scene::Scene};
-    use opend3_sim::{NavTile, NavWorld};
+    use opend3_formats::markerset::MarkerSet;
     let mut groups = FixedGroups::new();
     for act in model
         .acts
@@ -212,16 +212,10 @@ pub(super) fn fixed_groups(arc: &CascArchive, model: &DataModel, graph: &AreaGra
             n.act == act.number && !matches!(n.plan.kind, AreaLayoutKind::Stitched { .. })
         }) {
             let mut area = BTreeMap::<i32, FixedGroup>::new();
-            let nav = node
-                .plan
-                .tiles
-                .iter()
-                .try_fold(NavWorld::default(), |mut nav, t| {
-                    let raw = arc.read_sno(t.scene_sno).ok()?;
-                    let scene = Scene::parse(&raw).ok()?;
-                    nav.push_tile(NavTile::from_scene(&scene, t.origin[0], t.origin[1]));
-                    Some(nav)
-                });
+            let nav_spawn = crate::world_build::fixed_nav(arc, model, node);
+            let component = nav_spawn
+                .as_ref()
+                .and_then(|(nav, spawn)| nav.component(*spawn).ok());
             let complete = node.plan.tiles.iter().all(|t| {
                 let Some(sc) = model.scenes.get(t.scene_sno) else {
                     return false;
@@ -234,12 +228,15 @@ pub(super) fn fixed_groups(arc: &CascArchive, model: &DataModel, graph: &AreaGra
                         return false;
                     }
                     for marker in &ms.markers {
-                        let pos = nav.as_ref().and_then(|nav| {
-                            let x = marker.pos[0] + t.origin[0];
-                            let y = marker.pos[1] + t.origin[1];
-                            let height = nav.height_at(x, y)?;
-                            (nav.is_walkable(x, y) && height.is_finite()).then_some([x, y, height])
-                        });
+                        let pos = nav_spawn.as_ref().zip(component.as_ref()).and_then(
+                            |((nav, _), comp)| {
+                                let x = marker.pos[0] + t.origin[0];
+                                let y = marker.pos[1] + t.origin[1];
+                                let height = nav.height_at(x, y)?;
+                                let p = [x, y, height];
+                                (height.is_finite() && comp.contains(p)).then_some(p)
+                            },
+                        );
                         for hash in group_tags(marker).filter(|h| hashes.contains(h)) {
                             area.entry(hash)
                                 .or_default()
@@ -1510,6 +1507,7 @@ impl Builder<'_> {
             // Carry forward the predecessor's location, never an unrelated BFS sibling's.
             let here = incoming.remove(&sp.id).unwrap_or_else(|| context.clone());
             let mut sets = Vec::new();
+            let mut occupied_sites: BTreeSet<(String, [u32; 2])> = BTreeSet::new();
             for set in sp.sets.iter().filter(|set| set.next_step != -2) {
                 let counted = set.objectives.iter().any(|o| o.count > 0);
                 let mut objectives = Vec::new();
@@ -1578,8 +1576,15 @@ impl Builder<'_> {
                             .and_then(|areas| areas.get(&obj.area))
                             .filter(|g| g.complete())
                             .and_then(|group| {
-                                let sites =
-                                    group.sites_complete().then_some(group.sites.as_slice());
+                                let sites = (sp.id >= 0
+                                    && !obj.optional
+                                    && !obj.area.trim().is_empty()
+                                    && group.sites_complete()
+                                    && group.sites.iter().all(|&p| {
+                                        !occupied_sites
+                                            .contains(&(obj.area.clone(), site_xy_bits(p)))
+                                    }))
+                                .then_some(group.sites.as_slice());
                                 let mut counters = group_counters_with_sites(
                                     &obj,
                                     &group.members,
@@ -1593,6 +1598,11 @@ impl Builder<'_> {
                                             .map(|m| m.id.as_str())
                                     },
                                 )?;
+                                if let Some(positions) = sites {
+                                    for &p in positions {
+                                        occupied_sites.insert((obj.area.clone(), site_xy_bits(p)));
+                                    }
+                                }
                                 if group.uses_spawner {
                                     for c in &mut counters {
                                         c.approximation =
@@ -1605,6 +1615,9 @@ impl Builder<'_> {
                             objectives.extend(counters);
                             continue;
                         }
+                    }
+                    for &p in &obj.sites {
+                        occupied_sites.insert((obj.area.clone(), site_xy_bits(p)));
                     }
                     objectives.push(obj);
                 }
@@ -2141,7 +2154,24 @@ mod tests {
             group.add_at(bad, None);
             group.add_at(spawn(1, Some(1), false), None);
             assert!(!group.complete());
+            assert!(!group.sites_complete());
         }
+        let mut distinct = FixedGroup::default();
+        distinct.add_at(spawn(1, Some(1), false), Some([1., 2., 3.]));
+        distinct.add_at(spawn(2, Some(1), false), Some([4., 5., 6.]));
+        assert!(distinct.sites_complete());
+
+        let mut same_xy = FixedGroup::default();
+        same_xy.add_at(spawn(1, Some(1), false), Some([0., 2., 3.]));
+        same_xy.add_at(spawn(2, Some(1), false), Some([-0., 2., 9.]));
+        assert!(same_xy.complete());
+        assert!(!same_xy.sites_complete());
+
+        let mut with_spawner = FixedGroup::default();
+        with_spawner.add_at(spawn(1, Some(1), false), Some([1., 2., 3.]));
+        with_spawner.add_at(spawn(2, Some(1), true), Some([4., 5., 6.]));
+        assert!(with_spawner.complete());
+        assert!(!with_spawner.sites_complete());
     }
 
     #[test]
