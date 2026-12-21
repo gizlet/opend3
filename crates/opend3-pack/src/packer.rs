@@ -532,6 +532,7 @@ pub fn refresh_story<P: AsRef<Path>>(
     catalog.set_affix_groups(&economy.groups);
     catalog.set_passive_rules(&economy.passives);
     catalog.set_passive_targets(&economy.passive_targets);
+    catalog.set_passive_extras(&economy.passive_extras);
     catalog.set_healing_curve(economy.healing_curve.as_ref());
     catalog.set_affixes(&affixes);
     catalog.set_recipes(&recipes);
