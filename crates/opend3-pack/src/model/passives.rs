@@ -84,10 +84,10 @@ fn rule(text: &str, class: HeroClass, lookup: impl Fn(u8) -> Option<f32>) -> Opt
         let next = close
             .strip_prefix("_green}")
             .or_else(|| close.strip_prefix('}'))?;
-        let (field, unit) = if let Some(raw) = term
-            .strip_prefix('[')
-            .and_then(|t| t.strip_suffix("*100]%"))
-        {
+        let (field, unit) = if let Some(raw) = term.strip_prefix('[').and_then(|t| {
+            t.strip_suffix("*100]%")
+                .or_else(|| t.strip_suffix("*100%]%"))
+        }) {
             (raw, '%')
         } else if let Some(raw) = term
             .strip_prefix('[')
@@ -95,6 +95,8 @@ fn rule(text: &str, class: HeroClass, lookup: impl Fn(u8) -> Option<f32>) -> Opt
         {
             // Explicit one-decimal presentation. Keep the unrounded fraction.
             (raw, '~')
+        } else if let Some(raw) = term.strip_prefix('[').and_then(|s| s.strip_suffix("|1|]")) {
+            (raw, '@')
         } else {
             (
                 term.strip_prefix('[')
@@ -156,6 +158,25 @@ fn rule(text: &str, class: HeroClass, lookup: impl Fn(u8) -> Option<f32>) -> Opt
         ("你的主要技能生成额外@点憎恨值。", &[v]) => (Kind::PrimaryHatred, v, 0.),
         ("你的主要技能可额外生成@点愤怒值。使愤怒值上限提高@点。", &[v, s]) => {
             (Kind::PrimaryWrath, v, s)
+        }
+        ("对被减速或陷入寒冷敌人所造成的伤害提高%。", &[v]) => {
+            (Kind::SlowedOrColdTarget, v, 0.)
+        }
+        ("被你的憎恨值消耗技能命中的敌人其移动速度降低%，持续@秒。", &[v, s]) => {
+            (Kind::HatredSpenderSlow, v, s)
+        }
+        ("每当你击中敌人时，移动速度提高%，持续@秒。", &[v, s]) => {
+            (Kind::HitMoveSpeed, v, s)
+        }
+        ("闪电法术有%的几率使所有被击中的目标昏迷@秒。", &[v, s]) => {
+            (Kind::LightningStun, v, s)
+        }
+        ("受到奥能伤害的敌人减速%，持续@秒。", &[v, s]) => (Kind::ArcaneSlow, v, s),
+        ("当你对一名敌人造成毒性伤害时，其造成的伤害会降低%，持续@秒。", &[v, s]) => {
+            (Kind::PoisonWeaken, v, s)
+        }
+        ("你所造成的伤害可使敌人造成的伤害降低%，持续@秒。", &[v, s]) => {
+            (Kind::DamageWeaken, v, s)
         }
         _ => return None,
     };
@@ -502,5 +523,79 @@ mod tests {
             x[40..].copy_from_slice(&i32::to_le_bytes(id));
             assert!(decode(&x).is_none());
         }
+    }
+
+    #[test]
+    fn on_hit_and_cull_templates_parse_exact_zhcn_units() {
+        let cull = rule(
+            "对被减速或陷入寒冷敌人所造成的伤害提高{c_green}[{ScriptFormula0}*100%]%{/c_green}。",
+            HeroClass::DemonHunter,
+            |i| (i == 0).then_some(0.2),
+        )
+        .unwrap();
+        assert_eq!(
+            (cull.kind, cull.value, cull.secondary),
+            (Kind::SlowedOrColdTarget, 0.2, 0.)
+        );
+        let thrill = rule(
+            "被你的憎恨值消耗技能命中的敌人其移动速度降低{c_green}[{ScriptFormula0}*100]%{/c_green}，持续{c_green}{ScriptFormula1}{/c_green}秒。",
+            HeroClass::DemonHunter,
+            |i| [0.8, 2.].get(usize::from(i)).copied(),
+        )
+        .unwrap();
+        assert_eq!(
+            (thrill.kind, thrill.value, thrill.secondary),
+            (Kind::HatredSpenderSlow, 0.8, 2.)
+        );
+        let pursuit = rule(
+            "每当你击中敌人时，移动速度提高{c_green}[{ScriptFormula0}*100]%{/c_green}，持续{c_green}{ScriptFormula1}{/c_green}秒。",
+            HeroClass::DemonHunter,
+            |i| [0.2, 4.].get(usize::from(i)).copied(),
+        )
+        .unwrap();
+        assert_eq!(
+            (pursuit.kind, pursuit.value, pursuit.secondary),
+            (Kind::HitMoveSpeed, 0.2, 4.)
+        );
+        let paralysis = rule(
+            "闪电法术有{c_green}[{ScriptFormula0}*100]%{/c_green}的几率使所有被击中的目标昏迷{c_green}[{ScriptFormula1}|1|]{/c_green}秒。",
+            HeroClass::Wizard,
+            |i| [0.15, 1.5].get(usize::from(i)).copied(),
+        )
+        .unwrap();
+        assert_eq!(
+            (paralysis.kind, paralysis.value, paralysis.secondary),
+            (Kind::LightningStun, 0.15, 1.5)
+        );
+        let flux = rule(
+            "受到奥能伤害的敌人减速{c_green}[{ScriptFormula1}*100]%{/c_green}，持续{c_green}{ScriptFormula0}{/c_green}秒。",
+            HeroClass::Wizard,
+            |i| [2., 0.8].get(usize::from(i)).copied(),
+        )
+        .unwrap();
+        assert_eq!(
+            (flux.kind, flux.value, flux.secondary),
+            (Kind::ArcaneSlow, 0.8, 2.)
+        );
+        let bad_med = rule(
+            "当你对一名敌人造成毒性伤害时，其造成的伤害会降低{c_green}[{ScriptFormula0}*100]%{/c_green}，持续{c_green}{ScriptFormula1}{/c_green}秒。",
+            HeroClass::WitchDoctor,
+            |i| [0.25, 5.].get(usize::from(i)).copied(),
+        )
+        .unwrap();
+        assert_eq!(
+            (bad_med.kind, bad_med.value, bad_med.secondary),
+            (Kind::PoisonWeaken, 0.25, 5.)
+        );
+        let resolve = rule(
+            "你所造成的伤害可使敌人造成的伤害降低{c_green}[{ScriptFormula0}*100]%{/c_green}，持续{c_green}[{ScriptFormula1}]{/c_green}秒。",
+            HeroClass::Monk,
+            |i| [0.2, 4.].get(usize::from(i)).copied(),
+        )
+        .unwrap();
+        assert_eq!(
+            (resolve.kind, resolve.value, resolve.secondary),
+            (Kind::DamageWeaken, 0.2, 4.)
+        );
     }
 }

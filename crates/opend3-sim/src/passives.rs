@@ -26,10 +26,17 @@ pub enum Kind {
     GemStrength,
     PrimaryHatred,
     PrimaryWrath,
+    SlowedOrColdTarget,
+    HatredSpenderSlow,
+    HitMoveSpeed,
+    LightningStun,
+    ArcaneSlow,
+    PoisonWeaken,
+    DamageWeaken,
 }
 
 impl Kind {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 27] = [
         Self::Reduction,
         Self::Cooldown,
         Self::NonPhysical,
@@ -50,6 +57,13 @@ impl Kind {
         Self::GemStrength,
         Self::PrimaryHatred,
         Self::PrimaryWrath,
+        Self::SlowedOrColdTarget,
+        Self::HatredSpenderSlow,
+        Self::HitMoveSpeed,
+        Self::LightningStun,
+        Self::ArcaneSlow,
+        Self::PoisonWeaken,
+        Self::DamageWeaken,
     ];
 }
 
@@ -92,6 +106,15 @@ impl Rule {
             Kind::DisabledTarget => class == HeroClass::Monk && v <= 1. && s == 0.,
             Kind::GemStrength => class == HeroClass::Crusader && v <= 1. && s == 0.,
             Kind::NearbyRegen => class == HeroClass::Necromancer && v <= 1. && s > 0. && s <= 200.,
+            Kind::SlowedOrColdTarget => class == HeroClass::DemonHunter && v <= 1. && s == 0.,
+            Kind::HatredSpenderSlow => {
+                class == HeroClass::DemonHunter && v < 1. && s > 0. && s <= 30.
+            }
+            Kind::HitMoveSpeed => class == HeroClass::DemonHunter && v <= 1. && s > 0. && s <= 30.,
+            Kind::LightningStun => class == HeroClass::Wizard && v <= 1. && s > 0. && s <= 10.,
+            Kind::ArcaneSlow => class == HeroClass::Wizard && v < 1. && s > 0. && s <= 30.,
+            Kind::PoisonWeaken => class == HeroClass::WitchDoctor && v < 1. && s > 0. && s <= 30.,
+            Kind::DamageWeaken => class == HeroClass::Monk && v < 1. && s > 0. && s <= 30.,
         }
     }
 
@@ -146,6 +169,13 @@ impl Rule {
             // Applied before deriving damage and armor from the primary stat.
             Kind::GemStrength => {}
             Kind::NearbyRegen => stats.passives.nearby_regen = Some((s * s, v)),
+            Kind::SlowedOrColdTarget => stats.passives.slowed_or_cold_target = v,
+            Kind::HatredSpenderSlow => stats.passives.hatred_spender_slow = Some((v, s)),
+            Kind::HitMoveSpeed => stats.passives.hit_move_speed = Some((v, s)),
+            Kind::LightningStun => stats.passives.lightning_stun = Some((v, s)),
+            Kind::ArcaneSlow => stats.passives.arcane_slow = Some((v, s)),
+            Kind::PoisonWeaken => stats.passives.poison_weaken = Some((v, s)),
+            Kind::DamageWeaken => stats.passives.damage_weaken = Some((v, s)),
         }
     }
 
@@ -174,6 +204,13 @@ impl Rule {
             Kind::DisabledTarget => format!("对致盲、冰冻或昏迷目标的伤害 +{pct:.1}%"),
             Kind::GemStrength => format!("已装备的每颗镶嵌宝石使力量 +{pct:.1}%"),
             Kind::NearbyRegen => format!("{s} 码内每个敌人使生命回复速度 +{pct:.1}%"),
+            Kind::SlowedOrColdTarget => format!("对减速或寒冷目标的伤害 +{pct:.1}%"),
+            Kind::HatredSpenderSlow => format!("憎恨消耗技能命中使目标减速 {pct:.1}%，持续 {s} 秒"),
+            Kind::HitMoveSpeed => format!("命中敌人后移动速度 +{pct:.1}%，持续 {s} 秒"),
+            Kind::LightningStun => format!("闪电伤害有 {pct:.1}% 几率使目标昏迷 {s} 秒"),
+            Kind::ArcaneSlow => format!("奥术伤害使目标减速 {pct:.1}%，持续 {s} 秒"),
+            Kind::PoisonWeaken => format!("毒素伤害使目标伤害降低 {pct:.1}%，持续 {s} 秒"),
+            Kind::DamageWeaken => format!("造成伤害使目标伤害降低 {pct:.1}%，持续 {s} 秒"),
         }
     }
 }
@@ -198,11 +235,25 @@ pub struct Bonuses {
     pub(crate) nearby_regen: Option<(f32, f32)>,
     cold_target: f32,
     disabled_target: f32,
+    slowed_or_cold_target: f32,
+    pub(crate) hatred_spender_slow: Option<(f32, f32)>,
+    pub(crate) hit_move_speed: Option<(f32, f32)>,
+    pub(crate) lightning_stun: Option<(f32, f32)>,
+    pub(crate) arcane_slow: Option<(f32, f32)>,
+    pub(crate) poison_weaken: Option<(f32, f32)>,
+    pub(crate) damage_weaken: Option<(f32, f32)>,
 }
 
 impl Bonuses {
     /// Multiple statuses in the same condition award the bonus only once.
-    pub(crate) fn control(self, chilled: bool, frozen: bool, blind: bool, stunned: bool) -> f32 {
+    pub(crate) fn control(
+        self,
+        slowed: bool,
+        chilled: bool,
+        frozen: bool,
+        blind: bool,
+        stunned: bool,
+    ) -> f32 {
         let cold = if chilled || frozen {
             self.cold_target
         } else {
@@ -213,7 +264,12 @@ impl Bonuses {
         } else {
             0.
         };
-        (1. + cold) * (1. + disabled)
+        let slowed_or_cold = if slowed || chilled {
+            self.slowed_or_cold_target
+        } else {
+            0.
+        };
+        (1. + cold) * (1. + disabled) * (1. + slowed_or_cold)
     }
     pub fn damage(self, distance_squared: f32, hp: f32, max_hp: f32) -> f32 {
         let mut mult = 1.;
@@ -306,5 +362,61 @@ mod tests {
         assert_eq!(s.passives.damage(400., 75., 100.), 1.);
         assert_eq!(s.passives.damage(400., 75.1, 100.), 1.4);
         assert_eq!(s.passives.damage(400., 75., 0.), 1.);
+    }
+
+    #[test]
+    fn on_hit_and_slowed_passives_enforce_class_bounds_and_control_overlap() {
+        let cases = [
+            (Kind::SlowedOrColdTarget, HeroClass::DemonHunter, 0.2, 0.),
+            (Kind::HatredSpenderSlow, HeroClass::DemonHunter, 0.8, 2.),
+            (Kind::HitMoveSpeed, HeroClass::DemonHunter, 0.2, 4.),
+            (Kind::LightningStun, HeroClass::Wizard, 0.15, 1.5),
+            (Kind::ArcaneSlow, HeroClass::Wizard, 0.8, 2.),
+            (Kind::PoisonWeaken, HeroClass::WitchDoctor, 0.25, 5.),
+            (Kind::DamageWeaken, HeroClass::Monk, 0.2, 4.),
+        ];
+        for (kind, class, value, secondary) in cases {
+            let r = Rule {
+                class,
+                kind,
+                value,
+                secondary,
+                grant: None,
+            };
+            assert!(r.valid(), "{kind:?} should be valid");
+            let wrong = if class == HeroClass::Barbarian {
+                HeroClass::Monk
+            } else {
+                HeroClass::Barbarian
+            };
+            assert!(!Rule { class: wrong, ..r }.valid());
+            assert!(!Rule { value: 0., ..r }.valid());
+            assert!(!Rule { value: 1.5, ..r }.valid());
+            if secondary == 0. {
+                assert!(!Rule { secondary: 1., ..r }.valid());
+            } else {
+                assert!(!Rule { secondary: 0., ..r }.valid());
+                assert!(!Rule {
+                    secondary: 31.,
+                    ..r
+                }
+                .valid());
+            }
+        }
+        let mut s = DerivedStats::default();
+        Rule {
+            class: HeroClass::DemonHunter,
+            kind: Kind::SlowedOrColdTarget,
+            value: 0.2,
+            secondary: 0.,
+            grant: None,
+        }
+        .apply(&mut s);
+        assert_eq!(s.passives.control(false, false, false, false, false), 1.);
+        assert_eq!(s.passives.control(true, false, false, false, false), 1.2);
+        assert_eq!(s.passives.control(false, true, false, false, false), 1.2);
+        // Overlapping slowed + chilled grants the Cull the Weak bonus only once.
+        assert_eq!(s.passives.control(true, true, false, false, false), 1.2);
+        assert_eq!(s.passives.control(false, false, true, true, true), 1.);
     }
 }
