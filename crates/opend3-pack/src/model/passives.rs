@@ -105,7 +105,14 @@ fn rule(text: &str, class: HeroClass, lookup: impl Fn(u8) -> Option<f32>) -> Opt
                 '@',
             )
         };
-        let number = field.strip_prefix("{ScriptFormula")?.strip_suffix('}')?;
+        let number = field
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .and_then(|s| {
+                let prefix = "ScriptFormula";
+                (s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix))
+                    .then(|| &s[prefix.len()..])
+            })?;
         if !number.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
@@ -177,6 +184,38 @@ fn rule(text: &str, class: HeroClass, lookup: impl Fn(u8) -> Option<f32>) -> Opt
         }
         ("你所造成的伤害可使敌人造成的伤害降低%，持续@秒。", &[v, s]) => {
             (Kind::DamageWeaken, v, s)
+        }
+        ("使你的奥能上限提高@点，每秒恢复额外@点奥能。", &[v, s]) => {
+            (Kind::ArcaneReserve, v, s)
+        }
+        ("使你造成的所有伤害提高%，但你的护甲值和抗性降低%。", &[v, s]) => {
+            (Kind::GlassCannon, v, s)
+        }
+        ("使你造成的所有伤害提高%，但你的法力值消耗也会提高%。", &[v, s]) => {
+            (Kind::PierceTheVeil, v, s)
+        }
+        (
+            "法力值上限提高%。并于每秒恢复法力值上限的%。巫医的攻击与防御技能都需要消耗法力值。",
+            &[v, s],
+        ) => (Kind::ManaAttunement, v, s),
+        (
+            "使所有技能的戒律值消耗降低%。使你的护甲值以及对所有伤害的抗性提高%。猎魔人的许多战术或防御技能都需要消耗戒律值。",
+            &[v, s],
+        ) => (Kind::Perfectionist, v, s),
+        ("只要在@码范围内没有任何敌人，你所造成的所有伤害即可提高%。", &[s, v]) => {
+            (Kind::SteadyAim, v, s)
+        }
+        ("怒气生成速度提高%。怒气上限提高@点。野蛮人需要消耗怒气来发起最为强力的攻击。", &[v, s]) => {
+            (Kind::Animosity, v, s)
+        }
+        ("对敌人造成的火焰伤害，可在敌人身上附加燃烧效果，使其受到暴击的几率提高%，持续@秒。", &[v, s]) => {
+            (Kind::FireConflagration, v, s)
+        }
+        ("护甲值提高%，但是每激活一个仆从，护甲值就会降低%。", &[v, s]) => {
+            (Kind::StandAlone, v, s)
+        }
+        ("你从物品中获得的单一元素抗性加成的%会转为提高全元素抗性。", &[v]) => {
+            (Kind::Harmony, v, 0.)
         }
         _ => return None,
     };
@@ -596,6 +635,37 @@ mod tests {
         assert_eq!(
             (resolve.kind, resolve.value, resolve.secondary),
             (Kind::DamageWeaken, 0.2, 4.)
+        );
+        // Case-insensitive script formula tokens + new stat/resource/positional templates
+        let astral = rule(
+            "使你的奥能上限提高 {c_green}{script formula 0}{/c_green} 点，每秒恢复额外 {c_green}[{Script Formula 1}|1|]{/c_green} 点奥能。",
+            HeroClass::Wizard,
+            |i| [20., 2.5].get(usize::from(i)).copied(),
+        )
+        .unwrap();
+        assert_eq!(
+            (astral.kind, astral.value, astral.secondary),
+            (Kind::ArcaneReserve, 20., 2.5)
+        );
+        let steady = rule(
+            "只要在 {c_green}{script formula 1}{/c_green} 码范围内没有任何敌人，你所造成的所有伤害即可提高 {c_green}[{script formula 0}*100]%{/c_green} 。",
+            HeroClass::DemonHunter,
+            |i| [0.2, 10.].get(usize::from(i)).copied(),
+        )
+        .unwrap();
+        assert_eq!(
+            (steady.kind, steady.value, steady.secondary),
+            (Kind::SteadyAim, 0.2, 10.)
+        );
+        let harmony = rule(
+            "你从物品中获得的单一元素抗性加成的 {c_green}[{Script Formula 2} * 100]%{/c_green} 会转为提高全元素抗性。",
+            HeroClass::Monk,
+            |i| (i == 2).then_some(0.4),
+        )
+        .unwrap();
+        assert_eq!(
+            (harmony.kind, harmony.value, harmony.secondary),
+            (Kind::Harmony, 0.4, 0.)
         );
     }
 }
