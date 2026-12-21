@@ -687,7 +687,8 @@ impl HeroSim {
     }
 
     fn discounted_base(&self, spec: &SkillSpec, base: f32) -> f32 {
-        (base - self.bonuses(spec).cost).max(0.)
+        let b = self.bonuses(spec);
+        (base - b.cost).max(0.) * (1. - b.cost_pct.clamp(0., 100.) * 0.01)
     }
 
     pub fn skill_damage_mult(&self, spec: &SkillSpec, rune: u8, fallback: f32) -> f32 {
@@ -884,7 +885,7 @@ impl HeroSim {
             Default::default()
         };
         let base = if delta < 0. {
-            (-delta - bonuses.cost).max(0.)
+            ((-delta - bonuses.cost).max(0.)) * (1. - bonuses.cost_pct.clamp(0., 100.) * 0.01)
         } else {
             0.
         };
@@ -907,7 +908,8 @@ impl HeroSim {
             rune_modifier(rune, spec.color).2
         };
         let cdr = self.stats.cooldown_reduction.clamp(0., 90.) * 0.01;
-        let seconds = (cooldown - bonuses.cooldown).max(0.) * scale * (1. - cdr);
+        let skill_cdr = bonuses.cooldown_pct.clamp(0., 90.) * 0.01;
+        let seconds = (cooldown - bonuses.cooldown).max(0.) * scale * (1. - cdr) * (1. - skill_cdr);
         Some((
             base,
             if slot == 0 {
@@ -9855,5 +9857,41 @@ mod tests {
         w.monsters[0].attack_cd = 1.0;
         w.step_monsters(0.1);
         assert!((w.monsters[0].attack_cd - 0.93).abs() < 1e-4);
+    }
+
+    #[test]
+    fn power_cooldown_pct_and_resource_pct_scale_target_skill_only() {
+        use crate::items::{AffixKind as K, ItemAffix};
+        let mut w = CombatWorld::new(flat_nav(40, 40), "test".into(), [42., 42., 0.], None);
+        let mut spec = w.hero.skills[3].clone();
+        spec.power_sno = 7777;
+        spec.cooldown = 20.;
+        spec.resource_delta = -40.;
+        let mut other = spec.clone();
+        other.power_sno = 7778;
+        w.hero.skills[3] = spec.clone();
+        w.hero.skills[4] = other.clone();
+        w.item_templates.push(test_gear(EquipSlot::Chest));
+        let mut gear = w.catalog_reward(None, ItemRarity::Common).unwrap();
+        gear.affixes.push(ItemAffix {
+            kind: K::PowerCooldownPct,
+            value: 50.,
+            power_sno: 7777,
+        });
+        gear.affixes.push(ItemAffix {
+            kind: K::PowerResourcePct,
+            value: 50.,
+            power_sno: 7777,
+        });
+        w.hero.inventory.equipped[EquipSlot::Chest as usize] = Some(gear);
+        w.hero.recompute_stats(&[]);
+        w.hero.fury = 20.;
+        assert!(w.hero.is_skill_ready(3));
+        assert!(!w.hero.is_skill_ready(4));
+        assert!(w.try_cast_instant_skill(3, false, 0., 0.));
+        assert!((w.hero.fury - 0.).abs() < 1e-4);
+        assert!((w.hero.skill_cds[3] - 10.).abs() < 1e-4);
+        assert!((w.hero.discounted_base(&spec, 20.) - 10.).abs() < 1e-4);
+        assert!((w.hero.discounted_base(&other, 20.) - 20.).abs() < 1e-4);
     }
 }

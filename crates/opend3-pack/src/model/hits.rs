@@ -33,7 +33,11 @@ fn range_cap_only(action: &str) -> bool {
 /// Other locales and more complicated expressions need their own evidence.
 fn weapon_term(text: &str) -> Option<u8> {
     let (before, after) = text.split_once("武器伤害")?;
-    let (prefix, term) = before.rsplit_once("{c_green}[{Script Formula ")?;
+    let (prefix, green_tail) = before.rsplit_once("{c_green}[{")?;
+    let sf_prefix = "Script Formula ";
+    let term = (green_tail.len() > sf_prefix.len()
+        && green_tail[..sf_prefix.len()].eq_ignore_ascii_case(sf_prefix))
+    .then(|| &green_tail[sf_prefix.len()..])?;
     // Resource and cooldown headers, or trailing charge paragraphs, can carry
     // per-stack/per-cast text unrelated to the direct hit. Scope those checks
     // to the damage paragraph while keeping global multi-hit rejections intact.
@@ -87,7 +91,7 @@ fn weapon_term(text: &str) -> Option<u8> {
     let end = suffix
         .strip_prefix("{/c_green}")
         .or_else(|| suffix.strip_prefix("{/c}"))?;
-    (index < 64 && end.trim() == "的").then_some(index)
+    (index < 64 && matches!(end.trim(), "" | "的")).then_some(index)
 }
 
 pub(super) fn compile(
