@@ -524,6 +524,48 @@ impl QuestCheckpoint {
         matched.into_iter().all(|m| m).then_some(progress)
     }
 
+    /// When a previously unresolved alternative set becomes concrete, catalog
+    /// sorting can permute sets within the same step. Realign saved sets only
+    /// when every set has a unique non-empty objective-ID sequence.
+    fn align_reordered_sets(&self, quest: &Quest) -> Option<Self> {
+        if self.step_id < 0 || self.quest_id != quest.id {
+            return None;
+        }
+        let step = quest.reachable_step(self.step_id)?;
+        if step.sets.len() != self.objectives.len() || step.sets.len() < 2 {
+            return None;
+        }
+        let mut target_keys = HashSet::new();
+        let mut by_key: std::collections::HashMap<Vec<i32>, &Vec<(i32, u32)>> =
+            std::collections::HashMap::new();
+        for saved in &self.objectives {
+            if saved.is_empty() {
+                return None;
+            }
+            let key: Vec<i32> = saved.iter().map(|&(id, _)| id).collect();
+            if by_key.insert(key, saved).is_some() {
+                return None;
+            }
+        }
+        let mut reordered = Vec::with_capacity(step.sets.len());
+        let mut moved = false;
+        for (idx, set) in step.sets.iter().enumerate() {
+            let key: Vec<i32> = set.objectives.iter().map(|o| o.id).collect();
+            if key.is_empty() || !target_keys.insert(key.clone()) {
+                return None;
+            }
+            let saved = by_key.remove(&key)?;
+            if saved != &self.objectives[idx] {
+                moved = true;
+            }
+            reordered.push(saved.clone());
+        }
+        moved.then(|| Self {
+            objectives: reordered,
+            ..self.clone()
+        })
+    }
+
     /// Old catalogs used one area-wide counter per source group. Repeated
     /// IDs now mean distinct named actor counters. Only migrate the exact
     /// collapsed ID sequence and discard unverifiable kills in that set.
@@ -779,11 +821,18 @@ impl QuestLog {
             return false;
         }
         let Some(progress) = self.active_quest().and_then(|quest| {
-            checkpoint.validated_progress(quest).or_else(|| {
-                checkpoint
-                    .expand_legacy_groups(quest)?
-                    .validated_progress(quest)
-            })
+            checkpoint
+                .validated_progress(quest)
+                .or_else(|| {
+                    checkpoint
+                        .align_reordered_sets(quest)?
+                        .validated_progress(quest)
+                })
+                .or_else(|| {
+                    checkpoint
+                        .expand_legacy_groups(quest)?
+                        .validated_progress(quest)
+                })
         }) else {
             return false;
         };
@@ -1702,6 +1751,47 @@ mod tests {
             .on_defeats("town", 2, ["guard", "archer"].into_iter())
             .is_some());
         assert_eq!(log.step_id, 11);
+    }
+
+    #[test]
+    fn reordered_sets_migrate_only_when_objective_sequences_are_unique() {
+        let mut data = sample();
+        let mut trig = obj(ObjectiveKind::Trigger, "cave_trig", 1);
+        trig.id = 12;
+        let mut wave = obj(ObjectiveKind::KillCount, "town", 5);
+        wave.id = 20;
+        data.quests[0].steps[0] = step(10, "cave", vec![(11, vec![trig]), (11, vec![wave])]);
+        let mut log = QuestLog::new(data.clone());
+        let swapped = QuestCheckpoint {
+            quest_id: "q1".into(),
+            step_id: 10,
+            objectives: vec![vec![(20, 2)], vec![(12, 0)]],
+            activated_gizmos: vec![],
+        };
+        assert!(log.restore_checkpoint(&swapped, "cave"));
+        assert_eq!(
+            log.checkpoint().unwrap().objectives,
+            [vec![(12, 0)], vec![(20, 2)]]
+        );
+        // Satisfied alternative set is still rejected after realignment.
+        let satisfied = QuestCheckpoint {
+            objectives: vec![vec![(20, 5)], vec![(12, 0)]],
+            ..swapped.clone()
+        };
+        assert!(!log.restore_checkpoint(&satisfied, "cave"));
+        // Duplicate set ID sequences are ambiguous and rejected on reorder.
+        let mut extra = obj(ObjectiveKind::Trigger, "other_trig", 1);
+        extra.id = 12;
+        data.quests[0].steps[0].sets.push(ObjectiveSet {
+            next_step: 11,
+            objectives: vec![extra],
+        });
+        let mut dup_log = QuestLog::new(data);
+        let dup_ck = QuestCheckpoint {
+            objectives: vec![vec![(20, 0)], vec![(12, 0)], vec![(12, 0)]],
+            ..swapped
+        };
+        assert!(!dup_log.restore_checkpoint(&dup_ck, "cave"));
     }
 
     #[test]

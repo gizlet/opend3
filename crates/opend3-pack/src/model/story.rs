@@ -134,7 +134,7 @@ pub(super) struct FixedGroup {
     unresolved_sites: bool,
 }
 
-fn site_xy_bits(pos: [f32; 3]) -> [u32; 2] {
+pub(super) fn site_xy_bits(pos: [f32; 3]) -> [u32; 2] {
     [pos[0], pos[1]].map(|v| if v == 0. { 0 } else { v.to_bits() })
 }
 
@@ -1523,6 +1523,21 @@ impl Builder<'_> {
                         set.next_step,
                     );
                     self.after_battle(plan.sno, sp.id, &mut obj);
+                    if let Some(cave_objs) = self.cave_battle(plan.sno, sp.id, &obj) {
+                        if cave_objs.iter().all(|c| {
+                            c.sites.iter().all(|&p| {
+                                !occupied_sites.contains(&(c.area.clone(), site_xy_bits(p)))
+                            })
+                        }) {
+                            for c in cave_objs {
+                                for &p in &c.sites {
+                                    occupied_sites.insert((c.area.clone(), site_xy_bits(p)));
+                                }
+                                objectives.push(c);
+                            }
+                            continue;
+                        }
+                    }
                     if o.kind == ot::CONDITION
                         && obj.kind == ObjectiveKind::Trigger
                         && obj.conversation < 0

@@ -241,6 +241,9 @@ fn fixed_spawn(model: &DataModel, node: &AreaNode) -> Option<[f32; 2]> {
     if let Some(grid) = &node.quest_grid {
         return Some(grid.start);
     }
+    if let Some(cave) = model.quest_cave(node.plan.world_sno, node.plan.level_area_sno) {
+        return Some(cave.spawn);
+    }
     let plan = &node.plan;
     let wanted: BTreeSet<i32> = model
         .scenes
@@ -420,6 +423,20 @@ fn pack_fixed_area(
             kind: portal_kind::STAIRS_DOWN,
         });
     }
+    if let Some(cave) = model.quest_cave(plan.world_sno, plan.level_area_sno) {
+        let parent = graph
+            .by_level_area(cave.parent_la)
+            .ok_or("missing quest cave parent")?;
+        if !portals.iter().any(|p| p.to_area == parent.plan.id) {
+            portals.push(PackedPortal {
+                from_area: plan.id.clone(),
+                to_area: parent.plan.id.clone(),
+                pos: cave.return_point,
+                label: parent.plan.title.clone(),
+                kind: portal_kind::STAIRS_UP,
+            });
+        }
+    }
     if let Some(floor) = &node.quest_floor {
         // The two fixed landing markers have no authored destinations. The
         // flanking numbered worlds uniquely establish the direction here.
@@ -517,6 +534,9 @@ pub(crate) fn world_nodes(model: &DataModel, graph: &AreaGraph) -> Vec<PackedWor
                 is_outdoor: n.quest_floor.is_none()
                     && model
                         .aftermath_map(n.plan.world_sno, n.plan.level_area_sno)
+                        .is_none()
+                    && model
+                        .quest_cave_map(n.plan.world_sno, n.plan.level_area_sno)
                         .is_none()
                     && matches!(n.plan.kind, AreaLayoutKind::Grid),
                 is_hub: n.plan.is_hub,

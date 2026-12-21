@@ -435,6 +435,13 @@ pub fn build_content(
                 .filter(|r| graph.get(&r.plans[1].id).is_some())
                 .map(|r| r.actor),
         )
+        .chain(
+            model
+                .quest_caves
+                .iter()
+                .filter(|c| graph.get(&c.plan.id).is_some())
+                .flat_map(|c| c.enemies()),
+        )
         .collect();
     let mut actor_cache = HashMap::new();
     let mut weights: Vec<(String, BTreeMap<i32, f32>)> = Vec::new();

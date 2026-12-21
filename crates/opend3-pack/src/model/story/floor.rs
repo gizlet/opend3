@@ -57,6 +57,47 @@ impl Builder<'_> {
         obj.area.clone_from(&node.plan.id);
     }
 
+    pub(super) fn cave_battle(
+        &self,
+        quest: i32,
+        step: i32,
+        obj: &Objective,
+    ) -> Option<Vec<Objective>> {
+        if obj.kind != ObjectiveKind::Trigger
+            || obj.conversation > 0
+            || obj.optional
+            || obj.needed != 1
+        {
+            return None;
+        }
+        let cave = self
+            .model
+            .quest_caves
+            .iter()
+            .find(|c| c.quest == quest && c.fight == step && c.condition == obj.target)?;
+        let node = self.graph.get(&cave.plan.id)?;
+        let mut out = Vec::with_capacity(cave.groups.len());
+        for (actor, sites) in &cave.groups {
+            let monster =
+                self.content.monsters.iter().find(|m| {
+                    m.info.actor_sno == *actor && self.content.conditional.contains(actor)
+                })?;
+            if sites.is_empty() {
+                return None;
+            }
+            out.push(Objective {
+                kind: ObjectiveKind::KillActor,
+                target: monster.id.clone(),
+                area: node.plan.id.clone(),
+                needed: sites.len() as u32,
+                sites: sites.clone(),
+                approximation: format!("marked cave group for {}", cave.condition),
+                ..obj.clone()
+            });
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     pub(super) fn floor_event(
         &mut self,
         quest: i32,
