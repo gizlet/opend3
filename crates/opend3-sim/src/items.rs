@@ -322,10 +322,12 @@ pub enum AffixKind {
     ArcaneBonusPct = 143,
     HolyBonusPct = 144,
     WeaponApsBonus = 145,
+    PowerCooldownPct = 146,
+    PowerResourcePct = 147,
 }
 
 impl AffixKind {
-    pub const ALL: [Self; 146] = [
+    pub const ALL: [Self; 148] = [
         Self::Strength,
         Self::Dexterity,
         Self::Intelligence,
@@ -472,6 +474,8 @@ impl AffixKind {
         Self::ArcaneBonusPct,
         Self::HolyBonusPct,
         Self::WeaponApsBonus,
+        Self::PowerCooldownPct,
+        Self::PowerResourcePct,
     ];
 
     pub const fn from_u8(v: u8) -> Option<Self> {
@@ -613,6 +617,8 @@ impl AffixKind {
             Self::PowerDamagePct => format!("伤害 {value:+.1}%"),
             Self::PowerResourceReduction => format!("消耗降低 {value:.1}"),
             Self::PowerCooldownReduction => format!("冷却缩短 {value:.1} 秒"),
+            Self::PowerCooldownPct => format!("冷却缩短 {value:.1}%"),
+            Self::PowerResourcePct => format!("消耗降低 {value:.1}%"),
             Self::PowerDurationIncrease => format!("持续时间 {value:+.1} 秒"),
             Self::DamageUndeadPct => format!("对亡灵伤害 {value:+.1}%"),
             Self::DamageDemonPct => format!("对恶魔伤害 {value:+.1}%"),
@@ -640,6 +646,8 @@ impl AffixKind {
                 | Self::PowerDamagePct
                 | Self::PowerResourceReduction
                 | Self::PowerCooldownReduction
+                | Self::PowerCooldownPct
+                | Self::PowerResourcePct
                 | Self::PowerDurationIncrease
                 | Self::PowerCritPct
         )
@@ -708,6 +716,8 @@ impl AffixKind {
                 | Self::ChillOnHitPct
                 | Self::ImmobilizeOnHitPct
                 | Self::PowerDamagePct
+                | Self::PowerCooldownPct
+                | Self::PowerResourcePct
                 | Self::PowerCritPct
                 | Self::KnockbackOnHitPct
                 | Self::BleedChancePct
@@ -751,6 +761,7 @@ impl AffixKind {
                 | Self::RootResistPct
                 | Self::FreezeResistPct
                 | Self::StunRootFreezeResistPct => min > 0. && max <= 100.,
+                Self::PowerCooldownPct | Self::PowerResourcePct => min > 0. && max < 100.,
                 Self::BleedMin
                 | Self::ShieldBlockMin
                 | Self::WeaponBleedDamagePct
@@ -845,7 +856,9 @@ impl AffixModifier {
             (1153, -1) => K::WeaponBleedSeconds,
             (1196, 1..) => K::PowerDamagePct,
             (1198, 1..) => K::PowerResourceReduction,
+            (1199, 1..) => K::PowerResourcePct,
             (1200, 1..) => K::PowerCooldownReduction,
+            (1201, 1..) => K::PowerCooldownPct,
             (1202, 1..) => K::PowerDurationIncrease,
             (1203, 1..) => K::PowerCritPct,
             (1208, -1) => K::Strength,
@@ -946,6 +959,7 @@ impl AffixModifier {
                     | K::HolyThorns
                     | K::FuryRegen
                     | K::BlockChancePct
+                    | K::DamageReductionPct
                     | K::GoldFindPct
                     | K::MagicFindPct
                     | K::ExperiencePct
@@ -1029,6 +1043,12 @@ impl AffixModifier {
     pub fn is_valid(&self) -> bool {
         if self.kind == AffixKind::PassiveGrant {
             return self.attribute == 1293 && self.param > 0 && self.min == 1. && self.max == 1.;
+        }
+        if self.kind == AffixKind::DamageReductionPct && self.attribute == 1293 {
+            return self.param > 0
+                && valid_range(self.min, self.max)
+                && self.min > 0.
+                && self.max < 100.;
         }
         Self::kind_for(self.attribute, self.param) == Some(self.kind)
             && self.kind.valid_values(self.min, self.max)
@@ -1130,8 +1150,9 @@ impl SetTier {
             && self.modifiers.iter().all(|m| {
                 m.min > 0.
                     && m.min == m.max
-                    && Self::kind_for(m.attribute, m.param) == Some(m.kind)
-                    && m.kind.valid_values(m.min, m.max)
+                    && ((Self::kind_for(m.attribute, m.param) == Some(m.kind)
+                        && m.kind.valid_values(m.min, m.max))
+                        || (m.kind == AffixKind::DamageReductionPct && m.is_valid()))
                     && m.supports_set_bonus()
             })
     }
@@ -1558,7 +1579,9 @@ pub struct Inventory {
 pub struct SkillBonuses {
     pub damage_pct: f32,
     pub cost: f32,
+    pub cost_pct: f32,
     pub cooldown: f32,
+    pub cooldown_pct: f32,
     pub duration: f32,
     pub crit_pct: f32,
 }
@@ -1652,7 +1675,14 @@ impl Inventory {
             match a.kind {
                 AffixKind::PowerDamagePct => b.damage_pct += a.value,
                 AffixKind::PowerResourceReduction => b.cost += a.value,
+                AffixKind::PowerResourcePct => {
+                    b.cost_pct += (100. - b.cost_pct).max(0.) * a.value.clamp(0., 100.) * 0.01;
+                }
                 AffixKind::PowerCooldownReduction => b.cooldown += a.value,
+                AffixKind::PowerCooldownPct => {
+                    b.cooldown_pct +=
+                        (100. - b.cooldown_pct).max(0.) * a.value.clamp(0., 100.) * 0.01;
+                }
                 AffixKind::PowerDurationIncrease => b.duration += a.value,
                 AffixKind::PowerCritPct => b.crit_pct += a.value,
                 _ => {}
@@ -2452,7 +2482,9 @@ impl DerivedStats {
                     // grant the same modifier to another skill in its slot.
                     AffixKind::PowerDamagePct
                     | AffixKind::PowerResourceReduction
+                    | AffixKind::PowerResourcePct
                     | AffixKind::PowerCooldownReduction
+                    | AffixKind::PowerCooldownPct
                     | AffixKind::PowerDurationIncrease
                     | AffixKind::PowerCritPct => {}
                     // Legacy unparameterized kinds cannot identify a target.

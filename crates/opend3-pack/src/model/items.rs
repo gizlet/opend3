@@ -250,7 +250,12 @@ struct PurePowerTable {
 }
 
 impl PurePowerTable {
-    fn load(arc: &CascArchive, active_skills: &HashMap<i32, SkillSpec>, zh_cn: bool) -> Self {
+    fn load(
+        arc: &CascArchive,
+        active_skills: &HashMap<i32, SkillSpec>,
+        power_strings: &HashMap<String, String>,
+        zh_cn: bool,
+    ) -> Self {
         if !zh_cn {
             return Self::default();
         }
@@ -272,15 +277,20 @@ impl PurePowerTable {
             }
         }
         let mut skills: HashMap<String, Option<i32>> = HashMap::new();
-        for s in active_skills.values() {
-            let name = s.name.trim();
+        for (&sno, s) in active_skills {
+            let name = arc
+                .sno_name(sno)
+                .and_then(|en| power_strings.get(&format!("{}_name", en.to_ascii_lowercase())))
+                .map(String::as_str)
+                .unwrap_or(s.name.as_str())
+                .trim();
             if name.is_empty() {
                 continue;
             }
             skills
                 .entry(name.to_owned())
                 .and_modify(|slot| *slot = None)
-                .or_insert(Some(s.power_sno));
+                .or_insert(Some(sno));
         }
         Self {
             power_descs,
@@ -288,29 +298,15 @@ impl PurePowerTable {
         }
     }
 
-    fn resolve_text(
+    fn resolve_skill_list(
         &self,
-        text: &str,
-        min: f32,
-        max: f32,
+        subject: &str,
+        attribute: i32,
+        kind: AffixKind,
+        lo: f32,
+        hi: f32,
         active_skills: &HashMap<i32, SkillSpec>,
     ) -> Option<Vec<AffixModifier>> {
-        if !min.is_finite() || !max.is_finite() || min <= 0. || min > max {
-            return None;
-        }
-        let clean = text
-            .replace("{c_magic}", "")
-            .replace("{/c_magic}", "")
-            .replace("{c_green}", "")
-            .replace("{/c_green}", "")
-            .replace("{c_gold}", "")
-            .replace("{/c_gold}", "")
-            .replace("{/c}", "")
-            .replace([' ', '\t', '\r', '\n'], "");
-        let body = clean.strip_suffix('。').unwrap_or(&clean);
-        let subject = body
-            .strip_suffix("造成的伤害提高[{VALUE1}*100]%")
-            .or_else(|| body.strip_suffix("的伤害提高[{VALUE1}*100]%"))?;
         if subject.is_empty()
             || [
                 "{",
@@ -318,7 +314,6 @@ impl PurePowerTable {
                 "，",
                 "；",
                 "。",
-                "、",
                 "并且",
                 "同时",
                 "而且",
@@ -338,11 +333,195 @@ impl PurePowerTable {
         {
             return None;
         }
+        let mut names = Vec::new();
+        for part in subject.split('、') {
+            for sub in part.split("以及") {
+                for item in sub.split('和') {
+                    if item.is_empty() {
+                        return None;
+                    }
+                    names.push(item);
+                }
+            }
+        }
+        let mut mods = Vec::with_capacity(names.len());
+        let mut seen = HashSet::new();
+        for name in names {
+            let sno = (*self.skills.get(name)?)?;
+            if !seen.insert(sno) {
+                return None;
+            }
+            let m = AffixModifier {
+                attribute,
+                param: sno,
+                kind,
+                min: lo,
+                max: hi,
+            };
+            if !m.is_valid() || !supports_modifier(&m, active_skills) {
+                return None;
+            }
+            mods.push(m);
+        }
+        (!mods.is_empty()).then_some(mods)
+    }
+
+    fn resolve_text(
+        &self,
+        text: &str,
+        power_sno: i32,
+        min: f32,
+        max: f32,
+        active_skills: &HashMap<i32, SkillSpec>,
+    ) -> Option<Vec<AffixModifier>> {
+        if !min.is_finite() || !max.is_finite() || min <= 0. || min > max {
+            return None;
+        }
+        let clean = text
+            .replace("{c_magic}", "")
+            .replace("{/c_magic}", "")
+            .replace("{c_green}", "")
+            .replace("{/c_green}", "")
+            .replace("{c_gold}", "")
+            .replace("{/c_gold}", "")
+            .replace("{/c}", "")
+            .replace([' ', '\t', '\r', '\n'], "");
+        let body = clean.strip_suffix('。').unwrap_or(&clean);
         let lo = min * 100.;
         let hi = max * 100.;
         if !lo.is_finite() || !hi.is_finite() {
             return None;
         }
+        // Global unconditional single-clause stat powers.
+        match body {
+            "造成的伤害提高[{VALUE1}*100]%" => {
+                let m = AffixModifier {
+                    attribute: 241,
+                    param: -1,
+                    kind: AffixKind::DamagePct,
+                    min: lo,
+                    max: hi,
+                };
+                return m.is_valid().then(|| vec![m]);
+            }
+            "受到的伤害降低[{VALUE1}*100]%" => {
+                let m = AffixModifier {
+                    attribute: 1293,
+                    param: power_sno,
+                    kind: AffixKind::DamageReductionPct,
+                    min: lo,
+                    max: hi,
+                };
+                return m.is_valid().then(|| vec![m]);
+            }
+            "对精英敌人造成的伤害提高[{VALUE1}*100]%" => {
+                let m = AffixModifier {
+                    attribute: 1134,
+                    param: -1,
+                    kind: AffixKind::EliteDamagePct,
+                    min: lo,
+                    max: hi,
+                };
+                return m.is_valid().then(|| vec![m]);
+            }
+            "受到的近战伤害降低[{VALUE1}*100]%" => {
+                let m = AffixModifier {
+                    attribute: 1129,
+                    param: -1,
+                    kind: AffixKind::MeleeReductionPct,
+                    min: lo,
+                    max: hi,
+                };
+                return m.is_valid().then(|| vec![m]);
+            }
+            "+{VALUE1}点全属性" => {
+                let mods: Vec<AffixModifier> = [
+                    (1208, AffixKind::Strength),
+                    (1209, AffixKind::Dexterity),
+                    (1210, AffixKind::Intelligence),
+                    (1211, AffixKind::Vitality),
+                ]
+                .into_iter()
+                .map(|(attribute, kind)| AffixModifier {
+                    attribute,
+                    param: -1,
+                    kind,
+                    min,
+                    max,
+                })
+                .collect();
+                return mods.iter().all(AffixModifier::is_valid).then_some(mods);
+            }
+            _ => {}
+        }
+        // Per-skill flat cooldown reduction in seconds (attr 1200).
+        if let Some(rest) = body.strip_suffix("的冷却时间缩短{VALUE1}秒") {
+            let subject = rest.strip_prefix("使").unwrap_or(rest);
+            return self.resolve_skill_list(
+                subject,
+                1200,
+                AffixKind::PowerCooldownReduction,
+                min,
+                max,
+                active_skills,
+            );
+        }
+        // Per-skill percentage cooldown reduction (attr 1201).
+        if let Some(rest) = body
+            .strip_suffix("的冷却时间缩短[{VALUE1}*100]%")
+            .or_else(|| body.strip_suffix("的冷却时间减少[{VALUE1}*100]%"))
+        {
+            let subject = rest.strip_prefix("使").unwrap_or(rest);
+            return self.resolve_skill_list(
+                subject,
+                1201,
+                AffixKind::PowerCooldownPct,
+                lo,
+                hi,
+                active_skills,
+            );
+        }
+        // Per-skill percentage resource cost reduction (attr 1199).
+        if let Some(rest) = body
+            .strip_suffix("降低[{VALUE1}*100]%")
+            .or_else(|| body.strip_suffix("减少[{VALUE1}*100]%"))
+        {
+            let res_suffixes = [
+                "消耗的愤怒值",
+                "消耗的怒气",
+                "消耗的憎恨值",
+                "消耗的法力值",
+                "消耗的法力",
+                "消耗的内力",
+                "消耗的奥能",
+                "消耗的精魂",
+                "的愤怒值消耗",
+                "的怒气消耗",
+                "的憎恨值消耗",
+                "的法力值消耗",
+                "的法力消耗",
+                "的内力消耗",
+                "的奥能消耗",
+                "的精魂消耗",
+            ];
+            for suf in res_suffixes {
+                if let Some(subj) = rest.strip_suffix(suf) {
+                    let subject = subj.strip_prefix("使").unwrap_or(subj);
+                    return self.resolve_skill_list(
+                        subject,
+                        1199,
+                        AffixKind::PowerResourcePct,
+                        lo,
+                        hi,
+                        active_skills,
+                    );
+                }
+            }
+        }
+        let subject = body
+            .strip_suffix("造成的伤害提高[{VALUE1}*100]%")
+            .or_else(|| body.strip_suffix("的伤害提高[{VALUE1}*100]%"))?;
+        let subject = subject.strip_prefix("使").unwrap_or(subject);
         if let Some(elem) = subject.strip_suffix("技能") {
             let (param, kind) = match elem {
                 "物理" => (0, AffixKind::PhysicalDamagePct),
@@ -363,36 +542,14 @@ impl PurePowerTable {
             };
             return m.is_valid().then(|| vec![m]);
         }
-        let mut names = Vec::new();
-        if let Some((a, b)) = subject.split_once('和') {
-            if b.contains('和') {
-                return None;
-            }
-            names.push(a);
-            names.push(b);
-        } else {
-            names.push(subject);
-        }
-        let mut mods = Vec::with_capacity(names.len());
-        let mut seen = HashSet::new();
-        for name in names {
-            let sno = (*self.skills.get(name)?)?;
-            if !seen.insert(sno) {
-                return None;
-            }
-            let m = AffixModifier {
-                attribute: 1196,
-                param: sno,
-                kind: AffixKind::PowerDamagePct,
-                min: lo,
-                max: hi,
-            };
-            if !m.is_valid() || !supports_modifier(&m, active_skills) {
-                return None;
-            }
-            mods.push(m);
-        }
-        (!mods.is_empty()).then_some(mods)
+        self.resolve_skill_list(
+            subject,
+            1196,
+            AffixKind::PowerDamagePct,
+            lo,
+            hi,
+            active_skills,
+        )
     }
 
     fn expand(
@@ -405,7 +562,7 @@ impl PurePowerTable {
         }
         let (min, max) = spec.range?;
         let text = self.power_descs.get(&spec.param)?;
-        self.resolve_text(text, min, max, active_skills)
+        self.resolve_text(text, spec.param, min, max, active_skills)
     }
 }
 
@@ -481,8 +638,30 @@ fn intrinsic_row(
     .then_some(mods)
 }
 
+#[cfg(test)]
 fn affix_data(row: &AffixRow, legendary_hash: i32) -> Option<AffixData> {
-    let modifiers = row.specs.iter().map(effect).collect::<Option<Vec<_>>>()?;
+    affix_data_with_pure(
+        row,
+        legendary_hash,
+        &HashMap::new(),
+        &PurePowerTable::default(),
+    )
+}
+
+fn affix_data_with_pure(
+    row: &AffixRow,
+    legendary_hash: i32,
+    skills: &HashMap<i32, SkillSpec>,
+    pure: &PurePowerTable,
+) -> Option<AffixData> {
+    let mut modifiers = Vec::new();
+    for spec in &row.specs {
+        if let Some(m) = effect(spec) {
+            modifiers.push(m);
+        } else {
+            modifiers.extend(pure.expand(spec, skills)?);
+        }
+    }
     with_modifiers(row, legendary_hash, modifiers)
 }
 
@@ -569,10 +748,10 @@ fn supports_modifier(m: &AffixModifier, skills: &HashMap<i32, SkillSpec>) -> boo
         AffixKind::PowerDamagePct | AffixKind::PowerCritPct => {
             !matches!(s.effect, SkillEffect::Buff { .. })
         }
-        AffixKind::PowerResourceReduction => {
+        AffixKind::PowerResourceReduction | AffixKind::PowerResourcePct => {
             s.resource_per_sec > 0. || (0..=5).any(|r| s.cast_delta(r) < 0.)
         }
-        AffixKind::PowerCooldownReduction => {
+        AffixKind::PowerCooldownReduction | AffixKind::PowerCooldownPct => {
             !matches!(s.effect, SkillEffect::ChannelAoe { .. })
                 && s.casts
                     .iter()
@@ -978,7 +1157,7 @@ pub fn build_economy_with_recipe_rules(
             effects,
         });
     }
-    let pure_powers = PurePowerTable::load(arc, &active_skills, zh_cn);
+    let pure_powers = PurePowerTable::load(arc, &active_skills, &power_strings, zh_cn);
     let mut intrinsic_cov = Category::new("item_intrinsic_rows");
     let mut marker_cov = Category::new("item_type_markers");
     let mut stat_cov = Category::new("item_stat_blocks");
@@ -1180,7 +1359,7 @@ pub fn build_economy_with_recipe_rules(
             };
             with_modifiers(row, legendary_hash, vec![m]).filter(|a| !a.item_types.is_empty())
         } else {
-            affix_data(row, legendary_hash).filter(|a| {
+            affix_data_with_pure(row, legendary_hash, &active_skills, &pure_powers).filter(|a| {
                 a.modifiers
                     .iter()
                     .all(|m| supports_modifier(m, &active_skills))
@@ -1871,15 +2050,23 @@ mod tests {
         };
         row.specs.push(spec(1209));
         row.specs.push(spec(1210));
-        assert_eq!(affix_data(&row, 3).unwrap().modifiers.len(), 3);
+        let pure = PurePowerTable::default();
+        let no_skills = HashMap::new();
+        assert_eq!(
+            affix_data_with_pure(&row, 3, &no_skills, &pure)
+                .unwrap()
+                .modifiers
+                .len(),
+            3
+        );
         row.specs.push(spec(1211));
-        let a = affix_data(&row, 3).unwrap();
+        let a = affix_data_with_pure(&row, 3, &no_skills, &pure).unwrap();
         assert_eq!(a.modifiers.len(), 4);
         assert_eq!(a.modifiers[3].kind, AffixKind::Vitality);
         assert!(a.legendary_only);
         assert_eq!(a.item_types, vec![1]);
         row.specs[2].range = None;
-        assert!(affix_data(&row, 3).is_none());
+        assert!(affix_data_with_pure(&row, 3, &no_skills, &pure).is_none());
         let crit = effect(&spec(258)).unwrap();
         assert_eq!(
             (crit.kind, crit.min, crit.max),
@@ -1928,6 +2115,7 @@ mod tests {
         let ww = pure
             .resolve_text(
                 "旋风斩的伤害提高 {c_magic}[{VALUE1}*100]%{/c}",
+                999,
                 2.5,
                 3.0,
                 &skills,
@@ -1943,6 +2131,7 @@ mod tests {
         let roland = pure
             .resolve_text(
                 "盾牌猛击和横扫的伤害提高 [{VALUE1}*100]%。",
+                999,
                 400.,
                 400.,
                 &skills,
@@ -1952,10 +2141,53 @@ mod tests {
         assert_eq!(roland[0].param, 102);
         assert_eq!(roland[1].param, 103);
 
+        // Multi-skill list, global elite/melee/damage/DR, per-skill CDR% and RCR%
+        let multi = pure
+            .resolve_text(
+                "旋风斩、盾牌猛击以及横扫的伤害提高 [{VALUE1}*100]%。",
+                999,
+                10.,
+                10.,
+                &skills,
+            )
+            .unwrap();
+        assert_eq!(multi.len(), 3);
+        let furnace = pure
+            .resolve_text(
+                "对精英敌人造成的伤害提高 {c_magic}[{VALUE1}*100]%{/c_magic}。",
+                318753,
+                0.4,
+                0.5,
+                &skills,
+            )
+            .unwrap();
+        assert_eq!(
+            (furnace[0].kind, furnace[0].min, furnace[0].max),
+            (AffixKind::EliteDamagePct, 40., 50.)
+        );
+        let aughild_dr = pure
+            .resolve_text(
+                "受到的伤害降低 [{VALUE1}*100]%。",
+                483572,
+                0.15,
+                0.15,
+                &skills,
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                aughild_dr[0].kind,
+                aughild_dr[0].attribute,
+                aughild_dr[0].param
+            ),
+            (AffixKind::DamageReductionPct, 1293, 483572)
+        );
+
         // Pure elemental skill multiplier
         let fire = pure
             .resolve_text(
                 "火焰技能造成的伤害提高 {c_magic}[{VALUE1}*100]%{/c}。",
+                999,
                 0.15,
                 0.2,
                 &skills,
@@ -1975,7 +2207,7 @@ mod tests {
             "当生命高于 50% 时，旋风斩的伤害提高 [{VALUE1}*100]%。",
         ] {
             assert!(
-                pure.resolve_text(bad, 1., 1., &skills).is_none(),
+                pure.resolve_text(bad, 999, 1., 1., &skills).is_none(),
                 "should reject {bad}"
             );
         }
