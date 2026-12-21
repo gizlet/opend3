@@ -280,6 +280,10 @@ pub struct HeroSim {
     pub buff_speed_bonus: f32,
     pub hit_speed_timer: f32,
     pub hit_speed_bonus: f32,
+    pub no_damage_timer: f32,
+    pub spirit_mana_bufs: Vec<(f32, f32)>,
+    pub blood_loss_accum: f32,
+    pub blood_cd_reduced: [bool; ACTIVE_SKILL_SLOTS],
     pub potion_cd: f32,
     pub hit_flash: f32,
     pub invuln_timer: f32,
@@ -358,6 +362,10 @@ impl HeroSim {
             buff_speed_bonus: 0.0,
             hit_speed_timer: 0.0,
             hit_speed_bonus: 0.0,
+            no_damage_timer: 0.0,
+            spirit_mana_bufs: Vec::new(),
+            blood_loss_accum: 0.0,
+            blood_cd_reduced: [false; ACTIVE_SKILL_SLOTS],
             potion_cd: 0.0,
             hit_flash: 0.0,
             invuln_timer: 0.0,
@@ -399,6 +407,10 @@ impl HeroSim {
         self.buff_speed_bonus = 0.0;
         self.hit_speed_timer = 0.0;
         self.hit_speed_bonus = 0.0;
+        self.no_damage_timer = 0.0;
+        self.spirit_mana_bufs.clear();
+        self.blood_loss_accum = 0.0;
+        self.blood_cd_reduced = [false; ACTIVE_SKILL_SLOTS];
         self.shield_hp = 0.0;
         self.state = AnimState::Idle;
         self.state_time = 0.0;
@@ -495,8 +507,28 @@ impl HeroSim {
             cost * (1. - self.stats.passives.discipline_cost_reduction * 0.01).max(0.)
         } else if self.class == HeroClass::WitchDoctor {
             cost * (1. + self.stats.passives.mana_cost_increase)
+                * (1. - self.stats.passives.mana_from_hp).max(0.)
+        } else if self.class == HeroClass::Monk && spec.category == 14 {
+            if let Some((disc, _)) = self.stats.passives.mantra_resonance {
+                cost * (1. - disc).max(0.)
+            } else {
+                cost
+            }
         } else {
             cost
+        }
+    }
+
+    fn effective_hp_cost(&self, spec: &SkillSpec, base: f32) -> f32 {
+        if self.class == HeroClass::WitchDoctor
+            && !self.uses_discipline(spec)
+            && self.stats.passives.mana_from_hp > 0.
+        {
+            self.stats.resource_cost(base)
+                * (1. + self.stats.passives.mana_cost_increase)
+                * self.stats.passives.mana_from_hp
+        } else {
+            0.
         }
     }
 
@@ -785,6 +817,13 @@ impl HeroSim {
             self.hit_speed_timer = 0.0;
             self.hit_speed_bonus = 0.0;
         }
+        if s.passives.galvanizing_ward.is_none() {
+            self.no_damage_timer = 0.0;
+        }
+        if s.passives.blood_is_power.is_none() {
+            self.blood_loss_accum = 0.0;
+            self.blood_cd_reduced = [false; ACTIVE_SKILL_SLOTS];
+        }
         self.refresh_resource_limit();
         self.xp_next = xp_for_level(self.level, exp_table);
     }
@@ -854,7 +893,10 @@ impl HeroSim {
         } else {
             self.fury
         };
-        if available < self.effective_resource_cost(spec, base) {
+        let hp_cost = self.effective_hp_cost(spec, base);
+        if available < self.effective_resource_cost(spec, base)
+            || (hp_cost > 0. && self.hp <= hp_cost)
+        {
             return None;
         }
         // Source cooldowns already include the selected rune. The primary has
@@ -879,13 +921,20 @@ impl HeroSim {
     fn spend(&mut self, base: f32) {
         let raw = self.stats.resource_cost(base)
             * if self.class == HeroClass::WitchDoctor {
-                1. + self.stats.passives.mana_cost_increase
+                (1. + self.stats.passives.mana_cost_increase)
+                    * (1. - self.stats.passives.mana_from_hp).max(0.)
             } else {
                 1.
             };
         let cost = raw.clamp(0., self.fury.max(0.));
         self.fury -= cost;
         if self.is_alive() {
+            if self.class == HeroClass::WitchDoctor && self.stats.passives.mana_from_hp > 0. {
+                let hp_cost = self.stats.resource_cost(base)
+                    * (1. + self.stats.passives.mana_cost_increase)
+                    * self.stats.passives.mana_from_hp;
+                self.hp = (self.hp - hp_cost).max(1.0);
+            }
             self.hp = (self.hp + cost * self.stats.resource_for(self.class).life_per_spent)
                 .min(self.max_hp);
         }
@@ -1070,6 +1119,8 @@ pub struct MonsterSim {
     pub weaken_frac: f32,
     pub conflag_timer: f32,
     pub conflag_crit: f32,
+    pub rigor_timer: f32,
+    pub rigor_frac: f32,
     pub behavior: MonsterBehavior,
     pub is_skeleton: bool,
     pub behavior_cd: f32,
@@ -1267,6 +1318,7 @@ struct HitMeta {
     crit_bonus: f32,
     element: Option<usize>,
     hatred_spender: bool,
+    from_summon: bool,
 }
 
 fn cast_meta(hero: &HeroSim, spec: &SkillSpec, rune: u8, crit_bonus: f32) -> HitMeta {
@@ -1277,6 +1329,7 @@ fn cast_meta(hero: &HeroSim, spec: &SkillSpec, rune: u8, crit_bonus: f32) -> Hit
         crit_bonus,
         element: spec.element(rune),
         hatred_spender,
+        from_summon: false,
     }
 }
 
@@ -2136,6 +2189,8 @@ impl CombatWorld {
             weaken_frac: 0.0,
             conflag_timer: 0.0,
             conflag_crit: 0.0,
+            rigor_timer: 0.0,
+            rigor_frac: 0.0,
             behavior: st.behavior,
             monster_type: st.monster_type,
             is_skeleton: st.is_skeleton,
@@ -2267,6 +2322,8 @@ impl CombatWorld {
             weaken_frac: 0.0,
             conflag_timer: 0.0,
             conflag_crit: 0.0,
+            rigor_timer: 0.0,
+            rigor_frac: 0.0,
             behavior: MonsterBehavior::Melee,
             monster_type: None,
             is_skeleton: id.contains("skeleton"),
@@ -2382,6 +2439,8 @@ impl CombatWorld {
             weaken_frac: 0.0,
             conflag_timer: 0.0,
             conflag_crit: 0.0,
+            rigor_timer: 0.0,
+            rigor_frac: 0.0,
             behavior: MonsterBehavior::Goblin,
             monster_type: None,
             is_skeleton: false,
@@ -2903,6 +2962,13 @@ impl CombatWorld {
         self.step_bleeds(dt);
 
         if self.hero.is_alive() {
+            if let Some((frac, delay)) = self.hero.stats.passives.galvanizing_ward {
+                self.hero.no_damage_timer += dt;
+                if self.hero.no_damage_timer >= delay {
+                    self.hero.shield_hp =
+                        self.hero.shield_hp.max((self.hero.max_hp * frac).round());
+                }
+            }
             let regen = self.life_per_second();
             self.hero.hp = (self.hero.hp + regen * dt).min(self.hero.max_hp);
             if self.is_town {
@@ -2921,6 +2987,20 @@ impl CombatWorld {
                 let mut regen = base + self.hero.stats.resource_for(self.hero.class).regen;
                 if self.hero.class == HeroClass::WitchDoctor {
                     regen += self.hero.max_fury * self.hero.stats.passives.mana_regen_pct;
+                    let mut bonus = 0.0f32;
+                    for (rem, rate) in &mut self.hero.spirit_mana_bufs {
+                        let step = (*rem).min(dt);
+                        bonus += *rate * step;
+                        *rem -= dt;
+                    }
+                    self.hero.spirit_mana_bufs.retain(|(rem, _)| *rem > 0.0);
+                    self.hero.fury = (self.hero.fury + bonus).clamp(0.0, self.hero.max_fury);
+                } else if self.hero.class == HeroClass::Monk {
+                    if let Some((_, spirit_ps)) = self.hero.stats.passives.mantra_resonance {
+                        if self.hero.skills.iter().any(|sk| sk.category == 14) {
+                            regen += spirit_ps;
+                        }
+                    }
                 }
                 self.hero.fury = (self.hero.fury + regen * dt).clamp(0.0, self.hero.max_fury);
             }
@@ -3047,6 +3127,7 @@ impl CombatWorld {
                 crit_bonus: self.hero.dash_crit_bonus,
                 element: self.hero.dash_element,
                 hatred_spender: self.hero.dash_hatred_spender,
+                from_summon: false,
             };
             for (i, id) in hits {
                 self.hero.dash_hit_ids.push(id);
@@ -3292,12 +3373,32 @@ impl CombatWorld {
                     .hero
                     .effective_resource_cost(&self.hero.skills[slot], base_cost);
                 self.hero.discipline = (self.hero.discipline - paid).max(0.);
+            } else if self.hero.class == HeroClass::Monk && self.hero.skills[slot].category == 14 {
+                let paid = self
+                    .hero
+                    .effective_resource_cost(&self.hero.skills[slot], base_cost);
+                let cost = paid.clamp(0., self.hero.fury.max(0.));
+                self.hero.fury -= cost;
+                if self.hero.is_alive() {
+                    self.hero.hp = (self.hero.hp
+                        + cost * self.hero.stats.resource_for(self.hero.class).life_per_spent)
+                        .min(self.hero.max_hp);
+                }
             } else {
                 self.hero.spend(base_cost);
             }
         }
+        if self.hero.class == HeroClass::WitchDoctor && self.hero.skills[slot].category == 7 {
+            if let Some((amount, dur)) = self.hero.stats.passives.spirit_mana_return {
+                if self.hero.spirit_mana_bufs.len() >= 16 {
+                    self.hero.spirit_mana_bufs.remove(0);
+                }
+                self.hero.spirit_mana_bufs.push((dur, amount / dur));
+            }
+        }
         self.hero.skill_cds[slot] = cooldown;
         self.hero.skill_cd_max[slot] = cooldown;
+        self.hero.blood_cd_reduced[slot] = false;
         if slot == 2 {
             self.hero.dash_cd = cooldown;
         }
@@ -3325,7 +3426,17 @@ impl CombatWorld {
         self.hero.pending_primary = Some(cast);
         // Scale contact, recovery and the animation pose together. Cast
         // cooldowns and ongoing effects continue to use elapsed seconds.
-        let rate = self.hero.stats.aps / crate::items::BASE_ATTACKS_PER_SECOND;
+        let mut rate = self.hero.stats.aps / crate::items::BASE_ATTACKS_PER_SECOND;
+        if self.hero.class == HeroClass::Monk
+            && self.hero.stats.passives.spirit_gen_speed > 0.
+            && self
+                .hero
+                .pending_primary
+                .as_ref()
+                .is_some_and(|(sp, r)| sp.cast_delta(*r) > 0. || sp.resource_delta > 0.)
+        {
+            rate *= 1. + self.hero.stats.passives.spirit_gen_speed;
+        }
         self.hero.primary_rate = if rate.is_finite() && rate > 0. {
             rate
         } else {
@@ -3348,8 +3459,17 @@ impl CombatWorld {
         if generator.is_none() && spec.primary_gain(rune).is_some() {
             return;
         }
-        let first_hit = generator.filter(|g| g.on_hit).map(|g| g.amount);
+        let prodigy = (self.hero.class == HeroClass::Wizard
+            && spec.category == 3
+            && self.hero.stats.passives.signature_arcane > 0.)
+            .then_some(self.hero.stats.passives.signature_arcane);
+        let first_hit = generator.filter(|g| g.on_hit).map(|g| g.amount).or(prodigy);
         let hit = self.fire_skill_effect(spec, rune, first_hit);
+        if let Some(gain) = prodigy {
+            if hit && !matches!(spec.effect, SkillEffect::Projectile { .. }) {
+                self.hero.fury = (self.hero.fury + gain).min(self.hero.max_fury);
+            }
+        }
         if let Some(gain) = generator {
             // Launching an arrow does not establish contact. Melee reports
             // a live direct hit synchronously, even against a group.
@@ -3802,6 +3922,7 @@ impl CombatWorld {
                             crit_bonus: p.crit_bonus,
                             element: p.element,
                             hatred_spender: p.hatred_spender,
+                            from_summon: false,
                         },
                         p.first_hit.clone(),
                     ));
@@ -4008,6 +4129,7 @@ impl CombatWorld {
                                     crit_bonus: hz.crit_bonus,
                                     element: hz.element,
                                     hatred_spender: hz.hatred_spender,
+                                    from_summon: false,
                                 },
                             ));
                         }
@@ -4067,6 +4189,7 @@ impl CombatWorld {
                                 crit_bonus: s.crit_bonus,
                                 element: s.element,
                                 hatred_spender: s.hatred_spender,
+                                from_summon: true,
                             },
                         ));
                     } else if s.state_time > 0.45 {
@@ -4102,10 +4225,11 @@ impl CombatWorld {
     /// Apply the proximity rule only to regeneration, never to a globe,
     /// potion, hit, kill or the separate town recovery rate.
     fn life_per_second(&self) -> f32 {
+        let pct_regen = self.hero.max_hp * self.hero.stats.passives.max_hp_regen_pct;
         let base = self.hero.stats.life_regen.max(0.);
         let Some((radius2, bonus)) = self.hero.stats.passives.nearby_regen.filter(|_| base > 0.)
         else {
-            return base;
+            return base + pct_regen;
         };
         let pos = [self.hero.pos[0], self.hero.pos[1]];
         let enemies = self
@@ -4117,7 +4241,7 @@ impl CombatWorld {
                     && dist2_xy(pos, [m.pos[0], m.pos[1]]) <= radius2
             })
             .count();
-        base * (1. + enemies as f32 * bonus)
+        base * (1. + enemies as f32 * bonus) + pct_regen
     }
 
     fn control_multiplier(&self, idx: usize) -> f32 {
@@ -4259,12 +4383,27 @@ impl CombatWorld {
         .round()
         .max(1.0);
         if self.hero.is_alive() && !self.in_proc {
-            let resource = self.hero.stats.resource_for(self.hero.class);
-            self.hero.fury =
-                (self.hero.fury + resource.on_hit + if is_crit { resource.on_crit } else { 0. })
-                    .min(self.hero.max_fury);
-            let steal = self.hero.stats.life_steal.clamp(0.0, 100.0) * 0.01 * dmg;
-            self.hero.hp = (self.hero.hp + self.hero.life_on_hit + steal).min(self.hero.max_hp);
+            let not_destructible = self.monsters[idx].behavior != MonsterBehavior::Destructible;
+            if meta.from_summon {
+                let minion_loh = self.hero.life_on_hit * self.hero.stats.passives.minion_loh_pct;
+                if minion_loh > 0. && not_destructible {
+                    self.hero.hp = (self.hero.hp + minion_loh).min(self.hero.max_hp);
+                }
+            } else {
+                let resource = self.hero.stats.resource_for(self.hero.class);
+                self.hero.fury = (self.hero.fury
+                    + resource.on_hit
+                    + if is_crit { resource.on_crit } else { 0. })
+                .min(self.hero.max_fury);
+                let steal = self.hero.stats.life_steal.clamp(0.0, 100.0) * 0.01 * dmg;
+                let holy_heal = if meta.element == Some(6) && not_destructible {
+                    self.hero.max_hp * self.hero.stats.passives.holy_heal_pct
+                } else {
+                    0.
+                };
+                self.hero.hp = (self.hero.hp + self.hero.life_on_hit + steal + holy_heal)
+                    .min(self.hero.max_hp);
+            }
         }
         let stats = self.hero.stats;
         let (kb_dir, kb_dist) = if self.in_proc {
@@ -4711,6 +4850,10 @@ impl CombatWorld {
                 m.weaken_timer = m.weaken_timer.max(dur);
                 m.weaken_frac = m.weaken_frac.max(frac);
             }
+            if let Some((frac, dur)) = passives.rigor_mortis {
+                m.rigor_timer = m.rigor_timer.max(dur);
+                m.rigor_frac = m.rigor_frac.max(frac);
+            }
         }
         if meta.element == Some(1) {
             if let Some((crit, dur)) = passives.fire_conflag {
@@ -4798,9 +4941,16 @@ impl CombatWorld {
         let mut goblin_toasts: Vec<(String, [f32; 4])> = Vec::new();
 
         for m in &mut self.monsters {
-            // Offline chill slows movement and attacks by 30%. Control timers
-            // and other effect lifetimes always advance in real simulation time.
-            let action_dt = if m.chill_timer > 0. { dt * 0.7 } else { dt };
+            // Offline chill slows movement and attacks by 30%. Rigor Mortis
+            // scales both by its CASC fraction. Control timers and other
+            // effect lifetimes always advance in real simulation time.
+            let chill_scale = if m.chill_timer > 0. { 0.7f32 } else { 1.0 };
+            let rigor_scale = if m.rigor_timer > 0. {
+                (1.0 - m.rigor_frac).clamp(0.1, 1.0)
+            } else {
+                1.0
+            };
+            let action_dt = dt * chill_scale.min(rigor_scale);
             m.state_time += action_dt;
             m.hit_flash = (m.hit_flash - dt).max(0.0);
             m.attack_cd = (m.attack_cd - action_dt).max(0.0);
@@ -4823,6 +4973,10 @@ impl CombatWorld {
             m.conflag_timer = (m.conflag_timer - dt).max(0.0);
             if m.conflag_timer <= 0.0 {
                 m.conflag_crit = 0.0;
+            }
+            m.rigor_timer = (m.rigor_timer - dt).max(0.0);
+            if m.rigor_timer <= 0.0 {
+                m.rigor_frac = 0.0;
             }
             if m.is_elite && !m.affixes.is_empty() {
                 m.affix_cd = (m.affix_cd - dt).max(0.0);
@@ -5576,6 +5730,8 @@ impl CombatWorld {
                     weaken_frac: 0.0,
                     conflag_timer: 0.0,
                     conflag_crit: 0.0,
+                    rigor_timer: 0.0,
+                    rigor_frac: 0.0,
                     behavior: MonsterBehavior::Melee,
                     monster_type: stats.monster_type,
                     is_skeleton: stats.is_skeleton,
@@ -5633,6 +5789,7 @@ impl CombatWorld {
         if raw <= 0.0 || !self.hero.is_alive() || self.hero.invuln_timer > 0.0 {
             return;
         }
+        self.hero.no_damage_timer = 0.0;
         let barb_mit = if self.hero.class == HeroClass::Barbarian {
             0.85
         } else {
@@ -5680,6 +5837,20 @@ impl CombatWorld {
             return;
         }
         self.hero.hp = (self.hero.hp - dmg).max(0.0);
+        if let Some((thresh, frac)) = self.hero.stats.passives.blood_is_power {
+            if self.hero.max_hp > 0. && thresh > 0. {
+                self.hero.blood_loss_accum += dmg / self.hero.max_hp;
+                while self.hero.blood_loss_accum >= thresh {
+                    self.hero.blood_loss_accum -= thresh;
+                    for i in 0..ACTIVE_SKILL_SLOTS {
+                        if self.hero.skill_cds[i] > 0. && !self.hero.blood_cd_reduced[i] {
+                            self.hero.skill_cds[i] *= (1. - frac).max(0.);
+                            self.hero.blood_cd_reduced[i] = true;
+                        }
+                    }
+                }
+            }
+        }
         // Convert only damage actually taken after mitigation and shields.
         // A lethal hit cannot be undone by the heal.
         if self.hero.hp > 0. && self.hero.stats.damage_to_life > 0. {
@@ -6455,6 +6626,8 @@ impl CombatWorld {
                 weaken_frac: 0.0,
                 conflag_timer: 0.0,
                 conflag_crit: 0.0,
+                rigor_timer: 0.0,
+                rigor_frac: 0.0,
                 behavior: bh,
                 monster_type: None,
                 is_skeleton: false,
@@ -9256,6 +9429,7 @@ mod tests {
                 crit_bonus: 0.,
                 element: Some(0),
                 hatred_spender: false,
+                from_summon: false,
             },
         );
         assert_eq!(w.monsters[0].slow_timer, 0.);
@@ -9270,6 +9444,7 @@ mod tests {
                 crit_bonus: 0.,
                 element: Some(0),
                 hatred_spender: true,
+                from_summon: false,
             },
         );
         assert_eq!(
@@ -9294,6 +9469,7 @@ mod tests {
                 crit_bonus: 0.,
                 element: Some(1), // Fire: neither Arcane nor Lightning
                 hatred_spender: false,
+                from_summon: false,
             },
         );
         assert_eq!(w.monsters[0].slow_timer, 0.);
@@ -9308,6 +9484,7 @@ mod tests {
                 crit_bonus: 0.,
                 element: Some(5), // Arcane
                 hatred_spender: false,
+                from_summon: false,
             },
         );
         assert_eq!(
@@ -9324,6 +9501,7 @@ mod tests {
                 crit_bonus: 0.,
                 element: Some(2), // Lightning
                 hatred_spender: false,
+                from_summon: false,
             },
         );
         assert_eq!(w.monsters[0].stun_timer, 1.5);
@@ -9342,6 +9520,7 @@ mod tests {
                 crit_bonus: 0.,
                 element: Some(0),
                 hatred_spender: false,
+                from_summon: false,
             },
         );
         assert_eq!(w.monsters[0].weaken_timer, 0.);
@@ -9355,6 +9534,7 @@ mod tests {
                 crit_bonus: 0.,
                 element: Some(4), // Poison
                 hatred_spender: false,
+                from_summon: false,
             },
         );
         assert_eq!(
@@ -9377,6 +9557,7 @@ mod tests {
                 crit_bonus: 0.,
                 element: Some(0),
                 hatred_spender: false,
+                from_summon: false,
             },
         );
         assert_eq!(
@@ -9519,5 +9700,160 @@ mod tests {
         nw.apply_resisted_damage_to_hero(360.);
         // Effective armor = 120 * 2.0 = 240 => 360 * 120/(120+240) = 120 dmg
         assert!((1000. - nw.hero.hp - 120.).abs() < 0.01);
+    }
+
+    #[test]
+    fn batch2_passives_exercise_shield_holy_blood_mantra_minion_and_rigor_mechanics() {
+        use crate::items::ShieldBlock;
+        use crate::passives::{Kind, Rule};
+
+        // 1. Hold Your Ground adds +30% block only with a shield and sets no_dodge.
+        let mut s = DerivedStats::default();
+        Rule {
+            class: HeroClass::Crusader,
+            kind: Kind::HoldYourGround,
+            value: 0.3,
+            secondary: 0.,
+            grant: None,
+        }
+        .apply(&mut s);
+        assert!(s.passives.no_dodge);
+        assert_eq!(s.block_chance, 0.);
+        s.shield_block = Some(ShieldBlock {
+            chance_pct: 20.,
+            min: 100.,
+            delta: 50.,
+        });
+        s.block_chance = 20.;
+        Rule {
+            class: HeroClass::Crusader,
+            kind: Kind::HoldYourGround,
+            value: 0.3,
+            secondary: 0.,
+            grant: None,
+        }
+        .apply(&mut s);
+        assert_eq!(s.block_chance, 50.);
+
+        // 2. Galvanizing Ward grants 60% max HP shield after 5s undamaged and resets on hit.
+        let mut w = CombatWorld::new(flat_nav(40, 40), "test".into(), [10., 10., 0.], None);
+        w.hero.class = HeroClass::Wizard;
+        w.hero.hp = 1000.;
+        w.hero.max_hp = 1000.;
+        w.hero.stats.passives.galvanizing_ward = Some((0.6, 5.0));
+        for _ in 0..98 {
+            w.step(CombatInput {
+                dt: 0.05,
+                ..Default::default()
+            });
+        }
+        assert_eq!(w.hero.shield_hp, 0.);
+        for _ in 0..4 {
+            w.step(CombatInput {
+                dt: 0.05,
+                ..Default::default()
+            });
+        }
+        assert_eq!(w.hero.shield_hp, 600.);
+        w.apply_resisted_damage_to_hero(50.);
+        assert_eq!(w.hero.no_damage_timer, 0.);
+
+        // 3. Holy Cause heals 1% max HP on Holy (element=6) hit only.
+        w.spawn_monster(MonsterStats::default(), 0, [15., 10., 0.], 1, false, None);
+        w.monsters[0].hp = 10_000.;
+        w.monsters[0].max_hp = 10_000.;
+        w.hero.class = HeroClass::Crusader;
+        w.hero.hp = 500.;
+        w.hero.max_hp = 1000.;
+        w.hero.life_on_hit = 0.;
+        w.hero.stats.passives = Default::default();
+        w.hero.stats.passives.holy_heal_pct = 0.01;
+        w.damage_with_meta(
+            0,
+            10.,
+            [1., 0.],
+            0.,
+            false,
+            HitMeta {
+                element: Some(0),
+                ..HitMeta::default()
+            },
+        );
+        assert_eq!(w.hero.hp, 500.);
+        w.damage_with_meta(
+            0,
+            10.,
+            [1., 0.],
+            0.,
+            false,
+            HitMeta {
+                element: Some(6),
+                ..HitMeta::default()
+            },
+        );
+        assert_eq!(w.hero.hp, 510.);
+
+        // 4. Blood Ritual splits 20% mana cost into HP and adds 1% max HP/sec regen.
+        w.hero.class = HeroClass::WitchDoctor;
+        w.hero.hp = 500.;
+        w.hero.max_hp = 1000.;
+        w.hero.fury = 100.;
+        w.hero.stats.life_regen = 0.;
+        w.hero.stats.passives = Default::default();
+        w.hero.stats.passives.mana_from_hp = 0.2;
+        w.hero.stats.passives.max_hp_regen_pct = 0.01;
+        assert!((w.life_per_second() - 10.).abs() < 1e-4);
+        w.hero.spend(50.);
+        assert!((w.hero.fury - 60.).abs() < 1e-4);
+        assert!((w.hero.hp - 490.).abs() < 1e-4);
+
+        // 5. Blood is Power reduces active cooldowns by 20% once after losing 100% max HP.
+        w.hero.class = HeroClass::Necromancer;
+        w.hero.armor = 0.;
+        w.hero.hp = 1000.;
+        w.hero.max_hp = 1000.;
+        w.hero.shield_hp = 0.;
+        w.hero.stats = DerivedStats::default();
+        w.hero.stats.passives.blood_is_power = Some((1.0, 0.2));
+        w.hero.skill_cds[1] = 10.;
+        w.hero.blood_cd_reduced = [false; ACTIVE_SKILL_SLOTS];
+        w.apply_resisted_damage_to_hero(600.);
+        assert_eq!(w.hero.skill_cds[1], 10.);
+        w.hero.invuln_timer = 0.;
+        w.hero.hp = 1000.;
+        w.apply_resisted_damage_to_hero(600.);
+        assert!((w.hero.skill_cds[1] - 8.).abs() < 1e-4);
+        // Triggering again before recasting does not reduce slot 1 a second time.
+        w.hero.invuln_timer = 0.;
+        w.hero.hp = 1000.;
+        w.apply_resisted_damage_to_hero(999.);
+        assert!((w.hero.skill_cds[1] - 8.).abs() < 1e-4);
+
+        // 6. Grisly Tribute heals 10% of life_on_hit on summon hits; Rigor Mortis slows on Poison.
+        w.hero.hp = 500.;
+        w.hero.max_hp = 1000.;
+        w.hero.life_on_hit = 200.;
+        w.hero.stats.passives.minion_loh_pct = 0.1;
+        w.hero.stats.passives.rigor_mortis = Some((0.3, 5.0));
+        w.damage_with_meta(
+            0,
+            10.,
+            [1., 0.],
+            0.,
+            false,
+            HitMeta {
+                element: Some(4),
+                from_summon: true,
+                ..HitMeta::default()
+            },
+        );
+        assert_eq!(w.hero.hp, 520.);
+        assert_eq!(
+            (w.monsters[0].rigor_timer, w.monsters[0].rigor_frac),
+            (5.0, 0.3)
+        );
+        w.monsters[0].attack_cd = 1.0;
+        w.step_monsters(0.1);
+        assert!((w.monsters[0].attack_cd - 0.93).abs() < 1e-4);
     }
 }
