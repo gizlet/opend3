@@ -875,6 +875,7 @@ pub(crate) fn run_session(
     let generators = pack.catalog.primary_gains()?;
     let passive_rules = pack.catalog.passive_rules()?;
     let passive_targets = pack.catalog.passive_targets()?;
+    let passive_extras = pack.catalog.passive_extras()?;
     let healing_curve = pack.catalog.healing_curve()?;
     if healing_curve.is_none() && passive_rules.values().any(|r| r.kind.needs_healing_curve()) {
         return Err("HCUR missing for healing-curve passive".into());
@@ -914,6 +915,7 @@ pub(crate) fn run_session(
             let mut known = HashSet::new();
             let mut installed = HashSet::new();
             let mut installed_targets = HashSet::new();
+            let mut installed_extras = HashSet::new();
             for (&class, (skills, passives)) in &mut pools {
                 let mut members = 0;
                 let mut starters = 0;
@@ -973,6 +975,19 @@ pub(crate) fn run_session(
                         } else if tgts.is_some() {
                             return Err("PSKT unexpected targets for untargeted passive".into());
                         }
+                        let ext = passive_extras.get(&p.power_sno).copied();
+                        if rule.kind.needs_extra() {
+                            let Some(e) = ext else {
+                                return Err("PSKE missing extra params for passive".into());
+                            };
+                            if !rule.valid_extra(e) {
+                                return Err("PSKE invalid extra params for passive".into());
+                            }
+                            installed_extras.insert(p.power_sno);
+                            p.extra = e;
+                        } else if ext.is_some() {
+                            return Err("PSKE unexpected extra params for passive".into());
+                        }
                     }
                 }
             }
@@ -984,6 +999,9 @@ pub(crate) fn run_session(
             }
             if installed_targets.len() != passive_targets.len() {
                 return Err("PSKT references an unknown passive skill".into());
+            }
+            if installed_extras.len() != passive_extras.len() {
+                return Err("PSKE references an unknown passive skill".into());
             }
             let mut installed_hits = HashSet::new();
             for skill in pools.values().flat_map(|(active, _)| active) {

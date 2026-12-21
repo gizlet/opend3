@@ -84,10 +84,27 @@ pub enum Kind {
     SignatureEmpower,
     ElementalExposure,
     SkillCastInvuln,
+    CheatDeathNearDeath,
+    CheatDeathNervesOfSteel,
+    CheatDeathSpiritVessel,
+    CheatDeathAwareness,
+    CheatDeathShieldShock,
+    CheatDeathFinalService,
+    CheatDeathIndestructible,
+    HealthyHitAttackSpeed,
+    NearbyDeathRestore,
+    KillPrimaryStack,
+    MoveDistanceDamage,
+    NearbyEnemyDamageCap,
+    StillRegenStacks,
+    StillArmorResistDamage,
+    GlobeRegenSpeedStacks,
+    GlobeManaIntStacks,
+    TripleSkillGroupBonus,
 }
 
 impl Kind {
-    pub const ALL: [Self; 71] = [
+    pub const ALL: [Self; 88] = [
         Self::Reduction,
         Self::Cooldown,
         Self::NonPhysical,
@@ -159,19 +176,65 @@ impl Kind {
         Self::SignatureEmpower,
         Self::ElementalExposure,
         Self::SkillCastInvuln,
+        Self::CheatDeathNearDeath,
+        Self::CheatDeathNervesOfSteel,
+        Self::CheatDeathSpiritVessel,
+        Self::CheatDeathAwareness,
+        Self::CheatDeathShieldShock,
+        Self::CheatDeathFinalService,
+        Self::CheatDeathIndestructible,
+        Self::HealthyHitAttackSpeed,
+        Self::NearbyDeathRestore,
+        Self::KillPrimaryStack,
+        Self::MoveDistanceDamage,
+        Self::NearbyEnemyDamageCap,
+        Self::StillRegenStacks,
+        Self::StillArmorResistDamage,
+        Self::GlobeRegenSpeedStacks,
+        Self::GlobeManaIntStacks,
+        Self::TripleSkillGroupBonus,
     ];
 
-    /// Whether this rule multiplies `value` by the `PowerFormulaTables` `"Healing"` curve.
+    /// Whether this rule multiplies a coefficient by the `PowerFormulaTables` `"Healing"` curve.
     pub const fn needs_healing_curve(self) -> bool {
         matches!(
             self,
-            Self::ResourceSpentHeal | Self::VigilantRegen | Self::BlockHeal | Self::LeechLifeOnHit
+            Self::ResourceSpentHeal
+                | Self::VigilantRegen
+                | Self::BlockHeal
+                | Self::LeechLifeOnHit
+                | Self::CheatDeathIndestructible
+        )
+    }
+
+    /// Whether this rule requires companion extra parameters in `PSKE`.
+    pub const fn needs_extra(self) -> bool {
+        matches!(
+            self,
+            Self::CheatDeathNearDeath
+                | Self::CheatDeathNervesOfSteel
+                | Self::CheatDeathSpiritVessel
+                | Self::CheatDeathAwareness
+                | Self::CheatDeathShieldShock
+                | Self::CheatDeathFinalService
+                | Self::CheatDeathIndestructible
+                | Self::HealthyHitAttackSpeed
+                | Self::NearbyDeathRestore
+                | Self::KillPrimaryStack
+                | Self::MoveDistanceDamage
+                | Self::NearbyEnemyDamageCap
+                | Self::StillRegenStacks
+                | Self::StillArmorResistDamage
+                | Self::GlobeRegenSpeedStacks
+                | Self::GlobeManaIntStacks
+                | Self::TripleSkillGroupBonus
         )
     }
 
     /// Number of distinct target skill groups required in `PSKT` (`0` = untargeted).
     pub const fn required_groups(self) -> u8 {
         match self {
+            Self::TripleSkillGroupBonus => 3,
             Self::SkillGroupDamageAndCooldown
             | Self::SkillCostAndCooldown
             | Self::PetHealthAndCap
@@ -318,15 +381,94 @@ impl Rule {
             Kind::SkillCastInvuln => {
                 class == HeroClass::Necromancer && v <= 30. && s > 0. && s <= 300.
             }
+            Kind::CheatDeathNearDeath => class == HeroClass::Monk && v <= 1. && s > 0. && s <= 30.,
+            Kind::CheatDeathNervesOfSteel => {
+                class == HeroClass::Barbarian && v < 1. && s > 0. && s < 1.
+            }
+            Kind::CheatDeathSpiritVessel => {
+                class == HeroClass::WitchDoctor && v <= 1. && s > 0. && s <= 30.
+            }
+            Kind::CheatDeathAwareness => {
+                class == HeroClass::DemonHunter && v <= 1. && s > 0. && s <= 30.
+            }
+            Kind::CheatDeathShieldShock => {
+                class == HeroClass::Wizard && v <= 10. && s > 0. && s <= 30.
+            }
+            Kind::CheatDeathFinalService => {
+                class == HeroClass::Necromancer && v <= 1. && s > 0. && s <= 30.
+            }
+            Kind::CheatDeathIndestructible => {
+                class == HeroClass::Crusader && v <= 5. && s > 0. && s <= 5.
+            }
+            Kind::HealthyHitAttackSpeed => class == HeroClass::Monk && v <= 5. && s > 0. && s < 1.,
+            Kind::NearbyDeathRestore => {
+                class == HeroClass::WitchDoctor && v < 1. && s > 0. && s <= 200.
+            }
+            Kind::KillPrimaryStack => {
+                class == HeroClass::Barbarian && v <= 1. && s > 0. && s <= 60.
+            }
+            Kind::MoveDistanceDamage => class == HeroClass::Monk && v <= 5. && s > 0. && s <= 200.,
+            Kind::NearbyEnemyDamageCap => {
+                class == HeroClass::Monk && v <= 1. && s > 0. && s <= 200.
+            }
+            Kind::StillRegenStacks => {
+                class == HeroClass::DemonHunter && v <= 1. && (1. ..=20.).contains(&s)
+            }
+            Kind::StillArmorResistDamage => {
+                class == HeroClass::Wizard && v <= 30. && s > 0. && s <= 5.
+            }
+            Kind::GlobeRegenSpeedStacks => {
+                class == HeroClass::Barbarian && v <= 1. && s > 0. && s <= 1.
+            }
+            Kind::GlobeManaIntStacks => {
+                class == HeroClass::WitchDoctor && v <= 1. && s > 0. && s <= 1.
+            }
+            Kind::TripleSkillGroupBonus => {
+                class == HeroClass::Crusader && v < 1. && s > 0. && s < 1.
+            }
+        }
+    }
+
+    pub fn valid_extra(self, extra: [f32; 2]) -> bool {
+        let [e0, e1] = extra;
+        if !e0.is_finite() || !e1.is_finite() || e0 < 0. || e1 < 0. {
+            return false;
+        }
+        match self.kind {
+            Kind::CheatDeathNearDeath
+            | Kind::CheatDeathSpiritVessel
+            | Kind::CheatDeathAwareness
+            | Kind::CheatDeathFinalService => e0 > 0. && e0 <= 300. && e1 == 0.,
+            Kind::CheatDeathNervesOfSteel | Kind::CheatDeathIndestructible => {
+                e0 > 0. && e0 <= 30. && e1 > 0. && e1 <= 300.
+            }
+            Kind::CheatDeathShieldShock => e0 > 0. && e0 <= 30. && e1 > 0. && e1 <= 300.,
+            Kind::HealthyHitAttackSpeed => e0 > 0. && e0 <= 30. && e1 == 0.,
+            Kind::NearbyDeathRestore => e0 > 0. && e0 <= 30. && e1 == 0.,
+            Kind::KillPrimaryStack => (1. ..=100.).contains(&e0) && e1 == 0.,
+            Kind::MoveDistanceDamage => e0 > 0. && e0 <= 60. && e1 == 0.,
+            Kind::NearbyEnemyDamageCap => e0 >= self.value && e0 <= 5. && e1 == 0.,
+            Kind::StillRegenStacks => e0 > 0. && e0 <= 60. && e1 == 0.,
+            Kind::StillArmorResistDamage => e0 > 0. && e0 <= 5. && e1 == 0.,
+            Kind::GlobeRegenSpeedStacks | Kind::GlobeManaIntStacks => {
+                e0 > 0. && e0 <= 60. && (1. ..=50.).contains(&e1)
+            }
+            Kind::TripleSkillGroupBonus => e0 > 0. && e0 <= 5. && e1 == 0.,
+            _ => e0 == 0. && e1 == 0.,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn apply(self, stats: &mut DerivedStats) {
-        self.apply_with_healing(stats, None);
+        self.apply_full(stats, None, [0., 0.]);
     }
 
-    pub(crate) fn apply_with_healing(self, stats: &mut DerivedStats, healing: Option<f32>) {
+    pub(crate) fn apply_full(
+        self,
+        stats: &mut DerivedStats,
+        healing: Option<f32>,
+        extra: [f32; 2],
+    ) {
         let Self {
             class,
             kind,
@@ -334,6 +476,7 @@ impl Rule {
             secondary: s,
             ..
         } = self;
+        let [e0, e1] = extra;
         let curve = healing.filter(|h| h.is_finite() && *h > 0.);
         match kind {
             Kind::Reduction => stats.damage_reduction = combine(stats.damage_reduction, v),
@@ -508,6 +651,72 @@ impl Rule {
                 stats.passives.signature_empower = Some((v, s.round().clamp(1., 20.) as u8));
             }
             Kind::ElementalExposure => stats.passives.elemental_exposure = Some((v, s)),
+            Kind::CheatDeathNearDeath => {
+                stats.passives.cheat_death = Some(CheatDeathSpec::NearDeath {
+                    restore_frac: v,
+                    invuln: s,
+                    icd: e0,
+                });
+            }
+            Kind::CheatDeathNervesOfSteel => {
+                stats.passives.cheat_death = Some(CheatDeathSpec::NervesOfSteel {
+                    hp_frac: v,
+                    dr: s,
+                    dur: e0,
+                    icd: e1,
+                });
+            }
+            Kind::CheatDeathSpiritVessel | Kind::CheatDeathAwareness => {
+                stats.passives.cheat_death = Some(CheatDeathSpec::RestoreInvuln {
+                    hp_frac: v,
+                    invuln: s,
+                    icd: e0,
+                });
+            }
+            Kind::CheatDeathShieldShock => {
+                stats.passives.cheat_death = Some(CheatDeathSpec::ShieldShock {
+                    shield_frac: v,
+                    dur: s,
+                    stun: e0,
+                    icd: e1,
+                });
+            }
+            Kind::CheatDeathFinalService => {
+                stats.passives.cheat_death = Some(CheatDeathSpec::FinalService {
+                    per_minion_frac: v,
+                    invuln: s,
+                    icd: e0,
+                });
+            }
+            Kind::CheatDeathIndestructible => {
+                stats.passives.cheat_death = Some(CheatDeathSpec::Indestructible {
+                    dmg_bonus: v,
+                    lok: curve.map_or(0., |h| s * h),
+                    dur: e0,
+                    icd: e1,
+                });
+            }
+            Kind::HealthyHitAttackSpeed => stats.passives.healthy_hit_as = Some((v, s, e0)),
+            Kind::NearbyDeathRestore => stats.passives.nearby_death_restore = Some((v, s, e0)),
+            Kind::KillPrimaryStack => {
+                stats.passives.kill_primary_stack = Some((v, s, e0.round().clamp(1., 100.) as u8));
+            }
+            Kind::MoveDistanceDamage => stats.passives.move_dist_dmg = Some((v, s, e0)),
+            Kind::NearbyEnemyDamageCap => {
+                stats.passives.nearby_enemy_dmg_cap = Some((v, s * s, e0));
+            }
+            Kind::StillRegenStacks => {
+                stats.passives.still_regen_stacks = Some((v, s.round().clamp(1., 20.) as u8, e0));
+            }
+            Kind::StillArmorResistDamage => stats.passives.still_ward = Some((v, s, e0)),
+            Kind::GlobeRegenSpeedStacks => {
+                stats.passives.globe_regen_speed =
+                    Some((v, s, e0, e1.round().clamp(1., 50.) as u8));
+            }
+            Kind::GlobeManaIntStacks => {
+                stats.passives.globe_mana_int = Some((v, s, e0, e1.round().clamp(1., 50.) as u8));
+            }
+            Kind::TripleSkillGroupBonus => {}
         }
     }
 
@@ -646,6 +855,48 @@ impl Rule {
             Kind::SkillCastInvuln => {
                 format!("施放指定技能后免疫生命损失 {v} 秒（冷却 {s} 秒）")
             }
+            Kind::CheatDeathNearDeath => {
+                format!("免死恢复 {pct:.0}% 生命与内力并免疫 {s} 秒")
+            }
+            Kind::CheatDeathNervesOfSteel => {
+                format!("免死保留 {pct:.0}% 生命并减伤 {:.0}%", s * 100.)
+            }
+            Kind::CheatDeathSpiritVessel | Kind::CheatDeathAwareness => {
+                format!("免死恢复 {pct:.0}% 生命并免疫 {s} 秒")
+            }
+            Kind::CheatDeathShieldShock => {
+                format!("免死获得 {pct:.0}% 生命护盾并震晕周围敌人")
+            }
+            Kind::CheatDeathFinalService => {
+                format!("免死免疫 {s} 秒，每名仆从恢复 {pct:.0}% 生命")
+            }
+            Kind::CheatDeathIndestructible => {
+                format!("免死免疫并使伤害 +{pct:.0}% 且击杀回血")
+            }
+            Kind::HealthyHitAttackSpeed => {
+                format!("攻击高于 {:.0}% 生命目标时攻速 +{pct:.0}%", s * 100.)
+            }
+            Kind::NearbyDeathRestore => {
+                format!("{s} 码内敌人死亡回复 {pct:.1}% 生命法力并减冷却")
+            }
+            Kind::KillPrimaryStack => {
+                format!("击杀叠加力量 +{pct:.1}%/层，持续 {s} 秒")
+            }
+            Kind::MoveDistanceDamage => format!("每移动 {s} 码伤害 +{pct:.0}%"),
+            Kind::NearbyEnemyDamageCap => format!("{s} 码内每名敌人使伤害 +{pct:.0}%"),
+            Kind::StillRegenStacks => format!("静止每秒叠加 {pct:.1}% 生命回复，最高 {s} 层"),
+            Kind::StillArmorResistDamage => {
+                format!("静止 {v:.1} 秒提高 {:.0}% 护甲抗性与伤害", s * 100.)
+            }
+            Kind::GlobeRegenSpeedStacks => {
+                format!("生命球叠加 {pct:.1}% 回血与 {:.1}% 移速", s * 100.)
+            }
+            Kind::GlobeManaIntStacks => {
+                format!("生命球回复 {pct:.0}% 法力并叠加 {:.0}% 智力", s * 100.)
+            }
+            Kind::TripleSkillGroupBonus => {
+                format!("战马冷却 -{pct:.0}%、轰击冷却 -{:.0}%、斗阵增伤", s * 100.)
+            }
         }
     }
 }
@@ -653,6 +904,43 @@ impl Rule {
 // Reductions compose on the remaining fraction of the original quantity.
 fn combine(points: f32, fraction: f32) -> f32 {
     points + (100. - points).max(0.) * fraction
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CheatDeathSpec {
+    NearDeath {
+        restore_frac: f32,
+        invuln: f32,
+        icd: f32,
+    },
+    NervesOfSteel {
+        hp_frac: f32,
+        dr: f32,
+        dur: f32,
+        icd: f32,
+    },
+    RestoreInvuln {
+        hp_frac: f32,
+        invuln: f32,
+        icd: f32,
+    },
+    ShieldShock {
+        shield_frac: f32,
+        dur: f32,
+        stun: f32,
+        icd: f32,
+    },
+    FinalService {
+        per_minion_frac: f32,
+        invuln: f32,
+        icd: f32,
+    },
+    Indestructible {
+        dmg_bonus: f32,
+        lok: f32,
+        dur: f32,
+        icd: f32,
+    },
 }
 
 /// Derived once on loadout changes. No equipment scan in the hit loop.
@@ -704,6 +992,16 @@ pub struct Bonuses {
     pub(crate) low_health_fury_guard: Option<(f32, f32)>,
     pub(crate) signature_empower: Option<(f32, u8)>,
     pub(crate) elemental_exposure: Option<(f32, f32)>,
+    pub(crate) cheat_death: Option<CheatDeathSpec>,
+    pub(crate) healthy_hit_as: Option<(f32, f32, f32)>,
+    pub(crate) nearby_death_restore: Option<(f32, f32, f32)>,
+    pub(crate) kill_primary_stack: Option<(f32, f32, u8)>,
+    pub(crate) move_dist_dmg: Option<(f32, f32, f32)>,
+    pub(crate) nearby_enemy_dmg_cap: Option<(f32, f32, f32)>,
+    pub(crate) still_regen_stacks: Option<(f32, u8, f32)>,
+    pub(crate) still_ward: Option<(f32, f32, f32)>,
+    pub(crate) globe_regen_speed: Option<(f32, f32, f32, u8)>,
+    pub(crate) globe_mana_int: Option<(f32, f32, f32, u8)>,
 }
 
 impl Bonuses {

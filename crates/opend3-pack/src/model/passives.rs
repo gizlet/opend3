@@ -19,10 +19,14 @@ const TAG: [u8; 4] = *b"PSKL";
 const STRIDE: usize = 18;
 const TARGETS_TAG: [u8; 4] = *b"PSKT";
 const TARGET_STRIDE: usize = 9;
+const EXTRA_TAG: [u8; 4] = *b"PSKE";
+const EXTRA_STRIDE: usize = 12;
 const HEALING_TAG: [u8; 4] = *b"HCUR";
 pub type Rules = BTreeMap<i32, Rule>;
 /// Optional companion targets for skill-targeted passives: `passive_sno -> [(group, active_skill_sno)]`.
 pub type Targets = BTreeMap<i32, Vec<(u8, i32)>>;
+/// Optional companion extra parameters for 3- and 4-parameter passives: `passive_sno -> [extra0, extra1]`.
+pub type Extras = BTreeMap<i32, [f32; 2]>;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Param {
@@ -138,7 +142,9 @@ fn passive_healing_coeff(power: &Power, index: u8) -> Option<f32> {
         return None;
     }
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    let coeff = compact.strip_suffix("*Table(Healing,Effective_Level)")?;
+    let coeff = compact
+        .strip_suffix("*Table(Healing,Effective_Level)")
+        .or_else(|| compact.strip_suffix("*Table(Healing,Level)"))?;
     if coeff.is_empty() || !coeff.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return None;
     }
@@ -158,6 +164,23 @@ fn passive_param(power: &Power, index: u8, has_healing_curve: bool) -> Option<Pa
     None
 }
 
+fn parse_formula_index(field: &str) -> Option<u8> {
+    let number = field
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .and_then(|s| {
+            let prefix = "ScriptFormula";
+            (s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix))
+                .then(|| &s[prefix.len()..])
+        })?;
+    if !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    number.parse::<u8>().ok().filter(|i| *i < 64)
+}
+
+type ParsedPassive = (Rule, Vec<(u8, i32)>, [f32; 2]);
+
 // Require the entire template, including units and secondary clauses. Formula
 // indices come from each term. The same text may refer to different slots.
 fn rule(
@@ -165,13 +188,13 @@ fn rule(
     class: HeroClass,
     lookup: impl Fn(u8) -> Option<Param>,
     resolve_skill: impl Fn(&str) -> Option<i32>,
-) -> Option<(Rule, Vec<(u8, i32)>)> {
+) -> Option<ParsedPassive> {
     let normalized: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let mut rest = normalized.as_str();
     let mut shape = String::new();
     let mut params = Vec::new();
     while let Some((before, tail)) = rest.split_once("{c_green}") {
-        if params.len() >= 3 || before.contains(['@', '%', '~', '^']) {
+        if params.len() >= 4 || before.contains(['@', '%', '~', '^']) {
             return None;
         }
         shape.push_str(before);
@@ -209,19 +232,21 @@ fn rule(
                 '@',
             )
         };
-        let number = field
-            .strip_prefix('{')
-            .and_then(|s| s.strip_suffix('}'))
-            .and_then(|s| {
-                let prefix = "ScriptFormula";
-                (s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix))
-                    .then(|| &s[prefix.len()..])
-            })?;
-        if !number.bytes().all(|b| b.is_ascii_digit()) {
+        let val = if let Some(index) = parse_formula_index(field) {
+            lookup(index)?
+        } else if unit == '%' {
+            let (lhs, rhs) = field.split_once('*')?;
+            let (Param::Scalar(a), Param::Scalar(b)) = (
+                lookup(parse_formula_index(lhs)?)?,
+                lookup(parse_formula_index(rhs)?)?,
+            ) else {
+                return None;
+            };
+            Param::Scalar(a * b)
+        } else {
             return None;
-        }
-        let index = number.parse::<u8>().ok().filter(|i| *i < 64)?;
-        params.push(lookup(index)?);
+        };
+        params.push(val);
         shape.push(unit);
         rest = next;
     }
@@ -230,6 +255,7 @@ fn rule(
     }
     shape.push_str(rest);
     let mut target_groups: Vec<(u8, &[&str])> = Vec::new();
+    let mut extra = [0.0f32; 2];
     let (kind, value, secondary) = match (shape.as_str(), params.as_slice()) {
         ("使受到的伤害降低%。", &[Param::Scalar(v)]) => (Kind::Reduction, v, 0.),
         ("使所有冷却时间缩短%。", &[Param::Scalar(v)]) => (Kind::Cooldown, v, 0.),
@@ -536,6 +562,128 @@ fn rule(
             target_groups.push((0, &["亡者领域", "亡者大军", "血魂双分"]));
             (Kind::SkillCastInvuln, v, s)
         }
+        (
+            "当受到致命伤害时，你将转而恢复生命值上限的%，以及内力上限的%，且对伤害和控制类限制效果免疫，持续@秒。该效果每@秒只能生效一次。",
+            &[Param::Scalar(hp), Param::Scalar(sp), Param::Scalar(dur), Param::Scalar(icd)],
+        ) if (hp - sp).abs() < 1e-6 => {
+            extra = [icd, 0.];
+            (Kind::CheatDeathNearDeath, hp, dur)
+        }
+        (
+            "致命伤害现在将使你的生命值降低至%。在随后的@秒内，你受到的伤害降低%，并且对所有控制类限制效果免疫。该效果每@秒内只能生效一次。",
+            &[Param::Scalar(hp), Param::Scalar(dur), Param::Scalar(dr), Param::Scalar(icd)],
+        ) => {
+            extra = [dur, icd];
+            (Kind::CheatDeathNervesOfSteel, hp, dr)
+        }
+        (
+            "当你受到致命伤害时，你会自动进入灵魂界域，持续@秒，并能恢复至生命值上限的%。该效果每@秒只能生效一次。",
+            &[Param::Scalar(dur), Param::Scalar(hp), Param::Scalar(icd)],
+        ) => {
+            extra = [icd, 0.];
+            (Kind::CheatDeathSpiritVessel, hp, dur)
+        }
+        (
+            "当你受到致命伤害时不会死亡，而会隐形@秒，并恢复生命值上限的%。该效果每@秒只能触发一次。",
+            &[Param::Scalar(dur), Param::Scalar(hp), Param::Scalar(icd)],
+        ) => {
+            extra = [icd, 0.];
+            (Kind::CheatDeathAwareness, hp, dur)
+        }
+        (
+            "当你受到一次致命伤害时，你将获得一个相当于生命值上限%的护盾，持续@秒，同时释放一道冲击波击退敌人并使其昏迷@秒。该效果每@秒只能生效一次。",
+            &[Param::Scalar(sh), Param::Scalar(dur), Param::Scalar(stun), Param::Scalar(icd)],
+        ) => {
+            extra = [stun, icd];
+            (Kind::CheatDeathShieldShock, sh, dur)
+        }
+        (
+            "当你受到致命伤害时，你免疫所有伤害，持续@秒。此外，你每一名仆从恢复你生命值的%。该效果每@秒只能生效一次。",
+            &[Param::Scalar(dur), Param::Scalar(per), Param::Scalar(icd)],
+        ) => {
+            extra = [icd, 0.];
+            (Kind::CheatDeathFinalService, per, dur)
+        }
+        (
+            "当你受到致命伤害时，会对伤害免疫，并且造成的伤害提高%，同时每次消灭获得@点生命值，持续@秒。该效果每@秒只能生效一次。",
+            &[Param::Scalar(dmg), Param::HealingCoeff(lok), Param::Scalar(dur), Param::Scalar(icd)],
+        ) => {
+            extra = [dur, icd];
+            (Kind::CheatDeathIndestructible, dmg, lok)
+        }
+        (
+            "你对生命值高于%的敌人造成伤害时，可使攻击速度提高%，持续@秒。",
+            &[Param::Scalar(thresh), Param::Scalar(as_bonus), Param::Scalar(dur)],
+        ) => {
+            extra = [dur, 0.];
+            (Kind::HealthyHitAttackSpeed, as_bonus, thresh)
+        }
+        (
+            "每当在@码内有敌人死去时，即可恢复你生命值上限和法力值上限的%，你所有技能的冷却时间也可被缩短@秒。有些物品可提升你的金钱拾取范围，该类物品也能提升这一效果的影响范围。",
+            &[Param::Scalar(radius), Param::Scalar(pct), Param::Scalar(cdr)],
+        ) => {
+            extra = [cdr, 0.];
+            (Kind::NearbyDeathRestore, pct, radius)
+        }
+        (
+            "在消灭或协助消灭一名敌人后，力量提高%，持续@秒。该效果最多可叠加@层。",
+            &[Param::Scalar(per), Param::Scalar(dur), Param::Scalar(cap)],
+        ) => {
+            extra = [cap, 0.];
+            (Kind::KillPrimaryStack, per, dur)
+        }
+        (
+            "每移动@码距离将使你造成的伤害提高%，持续@秒。",
+            &[Param::Scalar(dist), Param::Scalar(dmg), Param::Scalar(dur)],
+        ) => {
+            extra = [dur, 0.];
+            (Kind::MoveDistanceDamage, dmg, dist)
+        }
+        (
+            "在你附近@码内的每个敌人都可使你伤害提高%，最多可提高%。",
+            &[Param::Scalar(radius), Param::Scalar(per), Param::Scalar(cap)],
+        ) => {
+            extra = [cap, 0.];
+            (Kind::NearbyEnemyDamageCap, per, radius)
+        }
+        (
+            "静止不动时每秒可获得生命值上限~的生命恢复加成，最多可叠加@次。该加成效果会在移动后@秒重置。",
+            &[Param::Scalar(per), Param::Scalar(cap), Param::Scalar(reset)],
+        ) => {
+            extra = [reset, 0.];
+            (Kind::StillRegenStacks, per, cap)
+        }
+        (
+            "静止站立@秒，使下列属性得到提升：{icon:bullet}护甲值：提高%{icon:bullet}所有抗性：提高%{icon:bullet}伤害：提高%",
+            &[Param::Scalar(delay), Param::Scalar(armor), Param::Scalar(res), Param::Scalar(dmg)],
+        ) if (armor - res).abs() < 1e-6 => {
+            extra = [dmg, 0.];
+            (Kind::StillArmorResistDamage, delay, armor)
+        }
+        (
+            "当你受到生命球治疗时，每秒获得%的生命恢复速度以及%的移动速度加成，持续@秒。该加成效果最多叠加@次。",
+            &[Param::Scalar(regen), Param::Scalar(spd), Param::Scalar(dur), Param::Scalar(cap)],
+        ) => {
+            extra = [dur, cap];
+            (Kind::GlobeRegenSpeedStacks, regen, spd)
+        }
+        (
+            "每当你被生命球治疗时，你即可获得自身法力值上限的%，且智力提高%，持续@秒。智力加成效果最多可叠加@次。",
+            &[Param::Scalar(mana), Param::Scalar(intel), Param::Scalar(dur), Param::Scalar(cap)],
+        ) => {
+            extra = [dur, cap];
+            (Kind::GlobeManaIntStacks, mana, intel)
+        }
+        (
+            "战马冲锋的冷却时间缩短%，轰击的冷却时间缩短%。斗阵造成的伤害提高%。",
+            &[Param::Scalar(steed), Param::Scalar(bomb), Param::Scalar(phalanx)],
+        ) => {
+            target_groups.push((0, &["战马冲锋"]));
+            target_groups.push((1, &["轰击"]));
+            target_groups.push((2, &["斗阵"]));
+            extra = [phalanx, 0.];
+            (Kind::TripleSkillGroupBonus, steed, bomb)
+        }
         _ => return None,
     };
     let result = Rule {
@@ -545,7 +693,7 @@ fn rule(
         secondary,
         grant: None,
     };
-    if !result.valid() {
+    if !result.valid() || !result.valid_extra(extra) {
         return None;
     }
     let mut resolved = Vec::new();
@@ -564,7 +712,7 @@ fn rule(
     if (kind.needs_targets() && !groups_ok) || (!kind.needs_targets() && !resolved.is_empty()) {
         return None;
     }
-    Some((result, resolved))
+    Some((result, resolved, extra))
 }
 
 fn grant_target<'a>(
@@ -598,6 +746,7 @@ fn grant_texts(arc: &CascArchive) -> Option<HashMap<String, String>> {
 pub(super) struct Compiled {
     pub rules: Rules,
     pub targets: Targets,
+    pub extras: Extras,
     pub healing_curve: Option<HealingCurve>,
     // Affix hash to the granting ItemPassive SNO. The original parameter is
     // retained in the save. The catalog resolves it to the current skill.
@@ -671,16 +820,19 @@ pub(super) fn compile(
                         .flatten()
                 },
             )
-            .filter(|(r, _)| {
+            .filter(|(r, _, _)| {
                 !matches!(r.kind, Kind::PrimaryHatred | Kind::PrimaryWrath)
                     || generators.contains(&class)
             })
         })();
         numeric.add(value.is_some(), || id.to_string());
-        if let Some((v, tgts)) = value {
+        if let Some((v, tgts, ext)) = value {
             out.rules.insert(id, v);
             if !tgts.is_empty() {
                 out.targets.insert(id, tgts);
+            }
+            if v.kind.needs_extra() {
+                out.extras.insert(id, ext);
             }
         }
     }
@@ -775,6 +927,23 @@ impl CatalogPack {
         };
         decode_targets(b).ok_or_else(|| "invalid PSKT section".into())
     }
+    pub(crate) fn set_passive_extras(&mut self, extras: &Extras) {
+        let mut bytes = Vec::with_capacity(8 + extras.len() * EXTRA_STRIDE);
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&(extras.len() as u32).to_le_bytes());
+        for (&passive_id, &[e0, e1]) in extras {
+            bytes.extend_from_slice(&passive_id.to_le_bytes());
+            bytes.extend_from_slice(&e0.to_le_bytes());
+            bytes.extend_from_slice(&e1.to_le_bytes());
+        }
+        self.set_section(EXTRA_TAG, bytes);
+    }
+    pub fn passive_extras(&self) -> Result<Extras, String> {
+        let Some(b) = self.section(EXTRA_TAG) else {
+            return Ok(Extras::new());
+        };
+        decode_extras(b).ok_or_else(|| "invalid PSKE section".into())
+    }
     pub(crate) fn set_healing_curve(&mut self, curve: Option<&HealingCurve>) {
         let Some(curve) = curve else {
             return;
@@ -816,6 +985,32 @@ fn decode_healing_curve(bytes: &[u8]) -> Option<HealingCurve> {
     }
     Some(out)
 }
+fn decode_extras(bytes: &[u8]) -> Option<Extras> {
+    let (header, body) = bytes.split_at_checked(8)?;
+    let (rows, tail) = body.as_chunks::<EXTRA_STRIDE>();
+    if !tail.is_empty()
+        || header[..4] != 1u32.to_le_bytes()
+        || u32::from_le_bytes(header[4..].try_into().ok()?) as usize != rows.len()
+    {
+        return None;
+    }
+    let mut out = Extras::new();
+    for row in rows {
+        let passive_id = i32::from_le_bytes(row[..4].try_into().ok()?);
+        let e0 = f32::from_le_bytes(row[4..8].try_into().ok()?);
+        let e1 = f32::from_le_bytes(row[8..12].try_into().ok()?);
+        if passive_id <= 0
+            || !e0.is_finite()
+            || !e1.is_finite()
+            || e0 < 0.
+            || e1 < 0.
+            || out.insert(passive_id, [e0, e1]).is_some()
+        {
+            return None;
+        }
+    }
+    Some(out)
+}
 fn decode_targets(bytes: &[u8]) -> Option<Targets> {
     let (header, body) = bytes.split_at_checked(8)?;
     let (rows, tail) = body.as_chunks::<TARGET_STRIDE>();
@@ -833,7 +1028,7 @@ fn decode_targets(bytes: &[u8]) -> Option<Targets> {
         let skill_sno = i32::from_le_bytes(row[5..9].try_into().ok()?);
         if passive_id <= 0
             || skill_sno <= 0
-            || group > 1
+            || group > 2
             || !seen.insert((passive_id, group, skill_sno))
         {
             return None;
@@ -940,7 +1135,7 @@ mod tests {
                 },
                 no_skill,
             )
-            .map(|(r, _)| r)
+            .map(|(r, _, _)| r)
         };
         let r = parse(text, HeroClass::Barbarian).unwrap();
         assert_eq!(
@@ -970,7 +1165,7 @@ mod tests {
                 },
                 no_skill,
             )
-            .map(|(r, _)| r)
+            .map(|(r, _, _)| r)
         };
         let r = check(radius).unwrap();
         assert_eq!(
@@ -1012,7 +1207,7 @@ mod tests {
                 },
                 |_| None,
             )
-            .map(|(r, _)| r)
+            .map(|(r, _, _)| r)
         };
         let r = parse(t).unwrap();
         assert_eq!((r.kind, r.value, r.secondary), (Kind::Close, 0.3, 15.));
@@ -1064,12 +1259,22 @@ mod tests {
             assert!(decode_targets(&tb[..i]).is_none());
         }
         let mut bad_group = tb.to_vec();
-        bad_group[12] = 2;
+        bad_group[12] = 3;
         assert!(decode_targets(&bad_group).is_none());
         let mut dup = tb.to_vec();
         let first_row = dup[8..17].to_vec();
         dup[17..26].copy_from_slice(&first_row);
         assert!(decode_targets(&dup).is_none());
+
+        assert!(c.passive_extras().unwrap().is_empty());
+        let exts = Extras::from([(156484, [60.0, 0.0]), (217819, [3.0, 60.0])]);
+        c.set_passive_extras(&exts);
+        assert_eq!(c.passive_extras().unwrap(), exts);
+        let eb = c.section(EXTRA_TAG).unwrap();
+        assert!(decode_extras(&eb[..eb.len() - 4]).is_none());
+        let mut neg = eb.to_vec();
+        neg[12..16].copy_from_slice(&(-1.0f32).to_le_bytes());
+        assert!(decode_extras(&neg).is_none());
 
         assert!(c.healing_curve().unwrap().is_none());
         let mut curve = [0.0f32; 70];
@@ -1251,7 +1456,7 @@ mod tests {
             ("号令骸骨", 453801),
             ("号令傀儡", 451537),
         ]);
-        let (ts_rule, ts_tgts) = rule(
+        let (ts_rule, ts_tgts, _) = rule(
             "惩罚、盾牌猛击和祝福之盾的伤害提高 {c_green}[{Script Formula 0} * 100]%{/c_green} 。\n\n盾闪的冷却时间缩短 {c_green}[{Script Formula 1} * 100]%{/c_green} 。",
             HeroClass::Crusader,
             |i| [0.2, 0.3].get(usize::from(i)).copied().map(Param::Scalar),
@@ -1273,7 +1478,7 @@ mod tests {
             |name| (name != "盾闪").then(|| skills.get(name).copied()).flatten(),
         )
         .is_none());
-        let (cotd_rule, cotd_tgts) = rule(
+        let (cotd_rule, cotd_tgts, _) = rule(
             "号令骸骨的精魂消耗和号令傀儡的冷却时间降低 {c_green}[{Script Formula 0}*100]%{/c_green} 。",
             HeroClass::Necromancer,
             |i| (i == 0).then_some(Param::Scalar(0.3)),
@@ -1285,6 +1490,41 @@ mod tests {
             (Kind::SkillCostAndCooldown, 0.3, 0.)
         );
         assert_eq!(cotd_tgts, vec![(0, 453801), (1, 451537)]);
+
+        // Awareness product-of-formulas and Indestructible multi-param + Healing curve.
+        let (aware_rule, _, aware_ext) = rule(
+            "当你受到致命伤害时不会死亡，而会隐形 {c_green}{Script Formula 0}{/c_green} 秒，并恢复生命值上限的 {c_green}[{Script Formula 0}*{Script Formula 1}*100]%{/c_green} 。\n\n该效果每 {c_green}{Script Formula 2}{/c_green} 秒只能触发一次。",
+            HeroClass::DemonHunter,
+            |i| [2.0, 0.25, 60.0].get(usize::from(i)).copied().map(Param::Scalar),
+            no_skill,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                aware_rule.kind,
+                aware_rule.value,
+                aware_rule.secondary,
+                aware_ext
+            ),
+            (Kind::CheatDeathAwareness, 0.5, 2.0, [60.0, 0.0])
+        );
+        let (ind_rule, _, ind_ext) = rule(
+            "当你受到致命伤害时，会对伤害免疫，并且造成的伤害提高 {c_green}[{Script Formula 0} * 100]%{/c_green} ，同时每次消灭获得 {c_green}{Script Formula 1}{/c_green} 点生命值，持续 {c_green}{Script Formula 2}{/c_green} 秒。\n\n该效果每 {c_green}{Script Formula 3}{/c_green} 秒只能生效一次。",
+            HeroClass::Crusader,
+            |i| match i {
+                0 => Some(Param::Scalar(0.35)),
+                1 => Some(Param::HealingCoeff(0.2)),
+                2 => Some(Param::Scalar(5.0)),
+                3 => Some(Param::Scalar(60.0)),
+                _ => None,
+            },
+            no_skill,
+        )
+        .unwrap();
+        assert_eq!(
+            (ind_rule.kind, ind_rule.value, ind_rule.secondary, ind_ext),
+            (Kind::CheatDeathIndestructible, 0.35, 0.2, [5.0, 60.0])
+        );
 
         // Healing-curve templates require HealingCoeff and reject plain scalars.
         let trans = rule(

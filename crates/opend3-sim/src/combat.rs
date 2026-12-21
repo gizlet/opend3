@@ -227,6 +227,7 @@ struct ActiveTargetedPassive {
     kind: crate::passives::Kind,
     value: f32,
     secondary: f32,
+    extra: [f32; 2],
     targets: Vec<(u8, i32)>,
 }
 
@@ -300,6 +301,25 @@ pub struct HeroSim {
     pub dynamo_stacks: u8,
     pub dynamo_armed: f32,
     pub rathma_shield_cd: f32,
+    pub cheat_death_cd: f32,
+    pub cheat_death_buff_timer: f32,
+    pub cheat_death_dr: f32,
+    pub cheat_death_dmg_bonus: f32,
+    pub cheat_death_lok: f32,
+    pub seize_as_timer: f32,
+    pub seize_as_bonus: f32,
+    pub rampage_stacks: u8,
+    pub rampage_timer: f32,
+    pub move_dist_accum: f32,
+    pub momentum_timer: f32,
+    pub momentum_bonus: f32,
+    pub still_time: f32,
+    pub move_since_still: f32,
+    pub brooding_stacks: u8,
+    pub pound_stacks: u8,
+    pub pound_timer: f32,
+    pub feast_stacks: u8,
+    pub feast_timer: f32,
     pub potion_cd: f32,
     pub hit_flash: f32,
     pub invuln_timer: f32,
@@ -394,6 +414,25 @@ impl HeroSim {
             dynamo_stacks: 0,
             dynamo_armed: 0.0,
             rathma_shield_cd: 0.0,
+            cheat_death_cd: 0.0,
+            cheat_death_buff_timer: 0.0,
+            cheat_death_dr: 0.0,
+            cheat_death_dmg_bonus: 0.0,
+            cheat_death_lok: 0.0,
+            seize_as_timer: 0.0,
+            seize_as_bonus: 0.0,
+            rampage_stacks: 0,
+            rampage_timer: 0.0,
+            move_dist_accum: 0.0,
+            momentum_timer: 0.0,
+            momentum_bonus: 0.0,
+            still_time: 0.0,
+            move_since_still: 0.0,
+            brooding_stacks: 0,
+            pound_stacks: 0,
+            pound_timer: 0.0,
+            feast_stacks: 0,
+            feast_timer: 0.0,
             potion_cd: 0.0,
             hit_flash: 0.0,
             invuln_timer: 0.0,
@@ -448,6 +487,25 @@ impl HeroSim {
         self.dynamo_stacks = 0;
         self.dynamo_armed = 0.0;
         self.rathma_shield_cd = 0.0;
+        self.cheat_death_cd = 0.0;
+        self.cheat_death_buff_timer = 0.0;
+        self.cheat_death_dr = 0.0;
+        self.cheat_death_dmg_bonus = 0.0;
+        self.cheat_death_lok = 0.0;
+        self.seize_as_timer = 0.0;
+        self.seize_as_bonus = 0.0;
+        self.rampage_stacks = 0;
+        self.rampage_timer = 0.0;
+        self.move_dist_accum = 0.0;
+        self.momentum_timer = 0.0;
+        self.momentum_bonus = 0.0;
+        self.still_time = 0.0;
+        self.move_since_still = 0.0;
+        self.brooding_stacks = 0;
+        self.pound_stacks = 0;
+        self.pound_timer = 0.0;
+        self.feast_stacks = 0;
+        self.feast_timer = 0.0;
         self.shield_hp = 0.0;
         self.state = AnimState::Idle;
         self.state_time = 0.0;
@@ -790,6 +848,29 @@ impl HeroSim {
                         b.cooldown_pct = combine_pct(b.cooldown_pct, tp.value);
                     }
                 }
+                Kind::TripleSkillGroupBonus => {
+                    if tp
+                        .targets
+                        .iter()
+                        .any(|&(g, id)| g == 0 && id == spec.power_sno)
+                    {
+                        b.cooldown_pct = combine_pct(b.cooldown_pct, tp.value);
+                    }
+                    if tp
+                        .targets
+                        .iter()
+                        .any(|&(g, id)| g == 1 && id == spec.power_sno)
+                    {
+                        b.cooldown_pct = combine_pct(b.cooldown_pct, tp.secondary);
+                    }
+                    if tp
+                        .targets
+                        .iter()
+                        .any(|&(g, id)| g == 2 && id == spec.power_sno)
+                    {
+                        b.damage_pct += tp.extra[0] * 100.;
+                    }
+                }
                 _ => {}
             }
         }
@@ -947,7 +1028,7 @@ impl HeroSim {
             .map(|c| crate::passives::healing_at(c, self.level));
         for p in &self.passive_pool {
             if let Some(rule) = active_rule(p) {
-                rule.apply_with_healing(&mut s, healing);
+                rule.apply_full(&mut s, healing, p.extra);
             } else if p.rule.is_none() && self.equipped_passives.contains(&p.power_sno) {
                 match p.kind {
                     1 => s.armor *= 1.10,
@@ -1002,6 +1083,30 @@ impl HeroSim {
             self.dynamo_stacks = 0;
             self.dynamo_armed = 0.0;
         }
+        if s.passives.healthy_hit_as.is_none() {
+            self.seize_as_timer = 0.0;
+            self.seize_as_bonus = 0.0;
+        }
+        if s.passives.kill_primary_stack.is_none() {
+            self.rampage_stacks = 0;
+            self.rampage_timer = 0.0;
+        }
+        if s.passives.move_dist_dmg.is_none() {
+            self.move_dist_accum = 0.0;
+            self.momentum_timer = 0.0;
+            self.momentum_bonus = 0.0;
+        }
+        if s.passives.still_regen_stacks.is_none() {
+            self.brooding_stacks = 0;
+        }
+        if s.passives.globe_regen_speed.is_none() {
+            self.pound_stacks = 0;
+            self.pound_timer = 0.0;
+        }
+        if s.passives.globe_mana_int.is_none() {
+            self.feast_stacks = 0;
+            self.feast_timer = 0.0;
+        }
         self.targeted_passives.clear();
         for p in &self.passive_pool {
             if let Some(rule) = p.rule {
@@ -1018,6 +1123,7 @@ impl HeroSim {
                         kind: rule.kind,
                         value: rule.value,
                         secondary: rule.secondary,
+                        extra: p.extra,
                         targets: p.targets.clone(),
                     });
                 }
@@ -3174,6 +3280,45 @@ impl CombatWorld {
             }
         }
         self.hero.rathma_shield_cd = (self.hero.rathma_shield_cd - dt).max(0.0);
+        self.hero.cheat_death_cd = (self.hero.cheat_death_cd - dt).max(0.0);
+        if self.hero.cheat_death_buff_timer > 0.0 {
+            self.hero.cheat_death_buff_timer = (self.hero.cheat_death_buff_timer - dt).max(0.0);
+            if self.hero.cheat_death_buff_timer <= 0.0 {
+                self.hero.cheat_death_dr = 0.0;
+                self.hero.cheat_death_dmg_bonus = 0.0;
+                self.hero.cheat_death_lok = 0.0;
+            }
+        }
+        if self.hero.seize_as_timer > 0.0 {
+            self.hero.seize_as_timer = (self.hero.seize_as_timer - dt).max(0.0);
+            if self.hero.seize_as_timer <= 0.0 {
+                self.hero.seize_as_bonus = 0.0;
+            }
+        }
+        if self.hero.rampage_timer > 0.0 {
+            self.hero.rampage_timer = (self.hero.rampage_timer - dt).max(0.0);
+            if self.hero.rampage_timer <= 0.0 {
+                self.hero.rampage_stacks = 0;
+            }
+        }
+        if self.hero.momentum_timer > 0.0 {
+            self.hero.momentum_timer = (self.hero.momentum_timer - dt).max(0.0);
+            if self.hero.momentum_timer <= 0.0 {
+                self.hero.momentum_bonus = 0.0;
+            }
+        }
+        if self.hero.pound_timer > 0.0 {
+            self.hero.pound_timer = (self.hero.pound_timer - dt).max(0.0);
+            if self.hero.pound_timer <= 0.0 {
+                self.hero.pound_stacks = 0;
+            }
+        }
+        if self.hero.feast_timer > 0.0 {
+            self.hero.feast_timer = (self.hero.feast_timer - dt).max(0.0);
+            if self.hero.feast_timer <= 0.0 {
+                self.hero.feast_stacks = 0;
+            }
+        }
         if let Some((sk, rem)) = self.hero.shrine_buff {
             let next = rem - dt;
             self.hero.shrine_buff = if next > 0.0 { Some((sk, next)) } else { None };
@@ -3262,7 +3407,35 @@ impl CombatWorld {
                         (self.hero.discipline + regen * dt).clamp(0.0, self.hero.discipline_max());
                 }
             }
+            let prev_pos = self.hero.pos;
             self.step_hero(input, dt);
+            let moved = ((self.hero.pos[0] - prev_pos[0]).powi(2)
+                + (self.hero.pos[1] - prev_pos[1]).powi(2))
+            .sqrt();
+            if moved > 0.05 {
+                self.hero.still_time = 0.0;
+                self.hero.move_since_still += dt;
+                if let Some((dmg, req, dur)) = self.hero.stats.passives.move_dist_dmg {
+                    self.hero.move_dist_accum += moved;
+                    if self.hero.move_dist_accum >= req {
+                        self.hero.move_dist_accum -= req;
+                        self.hero.momentum_bonus = dmg;
+                        self.hero.momentum_timer = self.hero.momentum_timer.max(dur);
+                    }
+                }
+                if let Some((_, _, reset_sec)) = self.hero.stats.passives.still_regen_stacks {
+                    if self.hero.move_since_still >= reset_sec {
+                        self.hero.brooding_stacks = 0;
+                    }
+                }
+            } else {
+                self.hero.still_time += dt;
+                self.hero.move_since_still = 0.0;
+                if let Some((_, max_stacks, _)) = self.hero.stats.passives.still_regen_stacks {
+                    let stacks = (self.hero.still_time.floor() as u8).min(max_stacks);
+                    self.hero.brooding_stacks = self.hero.brooding_stacks.max(stacks);
+                }
+            }
         }
 
         self.step_projectiles(dt);
@@ -3467,11 +3640,20 @@ impl CombatWorld {
                     } else {
                         0.0
                     };
+                    let pound_spd = self
+                        .hero
+                        .stats
+                        .passives
+                        .globe_regen_speed
+                        .map_or(0.0, |(_, spd, _, _)| {
+                            spd * f32::from(self.hero.pound_stacks)
+                        });
                     let spd = HERO_BASE_SPEED
                         * (self.hero.move_speed_mult
                             + self.hero.buff_speed_bonus
                             + hit_spd
                             + cast_spd
+                            + pound_spd
                             + shrine_spd)
                         * move_speed_mult;
                     slide_move(&self.nav, &mut self.hero.pos, mx, my, spd, dt);
@@ -3479,9 +3661,15 @@ impl CombatWorld {
                 }
                 self.hero.ww_tick -= dt;
                 if self.hero.ww_tick <= 0.0 {
+                    let seize = if self.hero.seize_as_timer > 0.0 {
+                        1. + self.hero.seize_as_bonus
+                    } else {
+                        1.
+                    };
                     let as_mult = self
                         .hero
-                        .targeted_attack_speed(self.hero.skills[1].power_sno);
+                        .targeted_attack_speed(self.hero.skills[1].power_sno)
+                        * seize;
                     self.hero.ww_tick = (tick / as_mult).max(0.05);
                     let hpos = self.hero.pos;
                     let eff_range = range * r_rad;
@@ -3575,11 +3763,20 @@ impl CombatWorld {
             } else {
                 0.0
             };
+            let pound_spd = self
+                .hero
+                .stats
+                .passives
+                .globe_regen_speed
+                .map_or(0.0, |(_, spd, _, _)| {
+                    spd * f32::from(self.hero.pound_stacks)
+                });
             let spd = HERO_BASE_SPEED
                 * (self.hero.move_speed_mult
                     + self.hero.buff_speed_bonus
                     + hit_spd
                     + cast_spd
+                    + pound_spd
                     + shrine_spd)
                     .clamp(0.8, 2.05);
             let moved = slide_move(&self.nav, &mut self.hero.pos, mx, my, spd, dt);
@@ -3757,6 +3954,9 @@ impl CombatWorld {
         }
         if let Some((sp, _)) = self.hero.pending_primary.as_ref() {
             rate *= self.hero.targeted_attack_speed(sp.power_sno);
+        }
+        if self.hero.seize_as_timer > 0.0 {
+            rate *= 1. + self.hero.seize_as_bonus;
         }
         self.hero.primary_rate = if rate.is_finite() && rate > 0. {
             rate
@@ -4556,7 +4756,20 @@ impl CombatWorld {
     /// Apply the proximity rule only to regeneration, never to a globe,
     /// potion, hit, kill or the separate town recovery rate.
     fn life_per_second(&self) -> f32 {
-        let pct_regen = self.hero.max_hp * self.hero.stats.passives.max_hp_regen_pct;
+        let brooding = self
+            .hero
+            .stats
+            .passives
+            .still_regen_stacks
+            .map_or(0., |(per, _, _)| per * f32::from(self.hero.brooding_stacks));
+        let pound = self
+            .hero
+            .stats
+            .passives
+            .globe_regen_speed
+            .map_or(0., |(per, _, _, _)| per * f32::from(self.hero.pound_stacks));
+        let pct_regen =
+            self.hero.max_hp * (self.hero.stats.passives.max_hp_regen_pct + brooding + pound);
         let base = self.hero.stats.life_regen.max(0.);
         let Some((radius2, bonus)) = self.hero.stats.passives.nearby_regen.filter(|_| base > 0.)
         else {
@@ -4660,6 +4873,57 @@ impl CombatWorld {
             .map_or(1., |(_, bonus)| 1. + bonus);
         let exposure_stacks = target.exposure_timers.iter().filter(|&&t| t > 0.).count();
         let exposure = 1. + (exposure_stacks as f32) * target.exposure_bonus;
+        let cheat_dmg = if self.hero.cheat_death_buff_timer > 0. {
+            1. + self.hero.cheat_death_dmg_bonus
+        } else {
+            1.
+        };
+        let momentum = if self.hero.momentum_timer > 0. {
+            1. + self.hero.momentum_bonus
+        } else {
+            1.
+        };
+        let unwav_dmg = self
+            .hero
+            .stats
+            .passives
+            .still_ward
+            .filter(|&(delay, _, _)| self.hero.still_time >= delay)
+            .map_or(1., |(_, _, d)| 1. + d);
+        let rampage = self
+            .hero
+            .stats
+            .passives
+            .kill_primary_stack
+            .map_or(1., |(per, _, _)| {
+                1. + per * f32::from(self.hero.rampage_stacks)
+            });
+        let feast = self
+            .hero
+            .stats
+            .passives
+            .globe_mana_int
+            .map_or(1., |(_, intel, _, _)| {
+                1. + intel * f32::from(self.hero.feast_stacks)
+            });
+        let provocation =
+            self.hero
+                .stats
+                .passives
+                .nearby_enemy_dmg_cap
+                .map_or(1., |(per, radius2, cap)| {
+                    let hpos = [self.hero.pos[0], self.hero.pos[1]];
+                    let cnt = self
+                        .monsters
+                        .iter()
+                        .filter(|m| {
+                            m.is_alive()
+                                && m.behavior != MonsterBehavior::Destructible
+                                && dist2_xy(hpos, [m.pos[0], m.pos[1]]) <= radius2
+                        })
+                        .count();
+                    1. + (cnt as f32 * per).min(cap)
+                });
         let passive = self
             .hero
             .stats
@@ -4668,6 +4932,12 @@ impl CombatWorld {
             * (1. + self.hero.stats.passives.all_damage)
             * berserker
             * exposure
+            * cheat_dmg
+            * momentum
+            * unwav_dmg
+            * rampage
+            * feast
+            * provocation
             * self.hero.targeted_distant_damage(meta.power_sno, distance);
         let steady_aim = self
             .hero
@@ -5101,9 +5371,34 @@ impl CombatWorld {
                 self.push_toast("首领已被击败！", [1.0, 0.84, 0.32, 1.0]);
             }
             if self.hero.is_alive() {
-                self.hero.hp = (self.hero.hp + stats.life_on_kill).min(self.hero.max_hp);
+                let bonus_lok = if self.hero.cheat_death_buff_timer > 0. {
+                    self.hero.cheat_death_lok
+                } else {
+                    0.
+                };
+                self.hero.hp =
+                    (self.hero.hp + stats.life_on_kill + bonus_lok).min(self.hero.max_hp);
                 self.hero.fury = (self.hero.fury + stats.resource_for(self.hero.class).on_kill)
                     .min(self.hero.max_fury);
+                if let Some((pct, base_r, cdr)) = stats.passives.nearby_death_restore {
+                    let r = base_r + stats.pickup_radius.max(0.);
+                    if dist2_xy([self.hero.pos[0], self.hero.pos[1]], [mpos[0], mpos[1]]) <= r * r {
+                        self.hero.hp =
+                            (self.hero.hp + self.hero.max_hp * pct).min(self.hero.max_hp);
+                        self.hero.fury =
+                            (self.hero.fury + self.hero.max_fury * pct).min(self.hero.max_fury);
+                        for cd in &mut self.hero.skill_cds {
+                            if *cd > 0. {
+                                *cd = (*cd - cdr).max(0.);
+                            }
+                        }
+                        self.hero.dash_cd = self.hero.skill_cds[2];
+                    }
+                }
+                if let Some((_, dur, cap)) = stats.passives.kill_primary_stack {
+                    self.hero.rampage_stacks = self.hero.rampage_stacks.saturating_add(1).min(cap);
+                    self.hero.rampage_timer = self.hero.rampage_timer.max(dur);
+                }
             }
             self.grant_hero_xp(xp.saturating_add(stats.exp_on_kill.max(0.) as u32));
         } else {
@@ -5134,6 +5429,16 @@ impl CombatWorld {
                     let heal =
                         (self.hero.max_hp * frac + self.hero.stats.health_globe_bonus).round();
                     self.hero.hp = (self.hero.hp + heal).min(self.hero.max_hp);
+                    if let Some((_, _, dur, cap)) = self.hero.stats.passives.globe_regen_speed {
+                        self.hero.pound_stacks = self.hero.pound_stacks.saturating_add(1).min(cap);
+                        self.hero.pound_timer = self.hero.pound_timer.max(dur);
+                    }
+                    if let Some((mana_pct, _, dur, cap)) = self.hero.stats.passives.globe_mana_int {
+                        self.hero.fury = (self.hero.fury + self.hero.max_fury * mana_pct)
+                            .min(self.hero.max_fury);
+                        self.hero.feast_stacks = self.hero.feast_stacks.saturating_add(1).min(cap);
+                        self.hero.feast_timer = self.hero.feast_timer.max(dur);
+                    }
                     collected_globe = true;
                     false
                 }
@@ -5171,6 +5476,13 @@ impl CombatWorld {
             if let Some((bonus, dur)) = passives.hit_move_speed {
                 self.hero.hit_speed_bonus = bonus;
                 self.hero.hit_speed_timer = self.hero.hit_speed_timer.max(dur);
+            }
+            if let Some((as_bonus, thresh, dur)) = passives.healthy_hit_as {
+                let t = &self.monsters[idx];
+                if t.max_hp > 0. && t.hp / t.max_hp > thresh {
+                    self.hero.seize_as_bonus = self.hero.seize_as_bonus.max(as_bonus);
+                    self.hero.seize_as_timer = self.hero.seize_as_timer.max(dur);
+                }
             }
             let mut vq: Option<(f32, f32)> = None;
             for tp in &self.hero.targeted_passives {
@@ -6233,13 +6545,27 @@ impl CombatWorld {
             .map_or(1.0, |(base, per_minion)| {
                 1.0 + (base - per_minion * self.summons.len() as f32).max(0.0)
             });
+        let unwav_def = self
+            .hero
+            .stats
+            .passives
+            .still_ward
+            .filter(|&(delay, _, _)| self.hero.still_time >= delay)
+            .map_or(1.0, |(_, def, _)| 1.0 + def);
         // Same armor curve as DerivedStats::toughness. Keep fractional HP damage.
         let armor =
-            ((self.hero.armor + self.hero.buff_armor_bonus) * blessed * stand_alone).max(0.0);
+            ((self.hero.armor + self.hero.buff_armor_bonus) * blessed * stand_alone * unwav_def)
+                .max(0.0);
         let mut dmg = raw * barb_mit * (120.0 / (120.0 + armor));
+        if unwav_def > 1.0 {
+            dmg /= unwav_def;
+        }
         dmg *= 1.0 - self.hero.stats.damage_reduction.clamp(0.0, 90.0) * 0.01;
         if let Some(red) = self.hero.relentless_active() {
             dmg *= (1.0 - red).max(0.0);
+        }
+        if self.hero.cheat_death_buff_timer > 0.0 && self.hero.cheat_death_dr > 0.0 {
+            dmg *= (1.0 - self.hero.cheat_death_dr).max(0.0);
         }
         if self.hero.stats.block_chance > 0.0
             && self.next_f32() < self.hero.stats.block_chance * 0.01
@@ -6306,6 +6632,92 @@ impl CombatWorld {
             max_age: 0.75,
         });
         if self.hero.hp <= 0.0 {
+            if self.hero.cheat_death_cd <= 0.0 {
+                if let Some(spec) = self.hero.stats.passives.cheat_death {
+                    use crate::passives::CheatDeathSpec;
+                    match spec {
+                        CheatDeathSpec::NearDeath {
+                            restore_frac,
+                            invuln,
+                            icd,
+                        } => {
+                            self.hero.hp = (self.hero.max_hp * restore_frac).max(1.0);
+                            self.hero.fury = (self.hero.max_fury * restore_frac)
+                                .max(self.hero.fury)
+                                .min(self.hero.max_fury);
+                            self.hero.invuln_timer = self.hero.invuln_timer.max(invuln);
+                            self.hero.root_timer = 0.0;
+                            self.hero.cheat_death_cd = icd;
+                        }
+                        CheatDeathSpec::NervesOfSteel {
+                            hp_frac,
+                            dr,
+                            dur,
+                            icd,
+                        } => {
+                            self.hero.hp = (self.hero.max_hp * hp_frac).max(1.0);
+                            self.hero.cheat_death_dr = dr;
+                            self.hero.cheat_death_buff_timer = dur;
+                            self.hero.root_timer = 0.0;
+                            self.hero.cheat_death_cd = icd;
+                        }
+                        CheatDeathSpec::RestoreInvuln {
+                            hp_frac,
+                            invuln,
+                            icd,
+                        } => {
+                            self.hero.hp = (self.hero.max_hp * hp_frac).max(1.0);
+                            self.hero.invuln_timer = self.hero.invuln_timer.max(invuln);
+                            self.hero.cheat_death_cd = icd;
+                        }
+                        CheatDeathSpec::ShieldShock {
+                            shield_frac,
+                            dur,
+                            stun,
+                            icd,
+                        } => {
+                            self.hero.hp = 1.0;
+                            self.hero.shield_hp =
+                                self.hero.shield_hp.max(self.hero.max_hp * shield_frac);
+                            self.hero.buff_timer = self.hero.buff_timer.max(dur);
+                            for m in &mut self.monsters {
+                                if m.is_alive()
+                                    && m.behavior != MonsterBehavior::Destructible
+                                    && dist2_xy([p[0], p[1]], [m.pos[0], m.pos[1]]) <= 20.0 * 20.0
+                                {
+                                    m.stun_timer = m.stun_timer.max(stun);
+                                }
+                            }
+                            self.hero.cheat_death_cd = icd;
+                        }
+                        CheatDeathSpec::FinalService {
+                            per_minion_frac,
+                            invuln,
+                            icd,
+                        } => {
+                            let frac = (per_minion_frac * self.summons.len() as f32).min(1.0);
+                            self.hero.hp = (self.hero.max_hp * frac).max(1.0);
+                            self.hero.invuln_timer = self.hero.invuln_timer.max(invuln);
+                            self.hero.cheat_death_cd = icd;
+                        }
+                        CheatDeathSpec::Indestructible {
+                            dmg_bonus,
+                            lok,
+                            dur,
+                            icd,
+                        } => {
+                            self.hero.hp = 1.0;
+                            self.hero.invuln_timer = self.hero.invuln_timer.max(dur);
+                            self.hero.cheat_death_dmg_bonus = dmg_bonus;
+                            self.hero.cheat_death_lok = lok;
+                            self.hero.cheat_death_buff_timer = dur;
+                            self.hero.cheat_death_cd = icd;
+                        }
+                    }
+                    self.spawn_ring(p, 1.5, 14.0, [1.0, 0.90, 0.36, 0.95], 0.45);
+                    return;
+                }
+            }
             self.hero.set_state(AnimState::Death);
             self.spawn_ring(p, 1.5, 14.0, [0.95, 0.12, 0.12, 0.90], 0.55);
         }
@@ -10835,5 +11247,120 @@ mod tests {
         w.hero.skill_cds[3] = 0.;
         assert!(w.begin_cast(3).is_some());
         assert_eq!(w.hero.invuln_timer, 0.);
+    }
+
+    #[test]
+    fn multi_param_cheat_death_globe_kill_still_and_lord_commander_work() {
+        use crate::passives::{Kind, Rule};
+
+        let mk_p =
+            |sno: i32, class, kind, value, secondary, extra: [f32; 2], targets: Vec<(u8, i32)>| {
+                let mut p = PassiveSpec::from_catalog(sno, "p", "p", 1);
+                p.rule = Some(Rule {
+                    class,
+                    kind,
+                    value,
+                    secondary,
+                    grant: None,
+                });
+                p.extra = extra;
+                p.targets = targets;
+                p
+            };
+
+        // 1. Cheat-death: Monk NearDeathExperience triggers once, respects 60s ICD
+        let mut w = CombatWorld::new(flat_nav(40, 40), "test".into(), [42., 42., 0.], None);
+        w.hero.set_class(HeroClass::Monk, &Default::default(), &[]);
+        w.hero.passive_pool = vec![mk_p(
+            156484,
+            HeroClass::Monk,
+            Kind::CheatDeathNearDeath,
+            0.35,
+            2.0,
+            [60.0, 0.0],
+            vec![],
+        )];
+        w.hero.equipped_passives = vec![156484];
+        w.hero.recompute_stats(&[]);
+        w.hero.max_hp = 1000.;
+        w.hero.hp = 100.;
+        w.hero.armor = 0.;
+        w.apply_resisted_damage_to_hero(500.);
+        assert!(w.hero.is_alive());
+        assert!((w.hero.hp - 350.).abs() < 1e-2);
+        assert!((w.hero.invuln_timer - 2.0).abs() < 1e-2);
+        assert!((w.hero.cheat_death_cd - 60.0).abs() < 1e-2);
+        // Second lethal hit while on ICD kills the hero
+        w.hero.invuln_timer = 0.;
+        w.apply_resisted_damage_to_hero(1000.);
+        assert!(!w.hero.is_alive());
+
+        // 2. Crusader Lord Commander (3 target groups)
+        w.hero
+            .set_class(HeroClass::Crusader, &Default::default(), &[]);
+        w.hero.passive_pool = vec![mk_p(
+            348741,
+            HeroClass::Crusader,
+            Kind::TripleSkillGroupBonus,
+            0.25,
+            0.35,
+            [0.20, 0.0],
+            vec![(0, 243853), (1, 284876), (2, 330729)],
+        )];
+        w.hero.equipped_passives = vec![348741];
+        w.hero.recompute_stats(&[]);
+        let mut s0 = w.hero.skills[2].clone();
+        s0.power_sno = 243853;
+        let mut s1 = w.hero.skills[3].clone();
+        s1.power_sno = 284876;
+        let mut s2 = w.hero.skills[3].clone();
+        s2.power_sno = 330729;
+        assert!((w.hero.bonuses(&s0).cooldown_pct - 25.).abs() < 1e-3);
+        assert!((w.hero.bonuses(&s1).cooldown_pct - 35.).abs() < 1e-3);
+        assert!((w.hero.bonuses(&s2).damage_pct - 20.).abs() < 1e-3);
+
+        // 3. WitchDoctor GraveInjustice (nearby kill restores HP/Mana and cuts CDs) + GruesomeFeast (globe)
+        w.hero
+            .set_class(HeroClass::WitchDoctor, &Default::default(), &[]);
+        w.hero.passive_pool = vec![
+            mk_p(
+                218191,
+                HeroClass::WitchDoctor,
+                Kind::NearbyDeathRestore,
+                0.01,
+                20.0,
+                [1.0, 0.0],
+                vec![],
+            ),
+            mk_p(
+                208594,
+                HeroClass::WitchDoctor,
+                Kind::GlobeManaIntStacks,
+                0.10,
+                0.10,
+                [15.0, 5.0],
+                vec![],
+            ),
+        ];
+        w.hero.equipped_passives = vec![218191, 208594];
+        w.hero.recompute_stats(&[]);
+        w.hero.max_hp = 1000.;
+        w.hero.hp = 500.;
+        w.hero.fury = 100.;
+        w.hero.skill_cds[3] = 5.0;
+        w.spawn_monster(MonsterStats::default(), 0, [46., 42., 0.], 1, false, None);
+        w.monsters[0].hp = 10.;
+        w.resolve_monster_damage(0, 50., None);
+        assert!((w.hero.hp - 510.).abs() < 1e-2);
+        assert!((w.hero.skill_cds[3] - 4.0).abs() < 1e-2);
+        w.drops.push(GroundDrop {
+            id: 999,
+            pos: w.hero.pos,
+            kind: DropKind::HealthGlobe(0.1),
+            age: 0.0,
+        });
+        w.step_drops(false);
+        assert_eq!(w.hero.feast_stacks, 1);
+        assert!((w.hero.feast_timer - 15.0).abs() < 1e-2);
     }
 }
