@@ -19,6 +19,8 @@ pub const UI_ATLAS_KEY: &str = "ui/atlas";
 pub const UI_MENU_ATLAS_KEY: &str = "ui/menu_atlas";
 pub const FX_ATLAS_KEY: &str = "fx/atlas";
 pub const UI_ATLAS_DIM: u32 = 1024;
+pub const UI_MENU_ATLAS_W: u32 = 1024;
+pub const UI_MENU_ATLAS_H: u32 = 2048;
 pub const FX_ATLAS_DIM: u32 = 512;
 const PAD: u32 = 2;
 
@@ -618,12 +620,13 @@ fn find_frame<'a>(frames: &'a [TexFrame], name: &str) -> Option<&'a TexFrame> {
         })
 }
 
-/// Build the dedicated `1024×1024` gothic menu & character-select UI atlas (`ui/menu_atlas`)
+/// Build the dedicated `1024×2048` gothic menu, Switch HUD & modal UI atlas (`ui/menu_atlas`)
 /// from official Blizzard CASC sheets: zhCN Diablo III logo, 7 sculpted class crests + energy
 /// glows, embossed crimson gothic buttons, hero-select list bars, carved stone window corners,
-/// console dividers/frames, and gothic tab badges.
+/// console dividers/frames, Switch skill circles & rune gems, inventory slots & rarity backdrops,
+/// tooltip filigree caps, waypoint stone tiles & markers, conversation base, and circular minimap rim.
 pub fn build_menu_atlas(arc: &CascArchive) -> Option<BuiltMenuAtlas> {
-    let mut packer = ShelfPacker::new(UI_ATLAS_DIM, UI_ATLAS_DIM);
+    let mut packer = ShelfPacker::new(UI_MENU_ATLAS_W, UI_MENU_ATLAS_H);
     let mut sprites: Vec<PackedUiSprite> = Vec::new();
     let mut push_sp = |key: &str, uv: [f32; 4]| {
         sprites.push(PackedUiSprite {
@@ -911,6 +914,283 @@ pub fn build_menu_atlas(arc: &CascArchive) -> Option<BuiltMenuAtlas> {
             packer.blit_crop(&dec, tight[0], tight[1], tight[2], tight[3], 40, 40, false)
         {
             push_sp("menu:quest_alert", uv);
+        }
+    }
+
+    // 12. Official Non-Blocking Voice / Conversation Toast Background (2DUIConversation = 37030)
+    if let Some((dec, frames)) = load_ui_tex(arc, 37030) {
+        if let Some(fr) = find_frame(&frames, "Dialog_Base").or_else(|| frames.first()) {
+            let tight = alpha_bbox_uv(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 10);
+            if let Some(uv) =
+                packer.blit_crop(&dec, tight[0], tight[1], tight[2], tight[3], 380, 84, false)
+            {
+                push_sp("menu:dialog_base", uv);
+            }
+        }
+    }
+
+    // 13. Official Circular Gothic Minimap Rim (2DUIMiniMap = 174117)
+    if let Some((dec, frames)) = load_ui_tex(arc, 174117) {
+        if let Some(fr) = find_frame(&frames, "Minimap_Round") {
+            let tight = alpha_bbox_uv(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 12);
+            if let Some(uv) = packer.blit_crop(
+                &dec, tight[0], tight[1], tight[2], tight[3], 128, 128, false,
+            ) {
+                push_sp("menu:minimap_ring", uv);
+            }
+        }
+    }
+
+    // 14. Official Quest Tracker Gold Divider Line (2DUIObjectives = 115987)
+    if let Some((dec, frames)) = load_ui_tex(arc, 115987) {
+        if let Some(fr) = find_frame(&frames, "Objective_DividerLine") {
+            let tight = alpha_bbox_uv(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 10);
+            if let Some(uv) =
+                packer.blit_crop(&dec, tight[0], tight[1], tight[2], tight[3], 220, 12, false)
+            {
+                push_sp("menu:obj_divider", uv);
+            }
+        }
+    }
+
+    // 15. Official Quest / Lore List Rows, Checkboxes & Section Ribbon (2DUIQuestLore = 73422)
+    if let Some((dec, frames)) = load_ui_tex(arc, 73422) {
+        for (key, fname, dw, dh, tight_crop) in [
+            ("menu:quest_row", "LoreButton_Normal", 256u32, 54u32, true),
+            ("menu:quest_row_sel", "LoreButton_Mouseover", 256, 54, true),
+            ("menu:reward_hdr", "RewardheaderFrame", 240, 30, true),
+            ("menu:check_empty", "Checkbox_Empty", 24, 24, false),
+            ("menu:check_done", "Checkbox_Filled", 24, 24, false),
+            ("menu:reward_gold", "Reward_Gold", 32, 32, true),
+            ("menu:reward_xp", "Reward_XP", 32, 32, true),
+        ] {
+            if let Some(fr) = find_frame(&frames, fname) {
+                let b = if tight_crop {
+                    alpha_bbox_uv(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 10)
+                } else {
+                    [fr.u0, fr.v0, fr.u1, fr.v1]
+                };
+                if let Some(uv) = packer.blit_crop(&dec, b[0], b[1], b[2], b[3], dw, dh, false) {
+                    push_sp(key, uv);
+                }
+            }
+        }
+    }
+
+    // 16. Official Inventory Grid Slots, Rarity Backdrops & Selection Frame (2DUIInventoryGrid = 37044)
+    if let Some((dec, frames)) = load_ui_tex(arc, 37044) {
+        for (key, fname, dw, dh) in [
+            ("menu:inv_slot", "InventoryGrid_Slot", 52u32, 52u32),
+            ("menu:inv_select", "ItemSelectSmall", 52, 52),
+            ("menu:qual_magic", "Quality_Small_Inventory_Magic", 52, 52),
+            ("menu:qual_rare", "Quality_Small_Inventory_Rare", 52, 52),
+            ("menu:qual_leg", "Quality_Small_Inventory_Legendary", 52, 52),
+            ("menu:qual_set", "Quality_Small_Inventory_Set", 52, 52),
+        ] {
+            if let Some(fr) = find_frame(&frames, fname) {
+                if let Some(uv) = packer.blit_crop(&dec, fr.u0, fr.v0, fr.u1, fr.v1, dw, dh, false)
+                {
+                    push_sp(key, uv);
+                }
+            }
+        }
+    }
+
+    // 17. Official Sculpted Tooltip Filigree Caps & Metallic Dividers (2DUITooltip = 74078, 2DUITooltipArt = 37076)
+    if let Some((dec, frames)) = load_ui_tex(arc, 74078) {
+        for (key, fname, dw, dh) in [
+            (
+                "menu:tt_top",
+                "Tooltip_Frame_Top_Filigree_Ancient",
+                260u32,
+                26u32,
+            ),
+            (
+                "menu:tt_bot",
+                "Tooltip_Frame_Bottom_Filigree_Ancient",
+                260,
+                28,
+            ),
+        ] {
+            if let Some(fr) = find_frame(&frames, fname) {
+                let b = alpha_bbox_uv(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 10);
+                if let Some(uv) = packer.blit_crop(&dec, b[0], b[1], b[2], b[3], dw, dh, false) {
+                    push_sp(key, uv);
+                }
+            }
+        }
+    }
+    if let Some((dec, frames)) = load_ui_tex(arc, 37076) {
+        for (key, fname, dw, dh) in [
+            ("menu:tt_stripe", "TooltipStripeThin", 200u32, 22u32),
+            ("menu:tt_skill_frame", "TooltipSkillFrame", 48, 48),
+        ] {
+            if let Some(fr) = find_frame(&frames, fname) {
+                let b = alpha_bbox_uv(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 10);
+                if let Some(uv) = packer.blit_crop(&dec, b[0], b[1], b[2], b[3], dw, dh, false) {
+                    push_sp(key, uv);
+                }
+            }
+        }
+    }
+
+    // 18. Official Waypoint Stone Buttons & Map Markers (2DUIWaypointMap = 344258)
+    if let Some((dec, frames)) = load_ui_tex(arc, 344258) {
+        for (key, fname, dw, dh) in [
+            ("menu:wp_btn", "WaypointMap_ButtonUp", 176u32, 64u32),
+            ("menu:wp_btn_sel", "WaypointMap_ButtonOver", 176, 64),
+            ("menu:wp_town", "WaypointMap_ButtonTownUp", 176, 64),
+            ("menu:wp_town_sel", "WaypointMap_ButtonTownOver", 176, 64),
+            ("menu:wp_mk_town", "WaypointMap_MarkerTown", 36, 36),
+            ("menu:wp_mk_quest", "WaypointMap_MarkerQuest", 36, 36),
+            ("menu:wp_mk_boss", "WaypointMap_MarkerBoss", 36, 36),
+            ("menu:wp_mk_pent", "WaypointMap_MarkerPentagram", 36, 36),
+        ] {
+            if let Some(fr) = find_frame(&frames, fname) {
+                let b = alpha_bbox_uv(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 10);
+                if let Some(uv) = packer.blit_crop(&dec, b[0], b[1], b[2], b[3], dw, dh, false) {
+                    push_sp(key, uv);
+                }
+            }
+        }
+    }
+
+    // 19. Official Switch Console Skill Circles, Rune Crystals, Radial Ring & Quest Icons (2DUIConsoleIcons = 365055)
+    if let Some((dec, frames)) = load_ui_tex(arc, 365055) {
+        let is_center_hollow = |b: [f32; 4]| -> bool {
+            let cx = (((b[0] + b[2]) * 0.5) * dec.width as f32) as u32;
+            let cy = (((b[1] + b[3]) * 0.5) * dec.height as f32) as u32;
+            let mut max_a = 0u8;
+            for dy in -2i32..=2 {
+                for dx in -2i32..=2 {
+                    let x = (cx as i32 + dx).clamp(0, dec.width as i32 - 1) as u32;
+                    let y = (cy as i32 + dy).clamp(0, dec.height as i32 - 1) as u32;
+                    let a = dec.rgba[((y * dec.width + x) as usize) * 4 + 3];
+                    max_a = max_a.max(a);
+                }
+            }
+            max_a < 48
+        };
+        let pick_hollow = |candidates: &[&str]| -> Option<[f32; 4]> {
+            for &name in candidates {
+                if let Some(fr) = find_frame(&frames, name) {
+                    let b = alpha_bbox_uv(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 10);
+                    if is_center_hollow(b) {
+                        return Some(b);
+                    }
+                }
+            }
+            None
+        };
+        if let Some(b) = pick_hollow(&[
+            "Console_SkillSelection_SkillIconCircle",
+            "Console_SkillSelectionIconFrame",
+        ]) {
+            if let Some(uv) = packer.blit_crop(&dec, b[0], b[1], b[2], b[3], 56, 56, false) {
+                push_sp("menu:sk_circle", uv);
+            }
+        }
+        if let Some(b) = pick_hollow(&[
+            "Console_SkillEquippedFrame",
+            "Console_SkillSelectionIconFrame",
+            "Console_SkillSelection_SkillIconCircle",
+        ]) {
+            if let Some(uv) = packer.blit_crop(&dec, b[0], b[1], b[2], b[3], 56, 56, false) {
+                push_sp("menu:sk_circle_eq", uv);
+            }
+        }
+        for (key, fname, dw, dh) in [
+            (
+                "menu:sk_sel",
+                "Console_SkillSelectionIconSelected",
+                64u32,
+                64u32,
+            ),
+            (
+                "menu:loot_ring",
+                "Console_EquippedInventoryLootRing",
+                56,
+                56,
+            ),
+            ("menu:quest_chalice", "Console_Quest_Chalice", 40, 40),
+            ("menu:rune_0", "Console_SkillSelectionRune00", 36, 36),
+            ("menu:rune_1", "Console_SkillSelectionRune01", 32, 32),
+            ("menu:rune_2", "Console_SkillSelectionRune02", 32, 32),
+            ("menu:rune_3", "Console_SkillSelectionRune03", 32, 32),
+            ("menu:rune_4", "Console_SkillSelectionRune04", 32, 32),
+            ("menu:rune_5", "Console_SkillSelectionRune05", 32, 32),
+            (
+                "menu:rune_eq_1",
+                "Console_SkillSelectionRune01_Equipped",
+                32,
+                32,
+            ),
+            (
+                "menu:rune_eq_2",
+                "Console_SkillSelectionRune02_Equipped",
+                32,
+                32,
+            ),
+            (
+                "menu:rune_eq_3",
+                "Console_SkillSelectionRune03_Equipped",
+                32,
+                32,
+            ),
+            (
+                "menu:rune_eq_4",
+                "Console_SkillSelectionRune04_Equipped",
+                32,
+                32,
+            ),
+            (
+                "menu:rune_eq_5",
+                "Console_SkillSelectionRune05_Equipped",
+                32,
+                32,
+            ),
+        ] {
+            if let Some(fr) = find_frame(&frames, fname) {
+                let b = alpha_bbox_uv(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 10);
+                if let Some(uv) = packer.blit_crop(&dec, b[0], b[1], b[2], b[3], dw, dh, false) {
+                    push_sp(key, uv);
+                }
+            }
+        }
+    }
+
+    // 20. Official Metallic Health Bar Frame, XP Bar Fill, Bullet & Soft Radial Glow
+    if let Some((dec, frames)) = load_ui_tex(arc, 197258) {
+        for (key, fname, dw, dh) in [
+            ("menu:bar_base", "EnemyHPbar02_Base", 240u32, 36u32),
+            ("menu:bar_fill", "EnemyHPbar02_Meter_Full", 210, 16),
+        ] {
+            if let Some(fr) = find_frame(&frames, fname) {
+                let b = alpha_bbox_uv(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 10);
+                if let Some(uv) = packer.blit_crop(&dec, b[0], b[1], b[2], b[3], dw, dh, false) {
+                    push_sp(key, uv);
+                }
+            }
+        }
+    }
+    if let Some((dec, frames)) = load_ui_tex(arc, 37022) {
+        for (key, fname, dw, dh) in [
+            ("menu:xp_fill", "ExperienceBarFill01", 220u32, 10u32),
+            ("menu:bullet", "BulletIcon", 16, 16),
+        ] {
+            if let Some(fr) = find_frame(&frames, fname) {
+                let b = alpha_bbox_uv(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 10);
+                if let Some(uv) = packer.blit_crop(&dec, b[0], b[1], b[2], b[3], dw, dh, false) {
+                    push_sp(key, uv);
+                }
+            }
+        }
+    }
+    if let Some((dec, frames)) = load_ui_tex(arc, 37037) {
+        if let Some(fr) = find_frame(&frames, "GlowRound") {
+            if let Some(uv) = packer.blit_crop(&dec, fr.u0, fr.v0, fr.u1, fr.v1, 64, 64, false) {
+                push_sp("menu:glow_round", uv);
+            }
         }
     }
 
