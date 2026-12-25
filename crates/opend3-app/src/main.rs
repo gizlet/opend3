@@ -1118,7 +1118,8 @@ fn split_start(acts: &ActDirs, opts: &mut Opts) -> Result<(u8, Option<SaveData>)
     let Some(path) = opts.save_path().filter(|p| p.is_file()) else {
         return Ok((requested.unwrap_or(first), None));
     };
-    let save = SaveData::read_file(path)?;
+    let mut save = SaveData::read_file(path)?;
+    migrate_legacy_v4_save(acts, &mut save)?;
     let (act, can_save) = match (requested, saved_act(acts, &save)) {
         (Some(act), resume) => (act, resume.is_ok_and(|r| r.act == act && r.can_save)),
         (None, Ok(resume)) => (resume.act, resume.can_save),
@@ -1130,6 +1131,72 @@ fn split_start(acts: &ActDirs, opts: &mut Opts) -> Result<(u8, Option<SaveData>)
         eprintln!("Save does not match the selected campaign, disabling writes for this session");
     }
     Ok((act, Some(save)))
+}
+
+/// Area IDs emitted by pre-v5 Act I packs (before CASC `LevelArea` names replaced
+/// hardcoded Act I aliases).
+fn is_legacy_v4_act1_area(area_id: &str) -> bool {
+    let lower = area_id.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "town_attack"
+            | "tristram"
+            | "cain"
+            | "inn"
+            | "old_ruins"
+            | "cathedral"
+            | "weeping_hollow"
+            | "festering_woods"
+            | "highlands"
+            | "cath_l1"
+            | "cath_l2"
+            | "crypt"
+            | "halls_of_agony"
+    ) || lower.starts_with("__drlg_")
+}
+
+/// Migrate a pre-v5 (`0.1.0-dev.15` and earlier) Act I save onto Act I's hub when Act I
+/// is installed, while preserving the hero's level, gear, gold, and writable save path.
+fn migrate_legacy_v4_save(acts: &ActDirs, save: &mut SaveData) -> Result<bool, String> {
+    if save.quest_checkpoint.is_some() {
+        return Ok(false);
+    }
+    let has_legacy_quest = save
+        .completed_quests
+        .iter()
+        .any(|q| q.eq_ignore_ascii_case("q_fallen_star"));
+    let legacy_area = is_legacy_v4_act1_area(&save.area_id);
+    if !legacy_area && !(save.area_id.is_empty() && has_legacy_quest) {
+        return Ok(false);
+    }
+    let mut has_act1 = false;
+    for (act, dir) in acts {
+        let cat = act_catalog(dir)?;
+        if legacy_area
+            && cat
+                .world_nodes()
+                .iter()
+                .any(|n| n.act == *act && n.id.eq_ignore_ascii_case(&save.area_id))
+        {
+            return Ok(false);
+        }
+        if *act == 1 {
+            has_act1 = true;
+        }
+    }
+    if !has_act1 {
+        return Ok(false);
+    }
+    if legacy_area {
+        eprintln!(
+            "Migrating legacy v4 save area `{}` to Act 1 hub",
+            save.area_id
+        );
+        save.area_id.clear();
+    }
+    save.completed_quests
+        .retain(|q| !q.eq_ignore_ascii_case("q_fallen_star"));
+    Ok(true)
 }
 
 struct Resume {
@@ -1383,6 +1450,46 @@ mod campaign_tests {
         assert_eq!(split_start(&missing, &mut crossed).unwrap().0, 1);
         assert!(crossed.save_path().is_none());
         assert_eq!(current_act(&acts, &opts).unwrap(), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_v4_act1_saves_migrate_to_act1_and_keep_saves_writable() {
+        let root = env::temp_dir().join(format!("opend3-legacy-v4-{}", process::id()));
+        install_catalog(&root, 1, "a1_trout_newtristram", &["q1"]);
+        install_catalog(&root, 2, "a2_caout_ct_refugeecamp_hub", &["q2"]);
+        let acts = opend3_pack::act_pack_dirs(&root);
+        let opts = Opts {
+            save_dir: Some(root.display().to_string()),
+            ..Default::default()
+        };
+        let path = root.join(DEFAULT_SAVE_FILE);
+        for legacy_area in ["town_attack", "tristram", "__drlg_cath_1883"] {
+            let raw = format!(
+                r#"{{"version":1,"hero_class":"Crusader","area_id":"{legacy_area}","level":2,"gold":411,"completed_quests":["q_fallen_star"]}}"#
+            );
+            SaveData::from_json(&raw)
+                .unwrap()
+                .write_atomic(&path)
+                .unwrap();
+            let mut auto = opts.clone();
+            let (act, hero) = split_start(&acts, &mut auto).unwrap();
+            assert_eq!(act, 1);
+            let hero = hero.unwrap();
+            assert_eq!(hero.area_id, "");
+            assert_eq!(hero.level, 2);
+            assert_eq!(hero.inventory.gold, 411);
+            assert!(hero.completed_quests.is_empty());
+            assert_eq!(auto.save_path().as_ref(), Some(&path));
+            // Without Act 1 installed, the legacy Act 1 save remains protected.
+            assert!(split_start(&acts[1..], &mut opts.clone()).is_err());
+        }
+        // A save carrying a v5 quest checkpoint is not treated as a legacy v4 save.
+        let mut with_cp = SaveData::from_json(r#"{"area_id":"town_attack"}"#).unwrap();
+        with_cp.quest_checkpoint =
+            QuestLog::new(act_catalog(&acts[0].1).unwrap().story()).checkpoint();
+        with_cp.write_atomic(&path).unwrap();
+        assert!(split_start(&acts, &mut opts.clone()).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
