@@ -14,7 +14,7 @@ use game_kit_host::font::{FontAtlas, FontConfig};
 use crate::shaders_gen;
 
 const MAX_QUADS: usize = 4096;
-pub const MINIMAP_SIZE: usize = 48;
+pub const MINIMAP_SIZE: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HudTexKind {
@@ -90,7 +90,7 @@ impl HudRenderer {
             width: MINIMAP_SIZE as u32,
             height: MINIMAP_SIZE as u32,
             format: TextureFormat::Rgba8,
-            sampler: SamplerDesc::nearest_clamp(),
+            sampler: SamplerDesc::linear_clamp(),
             mips: &[TextureMip {
                 width: MINIMAP_SIZE as u32,
                 height: MINIMAP_SIZE as u32,
@@ -353,6 +353,28 @@ impl HudRenderer {
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) {
         let (wu, wv) = self.atlas.white_uv();
         self.push_quad_tex(HudTexKind::Font, x, y, x + w, y + h, wu, wv, wu, wv, color);
+    }
+
+    /// Vertical gradient rectangle (interpolated per-vertex on GPU, zero extra draw calls).
+    pub fn rect_grad_v(&mut self, x: f32, y: f32, w: f32, h: f32, top: [u8; 4], bot: [u8; 4]) {
+        let (wu, wv) = self.atlas.white_uv();
+        self.push_quad_colors(
+            HudTexKind::Font,
+            [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+            [[wu, wv]; 4],
+            [top, top, bot, bot],
+        );
+    }
+
+    /// Horizontal gradient rectangle (interpolated per-vertex on GPU, zero extra draw calls).
+    pub fn rect_grad_h(&mut self, x: f32, y: f32, w: f32, h: f32, left: [u8; 4], right: [u8; 4]) {
+        let (wu, wv) = self.atlas.white_uv();
+        self.push_quad_colors(
+            HudTexKind::Font,
+            [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+            [[wu, wv]; 4],
+            [left, right, right, left],
+        );
     }
 
     /// Draw a sprite from the packed Console/Switch 2DUI atlas (`ui/atlas`).
@@ -620,6 +642,16 @@ impl HudRenderer {
         uv: [[f32; 2]; 4],
         color: [u8; 4],
     ) {
+        self.push_quad_colors(tex, p, uv, [color; 4]);
+    }
+
+    fn push_quad_colors(
+        &mut self,
+        tex: HudTexKind,
+        p: [[f32; 2]; 4],
+        uv: [[f32; 2]; 4],
+        colors: [[u8; 4]; 4],
+    ) {
         if self.quad_count + 1 >= MAX_QUADS {
             return;
         }
@@ -628,22 +660,22 @@ impl HudRenderer {
             HudVertex {
                 pos: p[0],
                 uv: uv[0],
-                color,
+                color: colors[0],
             },
             HudVertex {
                 pos: p[1],
                 uv: uv[1],
-                color,
+                color: colors[1],
             },
             HudVertex {
                 pos: p[2],
                 uv: uv[2],
-                color,
+                color: colors[2],
             },
             HudVertex {
                 pos: p[3],
                 uv: uv[3],
-                color,
+                color: colors[3],
             },
         ]);
         if let Some(last) = self.batches.last_mut() {
