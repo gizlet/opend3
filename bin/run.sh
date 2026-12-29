@@ -24,9 +24,6 @@ if [ -z "$data" ]; then
 fi
 export SDL_VIDEODRIVER=${SDL_VIDEODRIVER:-kmsdrm} SDL_AUDIODRIVER=${SDL_AUDIODRIVER:-alsa}
 export GIZLET_LANG=${GIZLET_LANG:-zh-CN}
-if [ -z "${SDL_GAMECONTROLLERCONFIG:-}" ]; then
-    export SDL_GAMECONTROLLERCONFIG="19000000010000008811000088010000,r36s_Gamepad,a:b1,b:b0,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,back:b8,start:b9,leftstick:b11,rightstick:b12,dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,guide:b10,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,"
-fi
 
 if [ -n "${GIZLET_SAVE_DIR:-}" ]; then
     mkdir -p "$GIZLET_SAVE_DIR"
