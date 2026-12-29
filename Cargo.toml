@@ -22,9 +22,9 @@ publish = false
 flate2 = "1.0"
 lewton = "0.10"
 zune-jpeg = "0.4"
-game-kit-gfx = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1", default-features = false }
-game-kit-host = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1", default-features = false }
-game-kit-pack = { git = "https://github.com/gizlet/game-kit", tag = "v0.2.1" }
+game-kit-gfx = { git = "https://github.com/gizlet/game-kit", tag = "v0.3.2", default-features = false }
+game-kit-host = { git = "https://github.com/gizlet/game-kit", tag = "v0.3.2", default-features = false }
+game-kit-pack = { git = "https://github.com/gizlet/game-kit", tag = "v0.3.2" }
 opend3-formats = { path = "crates/opend3-formats" }
 opend3-net = { path = "crates/opend3-net" }
 opend3-pack = { path = "crates/opend3-pack" }
